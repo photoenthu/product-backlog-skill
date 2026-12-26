@@ -686,7 +686,7 @@ def binary_paths(root, base, head) -> set:
     return {path for path, counts in line_counts(root, base, head).items() if counts is None}
 
 
-DIFF_READ = 65536               # bytes of one diff line read at once
+DIFF_READ = 65536               # bytes of one diff line read at once, at least
 _NOT_SHOWN = ("Cc", "Cf", "Cs", "Zl", "Zp")
 
 
@@ -698,14 +698,41 @@ def plain_text(line: str) -> str:
                    for c in line)
 
 
-def diff_file(root, base, head, paths, limit, line_max, mark) -> tuple:
+def _units(text: str) -> int:
+    """The length of `text` in UTF-16 units, a lone surrogate counted as one."""
+    return len(text) + sum(1 for c in text if c > "\uffff")
+
+
+def in_pieces(line: str, most: int, more: str) -> str:
+    """`line` on as many lines as it needs, none longer than `most` UTF-16
+    units (so never more than `most` characters): the first starts as `line`
+    does, each later one with `more`, which counts in its length. Without
+    each line break and the `more` after it, it is `line` again."""
+    if len(line) * 2 <= most or _units(line) <= most:
+        return line
+    out, start, used = [], 0, 0
+    for n, c in enumerate(line):
+        size = 2 if c > "\uffff" else 1
+        if used + size > most:
+            out.append(line[start:n])
+            start, used = n, _units(more)
+        used += size
+    return ("\n" + more).join(out + [line[start:]])
+
+
+def diff_file(root, base, head, paths, limit, line_max, longest, mark, more) -> tuple:
     """(text, cut) of the diff of `paths` (a file, or a rename's old and new
     names) from `base` to `head`, with a rename found (-M), no external diff
-    and no textconv. Each line is plain_text; a line longer than `line_max`
-    characters is cut there and followed by a line of `mark` saying so, and
-    `cut` is True. `text` is None when the whole is longer than `limit`
-    characters (git is stopped as soon as it is). A line is never held whole
-    in memory: past DIFF_READ bytes the rest is read and counted, not kept."""
+    and no textconv. Each line is plain_text; one longer than `line_max` is
+    written whole on several lines, each but the first after `more`
+    (in_pieces). A line longer than `longest` characters is cut there and
+    followed by a line of `mark` saying so, and `cut` is True. `text` is None
+    when the whole, marks included, is longer than `limit` characters (git is
+    stopped as soon as it is). Of a longer line only the start is held in
+    memory: the rest is read and counted, not kept."""
+    # A character is at most four bytes, so a line not read to its end in one
+    # go is longer than `longest`.
+    most = max(DIFF_READ, 4 * longest + 8)
     args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color",
             "-M", "--end-of-options", _commit_arg(base), _commit_arg(head), "--",
             *[check_path(path) for path in paths]]
@@ -713,25 +740,23 @@ def diff_file(root, base, head, paths, limit, line_max, mark) -> tuple:
     def take(stream):
         out, size, cut = [], 0, False
         while True:
-            raw = stream.readline(DIFF_READ)
+            raw = stream.readline(most)
             if not raw:
                 break
             ended, extra = raw.endswith(b"\n"), 0
             while not ended:
-                more = stream.readline(DIFF_READ)
-                if not more:
+                rest = stream.readline(DIFF_READ)
+                if not rest:
                     break
-                extra += len(more)
-                ended = more.endswith(b"\n")
+                extra += len(rest)
+                ended = rest.endswith(b"\n")
             line = raw.decode("utf-8", "replace").rstrip("\n")
             if line.endswith("\r"):
                 line = line[:-1]
-            if extra or len(line) > line_max:
+            piece = in_pieces(plain_text(line[:longest]), line_max, more) + "\n"
+            if extra or len(line) > longest:
                 cut = True
-                piece = (plain_text(line[:line_max]) + "\n" + mark
-                         + f"the line above was cut at {line_max} characters\n")
-            else:
-                piece = plain_text(line) + "\n"
+                piece += mark + f"the line above was cut at {longest} characters\n"
             size += len(piece)
             if size > limit:
                 return (None, cut), True

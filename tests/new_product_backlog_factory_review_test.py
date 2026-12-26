@@ -1693,10 +1693,54 @@ class WithheldTest(Project):
         self.assertIn("\n-A = 1\n+A = 2\n", patch)
         lines = patch.split("\n")
         self.assertLessEqual(max(len(line) for line in lines), review.LINE_MAX)
-        cut_at = next(n for n, line in enumerate(lines) if line.startswith("+yyy"))
-        self.assertEqual(len(lines[cut_at]), review.LINE_MAX)
-        self.assertTrue(lines[cut_at + 1].startswith(review.MARK))
-        self.assert_escalated(answer, "cut")
+        self.assertEqual(sum(line.count("y") for line in lines if line.startswith(
+            ("+yyy", review.MORE))), review.LONGEST_LINE - 1)            # the "+" counts
+        first = next(n for n, line in enumerate(lines) if line.startswith("+yyy"))
+        after = next(line for line in lines[first + 1:] if not line.startswith(review.MORE))
+        self.assertEqual(after, f"{review.MARK}the line above was cut at 20000 characters")
+        self.assert_escalated(answer, "cut at 20000 characters")
+
+    def test_a_long_line_is_shown_whole_in_pieces_and_withholds_nothing(self):
+        # Half of the first real reviews were a person's for one such line.
+        old = "- Rule. " + "an old word " * 340                 # about 4,100 characters
+        new = old.replace("old", "new")
+        rows = '{"rows": [' + ", ".join(str(n) for n in range(3000)) + "]}"
+        self.commit({"docs/rules.txt": old + "\nend\n"}, message="at the base")
+        self.make_branch({"docs/rules.txt": new + "\nend\n", "data/rows.json": rows + "\n"},
+                         remove=())
+        payload, patch, answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"docs/rules.txt": "full",
+                                               "data/rows.json": "full"})
+        self.assertIs(payload["diffOmitted"], False)
+        self.assertNotIn("withheld", answer["factory"]["reviewed"])
+        self.assertLessEqual(max(map(len, patch.split("\n"))), review.LINE_MAX)
+        self.assertNotIn(review.MARK, patch)
+        whole = patch.replace("\n" + review.MORE, "")
+        self.assertIn(f"\n-{old}\n+{new}\n end\n", whole)
+        self.assertIn(f"\n+{rows}\n", whole)
+
+    def test_a_piece_is_no_line_of_its_own(self):
+        # The change's own text can look like a piece, a mark or a header at
+        # the place where a line is parted: git's count still holds.
+        room = review.LINE_MAX - 1
+        lines = ["x" * room + "+added", "x" * room + "-gone", "x" * room + "diff --git a b",
+                 "x" * room + "@@ -1 +1 @@", "x" * room + review.MARK + "all of it",
+                 review.MORE + "x" * room, "# continued: short"]
+        self.make_branch({"src/odd.txt": "\n".join(lines) + "\n"}, remove=())
+        payload, patch, _answer = self.run_review()
+        self.assertEqual(self.shown(payload), {"src/odd.txt": "full"})
+        self.assertFalse(any(line.startswith(review.MARK) for line in patch.split("\n")))
+        self.assertIn("\n+# continued: short\n", patch)
+        counts = fgit.line_counts(self.root, self.base, self.head)["src/odd.txt"]
+        self.assertTrue(review._shown_whole(patch, counts, "A", "src/odd.txt"))
+        self.assertFalse(review._shown_whole(patch, (counts[0] + 1, 0), "A", "src/odd.txt"))
+
+    def test_the_prompt_says_how_long_lines_are_shown(self):
+        text = " ".join(stages.filled("review", "notes").split())
+        self.assertIn(f"longer than {review.LONGEST_LINE:,} characters were cut", text)
+        self.assertIn(f"longer than {review.LINE_MAX:,} characters is shown whole, in pieces",
+                      text)
+        self.assertIn(f"starts with `{review.MORE.strip()}`", text)
 
     def test_a_change_over_the_budget_leaves_later_files_out_whole(self):
         big = lines_file(1050)                                  # 63,000 characters

@@ -66,7 +66,7 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      in the diff file:
      - `full`: its whole diff is there. A change of mode only, an empty file and a
        rename with no edit have header lines and no hunk: that is their whole change.
-     - `cut`: its diff is there, but one or more lines longer than 2,000 characters were
+     - `cut`: its diff is there, but one or more lines longer than 20,000 characters were
        cut, each followed by a mark line.
      - `omitted`: its diff is left out whole, and a mark line stands in its place: it
        did not fit in what was left of the diff file's budget, git could not produce it
@@ -79,10 +79,12 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      path `diffFile` gives, inside your working folder). Read it with Read, in parts when
      it is long. A line there that starts with `# withheld:` is a mark line of the
      factory's own, saying what is not shown at that place. It starts with `#`, which no
-     line of a diff starts with. The whole file is at most 200,000 characters, mark
-     lines included. When that budget runs out, a file that is not shown in full may
-     have no mark line of its own; a last mark line then says how many, and `shown` in
-     `files` still says how each file is shown.
+     line of a diff starts with. A line of the diff longer than 2,000 characters is shown
+     whole, in pieces: each line that starts with `# continued:` goes on where the line above
+     it stops, and together they are one line of the changed file. The whole file is at most
+     200,000 characters, mark lines included. When that budget runs out, a file that is not
+     shown in full may have no mark line of its own; a last mark line then says how many,
+     and `shown` in `files` still says how each file is shown.
    - `diffOmitted`: true when anything at all was withheld from you: a path not listed,
      or a file whose `shown` is not `full`.
    - `base` and `head`: the commit the change starts from and the commit you review.

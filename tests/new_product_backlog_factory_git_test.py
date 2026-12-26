@@ -4,6 +4,7 @@ repository (support.git_project) and its gh is a fake named by
 BACKLOG_FACTORY_GH_BINARY (support.fake_gh). Nothing here reaches GitHub or
 any network address."""
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,7 @@ def gone(pid, seconds=5.0) -> bool:
     return False
 
 
+LINES = (2000, 20_000, "# m: ", "# c: ")     # diff_file's line_max, longest, mark and more
 BY_PATH_RUNNERS = {"_run_path", "_call_path", "_stream", "_bounded"}
 
 
@@ -483,21 +485,63 @@ class ChangedTest(Project):
     def test_diff_file_is_one_files_diff_bounded_and_cut(self):
         base = self.commit(files={"a.txt": "a\n", "b.txt": "b\n"})
         head = self.commit(files={"a.txt": "line\n" * 50, "b.txt": "B\n"})
-        text, cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, 2000, "# m: ")
+        text, cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, *LINES)
         self.assertIn("+line\n", text)
         self.assertNotIn("b.txt", text)
         self.assertIs(cut, False)
-        self.assertEqual(fgit.diff_file(self.root, base, head, ["a.txt"], 100, 2000, "# m: "),
+        self.assertEqual(fgit.diff_file(self.root, base, head, ["a.txt"], 100, *LINES),
                          (None, False))
         long = self.commit(files={"a.txt": "y" * 100_000 + "\r\nshort\n"})
-        text, cut = fgit.diff_file(self.root, head, long, ["a.txt"], 100_000, 50, "# m: ")
+        text, cut = fgit.diff_file(self.root, head, long, ["a.txt"], 100_000,
+                                   50, 120, "# m: ", "# c: ")
         self.assertIs(cut, True)
         lines = text.split("\n")
         n = next(i for i, line in enumerate(lines) if line.startswith("+yyy"))
-        self.assertEqual(lines[n], "+" + "y" * 49)
-        self.assertEqual(lines[n + 1], "# m: the line above was cut at 50 characters")
+        self.assertEqual(lines[n:n + 4], ["+" + "y" * 49, "# c: " + "y" * 45, "# c: " + "y" * 25,
+                                          "# m: the line above was cut at 120 characters"])
         self.assertIn("+short", lines)
         self.assertNotIn("\r", text)
+
+    def test_a_long_line_is_written_whole_in_pieces(self):
+        # The pieces joined give the line back: random lines, characters
+        # outside the basic plane, invalid bytes and what plain_text replaces.
+        rng = random.Random(231)
+        letters = "ab #+-@\t\\\u00e9\u200b\u2028\U0001f600\U00020000"
+        texts = ["".join(rng.choice(letters) for _ in range(rng.choice((49, 50, 51, 300, 999))))
+                 for _ in range(60)]
+        texts += ["# c: " * 40, "# m: " * 40, "x" * 49, "x" * 50, "\U0001f600" * 999]
+        base = self.commit(files={"a.txt": "a\n"})
+        head = self.commit(files={"a.txt": "\n".join(texts) + "\n"})
+        text, cut = fgit.diff_file(self.root, base, head, ["a.txt"], 1_000_000,
+                                   50, 1000, "# m: ", "# c: ")
+        self.assertIs(cut, False)
+        self.assertNotIn("\n# m: ", text)
+        for line in text.split("\n"):
+            # The unit the reviewer's Read tool counts: UTF-16.
+            self.assertLessEqual(len(line.encode("utf-16-le")) // 2, 50)
+        joined = text.replace("\n# c: ", "").split("\n")
+        self.assertEqual([line[1:] for line in joined if line.startswith("+")][1:],
+                         [fgit.plain_text(line) for line in texts])
+
+    def test_a_line_of_the_longest_length_is_whole_whatever_its_bytes(self):
+        # 19,999 characters of four bytes are past DIFF_READ: read whole all the same.
+        base = self.commit(files={"a.txt": "a\n"})
+        for count, whole in ((19_999, True), (20_000, False)):
+            with self.subTest(count=count):
+                head = self.commit(files={"a.txt": "\U0001f600" * count + "\n"})
+                text, cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, *LINES)
+                self.assertIs(cut, not whole)
+                self.assertEqual(text.count("\U0001f600"), 19_999)
+                self.assertEqual("was cut at 20000 characters" in text, not whole)
+
+    def test_the_marks_of_the_pieces_count_toward_the_limit(self):
+        base = self.commit(files={"a.txt": "a\n"})
+        head = self.commit(files={"a.txt": "y" * 500 + "\n"})
+        args = (self.root, base, head, ["a.txt"])
+        text, _cut = fgit.diff_file(*args, 100_000, 50, 1000, "# m: ", "# c: ")
+        self.assertGreater(text.count("\n# c: "), 9)
+        self.assertEqual(fgit.diff_file(*args, len(text), 50, 1000, "# m: ", "# c: ")[0], text)
+        self.assertIsNone(fgit.diff_file(*args, len(text) - 1, 50, 1000, "# m: ", "# c: ")[0])
 
     def test_diff_file_finds_a_rename_from_both_names(self):
         text = "".join(f"line {n}\n" for n in range(20))
@@ -505,14 +549,14 @@ class ChangedTest(Project):
         fixture_git(self.root, "mv", "--", "old.txt", "new.txt")
         head = self.commit(files={"new.txt": text + "more\n"})
         out, _cut = fgit.diff_file(self.root, base, head, ["old.txt", "new.txt"], 100_000,
-                                   2000, "# m: ")
+                                   *LINES)
         self.assertIn("rename from old.txt", out)
         self.assertIn("+more", out)
 
     def test_diff_file_cleans_what_cannot_be_shown(self):
         base = self.commit(files={"a.txt": "a\n"})
         head = self.commit(files={"a.txt": "\x1b[2J \u202e \u2028 \tx\n"})
-        out, _cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, 2000, "# m: ")
+        out, _cut = fgit.diff_file(self.root, base, head, ["a.txt"], 100_000, *LINES)
         self.assertIn("+?[2J ? ? \tx\n", out)
         self.assertEqual(fgit.plain_text("a\tb\x00\u200bc"), "a\tb??c")
 
@@ -535,7 +579,7 @@ class ChangedTest(Project):
         head = plumbed_commit(self.root, base, {f"{folder}/a.txt": "two\n"})
         path = f"{folder}/a.txt"
         self.assertEqual([e["path"] for e in fgit.changed(self.root, base, head)], [path])
-        text, _cut = fgit.diff_file(self.root, base, head, [path], 100_000, 2000, "# m: ")
+        text, _cut = fgit.diff_file(self.root, base, head, [path], 100_000, *LINES)
         self.assertIn("-one\n+two\n", text)
         self.assertEqual(fgit.changed_lines(self.root, base, head, path), ["-one", "+two"])
         self.assertEqual(fgit.mode_of(self.root, head, path), "100644")

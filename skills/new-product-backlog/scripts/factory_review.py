@@ -137,7 +137,8 @@ FACTS_FILE = "review.json"          # in the run folder: what prepare found, for
 DIFF_NAME = "diff.patch"
 DIFF_FILE = f"{INPUT_COPY[0]}/{DIFF_NAME}"      # as input.json names it, from the checkout
 DIFF_BUDGET = core.REVIEW_DIFF_MAX  # characters of diff, all files together
-LINE_MAX = 2000                     # a diff line longer than this is cut here
+LINE_MAX = 2000                     # one line of diff.patch: Read cuts a longer one
+LONGEST_LINE = 20_000               # a diff line longer than this is cut here
 FILES_MAX = 500                     # changed files listed and diffed
 DIFF_SECONDS = 300                  # every file's diff together
 MARK_LINE_MAX = 400                 # one mark line, its line break included
@@ -162,6 +163,9 @@ MARK = "# withheld: "
 git diff starts with "#" (a diff line starts with " ", "+", "-", "\\", "@@"
 or a header word), so a mark cannot be confused with the diff, and nothing
 in the diff can pass for a mark."""
+MORE = "# continued: "
+"""The start of every line of diff.patch that goes on with the diff line above
+it (factory_git.in_pieces). As MARK, nothing in the diff can pass for it."""
 SHOWN = ("full", "cut", "omitted", "binary")
 
 
@@ -357,7 +361,8 @@ def _shown_whole(text, counts, status=None, path=None) -> bool:
     """Whether `text`, a file's diff from diff_file, shows its change. It
     must start with git's "diff --git" header; the added and deleted lines
     inside its hunks (after a line starting "@@", until the next header;
-    a MARK line and "\\ No newline" are not counted) must be exactly
+    a line in pieces is one line, and a MARK line and "\\ No newline" are
+    not counted) must be exactly
     `counts`, line_counts' (added, deleted) for the file; and for a rename
     or a copy (`status` R or C) a "rename to" or "copy to" line must name
     `path`, the new name. A change git counts no line for (a mode change, an
@@ -370,7 +375,7 @@ def _shown_whole(text, counts, status=None, path=None) -> bool:
         return False
     added = deleted = 0
     in_hunk, named = False, status not in ("R", "C")
-    for line in text.split("\n"):
+    for line in text.replace("\n" + MORE, "").split("\n"):
         if line.startswith("diff --git "):
             in_hunk = False
         elif in_hunk:
@@ -396,9 +401,10 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
     {"path", "status", "old", "shown"} (paths cut to core.PATH_MAX, every
     character that is not shown made a ?), and diffed one by one into
     `patch`:
-      full     its whole diff is in the patch;
+      full     its whole diff is in the patch, a line longer than LINE_MAX
+               in pieces, each but the first after MORE;
       cut      its diff is in the patch with one or more lines cut at
-               LINE_MAX characters, each followed by a MARK line;
+               LONGEST_LINE characters, each followed by a MARK line;
       omitted  left out whole, a MARK line in its place: its diff did not
                fit in what was left, git took longer than its limit on it,
                the diffs together took longer than DIFF_SECONDS, git cannot
@@ -450,7 +456,7 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
             why = "name"
             try:
                 text, cut = fgit.diff_file(root, base, head, [p for p in (old, path) if p],
-                                           left, LINE_MAX, MARK)
+                                           left, LINE_MAX, LONGEST_LINE, MARK, MORE)
                 why = "budget"
             except ValueError:          # a name check_path refuses: never given to git
                 pass
@@ -482,7 +488,7 @@ def change_view(root, base, head, check=None, clock=time.monotonic, entries=None
     withheld = []
     for key, text in (
             ("binary", "binary: {n} file(s) git counts as binary, not shown: {names}"),
-            ("cut", "cut: {n} file(s) with lines cut at " + str(LINE_MAX)
+            ("cut", "cut: {n} file(s) with lines cut at " + str(LONGEST_LINE)
                     + " characters: {names}"),
             ("budget", "left out: {n} file(s) whose diff did not fit in the budget: {names}"),
             ("timeout", "left out: {n} file(s) git took longer than its time limit on: "
