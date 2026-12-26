@@ -615,9 +615,10 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
     too, with no part of the page. That a page is ready is given only when it
     is on this computer: `has_page` is asked, with the item's id and record,
     unless the key is in `said` already, because the answer reads the page
-    (None: every page is there). "merge:<since>" while the
-    merge step fails (state["mergeError"], since: when that kind of fault
-    began, factory_merge.note_failure). But for a pull request's and a
+    (None: every page is there). Without its page a drawing keeps its own key
+    and sentence, so one never said before is still said. "merge:<since>"
+    while the merge step fails (state["mergeError"], since: when that kind of
+    fault began, factory_merge.note_failure). But for a pull request's and a
     drawing's, the text is the state's sentence (_standing); minimal has
     short ones of its own, which repeat nothing of the files."""
     import factory_wireframe                # here: it imports factory_stages, as this does
@@ -650,13 +651,15 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
         news = factory_wireframe.mock_of(entry)
         end = news.get("state")
         if isinstance(end, str) and end in asks.MOCK_NEWS:  # back from a mock page: its own news
-            key = f"{key}:{news.get('at')}"
-            if end == "made" and key not in said and has_page is not None and not has_page(
+            back = f"{key}:{news.get('at')}"
+            # A page made on another computer, or gone, is not there to open:
+            # then only the drawing itself is said, below.
+            if end != "made" or back in said or has_page is None or has_page(
                     {"id": entry.get("id"), "factory": entry}):
-                continue                # made on another computer, or gone: nothing to open here
-            found[key] = (asks.MOCK_NEWS_SHORT[end].format(item=_id(entry.get("id"))) if minimal
-                          else f"{_heading(project, entry)}: {asks.MOCK_NEWS[end]}")
-            continue
+                found[back] = (asks.MOCK_NEWS_SHORT[end].format(item=_id(entry.get("id")))
+                               if minimal
+                               else f"{_heading(project, entry)}: {asks.MOCK_NEWS[end]}")
+                continue
         found[key] = (f"A drawing is waiting on {_id(entry.get('id'))}." if minimal else
                       f"{_heading(project, entry)}: a drawing is ready for you to look at, in "
                       "the Decisions tab.")

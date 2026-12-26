@@ -918,13 +918,20 @@ class DrawingMessageTest(unittest.TestCase):
         made = self.waiting(mock=self.MADE)
         said, notified = self.follow((made, seen(False)), (made, seen(False)), (made, seen(True)),
                                      (made, seen(False)), (made, seen(False)))
-        self.assertEqual(said, [[], [], [self.PAGE], [], []])
+        # Without the page the drawing is said itself, once, as on any day.
+        self.assertEqual(said, [[self.READY], [], [self.PAGE], [], []])
         # Not asked again once it was said: the page is read to answer.
         self.assertEqual(len(calls), 3)
         self.assertEqual((calls[0]["id"], calls[0]["factory"]["wireframe"]["mock"]),
                          ("BL-012", self.MADE))
         said, notified = self.follow((made, seen(False)))
-        self.assertEqual((said, notified["alerts"], notified["quietSeen"]), ([[]], {}, []))
+        self.assertEqual((said, list(notified["alerts"])), ([[self.READY]], [self.KEY]))
+        # One that was said before is no news without its page.
+        self.assertEqual(self.follow((self.waiting(), seen(False)), (made, seen(False)))[0],
+                         [[self.READY], []])
+        minimal = board_like([made], cfg=config(detail="minimal"))
+        self.assertEqual(notify.alerts(minimal, has_page=seen(False)),
+                         {self.KEY: "A drawing is waiting on BL-012."})
 
     def test_nothing_is_said_while_it_cannot_be_acted_on(self):
         for over in ({"decided": [decision(1)]},
@@ -1120,13 +1127,15 @@ class SendStepTest(Sending):
                                        "state": "made", "at": SINCE, "run": run})})
         core.save(self.path, data)
         self.step()
-        self.assertEqual(self.fake.sent, [])
+        ready = (f"proj: {a} Export the report: a drawing is ready for you to look at, in the "
+                 "Decisions tab.")
+        self.assertEqual([m["text"] for m in self.fake.sent], [ready])
         (store.runs_dir(self.path) / run).mkdir(parents=True)
         factory_mock.keep(self.path, run, factory_mock.checked("<h1>Sekret</h1>")[0])
         self.step(NOW + timedelta(minutes=10))
         self.step(NOW + timedelta(minutes=20))
         self.assertEqual([m["text"] for m in self.fake.sent], [
-            f"proj: {a} Export the report: the mock page you asked for is ready, in the "
+            ready, f"proj: {a} Export the report: the mock page you asked for is ready, in the "
             "Decisions tab."])
 
     def test_a_decision_goes_out_once_with_its_buttons(self):
