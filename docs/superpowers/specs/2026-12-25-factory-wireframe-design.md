@@ -592,6 +592,6 @@ For Part 2:
     (`factory disable`), or held until somebody resumes it, the card of an item that waits for its mock page says that nobody is making it, with
     the command that gives the drawing back. The tab named no way back before. The server picks the
     sentence, and the command line says the same. Drawings switched off (entry 91) comes first. A hold
-    that ends by itself keeps the ordinary sentence, because the page may be made soon. So does a run
-    that is still going when the factory is switched off: that ends no run, and its page is used. This
-    adds to planning entry 62.
+    that ends by itself keeps the ordinary sentence, because the page may be made soon. So does the
+    item's own run that is still going when the factory is switched off: that ends no run, and its
+    page is used. (Until 0.23.1 any run did, another item's too.) This adds to planning entry 62.

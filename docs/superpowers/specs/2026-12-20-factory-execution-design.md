@@ -1624,3 +1624,27 @@ item holds.
     0.18.0 or older reports an unsupported version, not a damaged file. The merge step
     writes it whatever build's mode, so every copy of the plugin on a computer is upgraded
     together.
+134. **A long line is shown to the reviewer in pieces** (0.23.1; changes planning entry 67).
+    What it was: a diff line over 2,000 characters was cut in `diff.patch`, because the Read
+    tool cuts a longer one, and the file was withheld. What it is now: the line is written
+    whole, in pieces of at most 2,000 characters, the first with its `+`, `-` or space and
+    each later one after `# continued: `, which counts in the piece's length. The pieces
+    joined are the line. Lengths are counted in UTF-16 units, so a character outside the
+    basic plane counts twice: which unit Read counts was not measured, and this is the safe
+    side. A line over 20,000 characters (`LONGEST_LINE`) is cut there, marked `# withheld: `
+    and recorded as before. The 200,000 characters count every mark. A line in pieces is one
+    line when the diff is held against `--numstat`. Why: 6 of the first 12 real reviews were
+    `withheld`, each for one file with one long line (a paragraph of an instruction file, a
+    JSON file), and every such pull request became a person's. Not measured: a real review
+    that reads a line in pieces.
+135. **A code fence in a run's text is one backtick** (0.23.1). What it was: a text with three
+    backticks in a row was refused, and the run with it. What it is now: the engine makes
+    every run of three or more backticks in a structured result one backtick
+    (`stages.without_fences`) before the handler's `validate` and `next` see it, for every
+    stage and job. Left as they are, by the handler's `verbatim`: a mock page, and the groom's
+    `changes` and every `description`, whose code blocks were never refused. The reason for
+    the refusal was that these texts leave the computer as single lines, and a fence opens a
+    block there; it holds, since no fence is left and `plain_line_problem` still refuses one
+    that comes another way. A fence the operator types is refused by name as before. Nothing
+    counts what was cleaned. A result nested deeper than Python can walk is a failed attempt.
+    Why: a questions run and a review were paid for and thrown away for one text each.

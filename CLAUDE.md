@@ -1000,13 +1000,31 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   refused (`TEST_PATH_LONG`), never kept cut, and the engine writes `inputCopy` by folder
   descriptors with no link followed (`factory._write_input_copy`). Why: those texts reach
   the row, the pull request and Telegram, and a lone surrogate made the save raise.
+- **A code fence in a run's text costs no run** (`stages.without_fences`, called in one place,
+  `factory._judge`, for every stage and job with a structured result). Every run of three or more
+  backticks is one backtick before `validate` and `next` see the result. A handler names the keys
+  left as they are in `verbatim`: a mock page's `page`, and the groom's `changes` and
+  `description`, because a code block in an item's own text was never refused, and one altered
+  there would be a change the groom did not propose. `plain_line_problem` stays as strict as it
+  was, as the closed fallback, and `operator_line` still refuses a fence by name. Why a fence was
+  refused at all: these texts go to Telegram, a terminal and a pull request, where one opens a
+  block that takes in what follows; one backtick does not. Why not refuse any more: two paid runs
+  were thrown away for one.
 - **The review sees what it is given, and says what it was not.** It reads
   `.factory/diff.patch` in a fresh checkout in which nothing runs, at most
-  `core.REVIEW_DIFF_MAX` characters; what is cut is marked `# withheld: ` and recorded in
-  `reviewed.withheld`, which makes the pull request a person's (`escalated`). A file counts
-  as shown whole (`full`) only when the added and deleted lines in its hunks equal git's
-  numstat for it (`_shown_whole`); anything else is marked cut. Why: a pass on a diff the
+  `core.REVIEW_DIFF_MAX` characters, every mark counted; what is cut is marked `# withheld: `
+  and recorded in `reviewed.withheld`, which makes the pull request a person's (`escalated`).
+  A file counts as shown whole (`full`) only when the added and deleted lines in its hunks
+  equal git's numstat for it (`_shown_whole`); anything else is marked cut. Why: a pass on a diff the
   reviewer did not see whole is not a review.
+- **A long line is shown in pieces, not cut** (`factory_git.in_pieces`). The reviewer's Read
+  tool cuts a line over 2,000 characters, so no line of `diff.patch` is longer than `LINE_MAX`,
+  counted in UTF-16 units (the safe side: nobody measured which unit Read counts). A longer diff
+  line goes on after `# continued: ` (`MORE`), and the pieces joined are the line again. Only a
+  line over `LONGEST_LINE` (20,000 characters) is cut, marked and withheld. A piece is no line of
+  the diff: whoever counts or reads lines of the patch joins them first, as `_shown_whole` does.
+  No line of a git diff starts with `#`, so nothing in a change can pass for either mark. Why: 6
+  of the first 12 real reviews were `withheld` for one long line each, and a person's for it.
 - **Protected paths include what instruction files import.** Every `CLAUDE.md`,
   `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every
   file an instruction file imports with `@` (bounded, fail closed), checked in the build's
@@ -2024,7 +2042,8 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   do not read it, and nothing may start to.
 - **It belongs to one drawing.** `redrawn` drops it with the approval wherever a new drawing is
   asked for (a change, a changed answer). `unasked` drops a request or the news of a failure, at
-  an approval and in `factory._staged`. Use these two, never a `pop`.
+  an approval, in `factory._staged` and when a shipped item is closed (`close_finished`). Use
+  these two, never a `pop`.
 - **The page that is kept is code's own copy.** `checked` reads the model's page with
   `html.parser` and writes a new one from the lists. Why not only refuse: a browser may read an
   odd page in another way than Python does, and this way it never gets the odd page. An element
@@ -2057,8 +2076,9 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   factory is stopped, switched off (`factory disable`) or under a hold only the operator ends
   (`factory.not_running`, from the status' one reading of the stop and of the state): the card says
   that nobody is making the page, with the same way back (`asks.mock_idle`). "Paused" comes first.
-  The ordinary sentence stays under a hold a probe ends, and while a run is still going after the
-  factory was switched off, because that ends no run and its result is used. The server
+  The ordinary sentence stays under a hold a probe ends, and while this item's own run is still
+  going after the factory was switched off, because that ends no run and its result is used
+  (another item's run brings no page). The server
   picks the sentence and the page holds no copy; `factory drawing` asks the same function. An
   approved drawing says nothing of a mock page. In the tab a drawing whose page is being made
   stands under "Waiting for a mock page" and is not counted. A change typed there stays in its box
