@@ -1561,6 +1561,90 @@ class FactoryDrawingRouteTest(_Drawn):
         self.assertEqual(self.obj(a)["stage"], "decide")
 
 
+class FactoryNoteRouteTest(_Served):
+    """POST /api/factory/note: what the operator does with the weekly note."""
+    AT = "2026-12-28T08:00:00Z"
+
+    def prepare(self):
+        self.committer = _NotingCommitter()
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["note"]["mode"] = "on"
+        factory_store.save_config(self.path, cfg)
+        one = {"kind": "failed", "count": 2, "items": ["BL-009"], "costUsd": None,
+               "keeps": "It keeps failing.", "do": "Mend it."}
+        factory_store.write_json(factory_store.note_path(self.path), {
+            "version": 1, "week": "2026-12-28", "note": {
+                "at": self.AT, "from": "2026-12-21T08:00:00Z", "to": self.AT, "signs": 2,
+                "suggestions": [dict(one, key="failed-1", about="project", name="Mend it",
+                                     description="In the build file."),
+                                dict(one, key="failed-2", about="factory")]}})
+
+    def post(self, **body):
+        return self.raw("/api/factory/note", body)
+
+    def raw(self, route, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        try:
+            conn.request("POST", route, body=json.dumps(body).encode(),
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode() or "null")
+        finally:
+            conn.close()
+
+    def items(self):
+        return core.load(self.path)["items"]
+
+    def test_a_suggestion_is_added_once(self):
+        for _ in range(2):
+            status, body = self.post(action="add", note=self.AT, sign="failed-1")
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["settled"], {"action": "add", "item": "BL-001", "summary":
+                                               "This is BL-001 in the backlog now."})
+        self.assertEqual([i["name"] for i in self.items()], ["Mend it"])
+        self.assertEqual(self.committer.lines, ["BL-001: added from the weekly note"])
+        [first] = body["note"]["note"]["groups"][0]["suggestions"]
+        self.assertEqual((first["item"], first["canAdd"]), ("BL-001", False))
+        kinds = [(e["type"], e["by"]) for e in factory_events.recent(self.path, 5)]
+        self.assertEqual(kinds, [("note-added", "editor")])
+
+    def test_turned_down_and_asked_for(self):
+        status, body = self.post(action="dismiss", note=self.AT, sign="failed-2")
+        self.assertEqual((status, body["settled"]["item"]), (200, None), body)
+        self.assertIn("at least 4 times", body["settled"]["summary"])
+        status, body = self.post(action="write")
+        self.assertEqual((status, body["note"]["canAsk"]), (200, False), body)
+        self.assertEqual(self.committer.lines, [])      # no committed file was written
+
+    def test_another_note_since_is_a_conflict(self):
+        for action in ("add", "dismiss"):
+            status, body = self.post(action=action, note="2026-12-21T08:00:00Z", sign="failed-1")
+            self.assertEqual(status, 409, body)
+            self.assertIn("another note", body["error"])
+        self.assertEqual(self.items(), [])
+
+    def test_a_bad_body_is_refused(self):
+        for body in ({}, {"action": "x"}, {"action": ["add"]}, {"action": "add"},
+                     {"action": "add", "note": self.AT, "sign": 5},
+                     {"action": "add", "note": self.AT, "sign": ""},
+                     {"action": "write", "note": self.AT},
+                     {"action": "add", "note": self.AT, "sign": "failed-1", "item": "BL-002"},
+                     {"action": "add", "note": self.AT, "sign": "failed-2"},
+                     {"action": "add", "note": self.AT, "sign": "failed-3"}):
+            status, answer = self.raw("/api/factory/note", body)
+            self.assertEqual(status, 400, (body, answer))
+        self.assertEqual((self.items(), self.committer.lines), ([], []))
+
+    def test_switched_off_nothing_can_be_done(self):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["note"]["mode"] = "off"
+        factory_store.save_config(self.path, cfg)
+        for body in ({"action": "write"}, {"action": "add", "note": self.AT, "sign": "failed-1"}):
+            status, answer = self.raw("/api/factory/note", body)
+            self.assertEqual(status, 400)
+            self.assertIn("switched off", answer["error"])
+
+
 class FactoryMockRouteTest(_Drawn):
     """GET /api/factory/mock: the page, checked again and locked in."""
 

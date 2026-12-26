@@ -686,7 +686,7 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .fx-pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .fx-summary { margin: 8px 0 4px; }
 /* What a pull request asks of the operator, and its detail one click away. */
-.fx-ask { margin-top: 8px; font-size: 13px; line-height: 1.5; max-width: 80ch; }
+.fx-ask { margin-top: 8px; font-size: 13px; line-height: 1.5; max-width: 80ch; overflow-wrap: anywhere; }
 .fx-ask p { margin: 2px 0 0; }
 .fx-ask-head { margin-top: 10px; font-weight: 700; }
 .fx-ask-list { margin: 2px 0 0; padding: 0 0 0 18px; list-style: disc; }
@@ -694,6 +694,7 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .fx-ask-list li { padding: 2px 0; }
 .fx-ask-list li + li { border-top: 0; }
 .fx-ask-more { color: var(--muted); padding-left: 18px; }
+.fx-weekly-card > .fx-ask:first-child { margin-top: 0; }
 .fx-pr-link { color: var(--accent); }
 .fx-pr-detail { margin-top: 10px; }
 .fx-pr-detail summary { cursor: pointer; font-size: 13px; color: var(--muted); }
@@ -2436,6 +2437,39 @@ function fxPausedDrawings(drawings) {
 }
 // </fxPausedDrawings>
 
+// <fxNoteView>
+/* The weekly note's panel (status.note, factory_note.shown) as the page draws
+   it: {title, says, canAsk, at, written, lines, groups: [{title, suggestions}]},
+   or null for an older server. Every sentence is the server's, and so is
+   which buttons a suggestion has; what is not text or not a list is left
+   out, so a damaged answer draws less and never fails. */
+function fxNoteView(note) {
+  const obj = function (v) { return v && typeof v === "object" && !Array.isArray(v) ? v : null; };
+  const list = function (v) { return Array.isArray(v) ? v : []; };
+  const isText = function (v) { return typeof v === "string" && v !== ""; };
+  const text = function (v) { return isText(v) ? v : null; };
+  const found = obj(note);
+  if (!found || !isText(found.title)) return null;
+  const last = obj(found.note);
+  const at = last ? text(last.at) : null;
+  const one = function (s) {
+    return { sign: s.sign, keeps: s.keeps, todo: text(s.do), line: text(s.line), asItem: text(s.asItem),
+             description: text(s.description), settled: text(s.settled), item: text(s.item), copy: text(s.copy),
+             canAdd: s.canAdd === true && at !== null, canDismiss: s.canDismiss === true && at !== null };
+  };
+  return {
+    title: found.title, says: list(found.says).filter(isText), canAsk: found.canAsk === true,
+    at: at, written: last ? text(last.written) : null, lines: last ? list(last.lines).filter(isText) : [],
+    groups: (last ? list(last.groups) : []).filter(function (g) { return obj(g) && isText(g.title); })
+      .map(function (g) {
+        return { title: g.title, suggestions: list(g.suggestions).filter(function (s) {
+          return obj(s) && isText(s.sign) && isText(s.keeps);
+        }).map(one) };
+      }).filter(function (g) { return g.suggestions.length > 0; }),
+  };
+}
+// </fxNoteView>
+
 // <fxEditorText>
 /* The health line for an editor whose port is not in the machine folder's
    list (status.editorRegistered false: run_server's registration failed):
@@ -4166,8 +4200,9 @@ function initTheme() {
 // open: {id: true}, the pull requests whose "Send back with a note" field is open.
 // details: {id: true}, the pull requests whose full detail is open: the tab is
 //   drawn again every 30 seconds, and must not close what is being read.
+// weekly: why the last action on the weekly note was refused, or null.
 const fxUI = { loadError: null, error: null, notice: null, configDraft: null,
-               msgs: {}, busy: {}, notes: {}, open: {}, details: {} };
+               msgs: {}, busy: {}, notes: {}, open: {}, details: {}, weekly: null };
 let fxTimer = null;
 // Bumped when a review action's status becomes the tab's data: a GET sent
 // before then is older than it and is dropped.
@@ -4351,7 +4386,7 @@ function renderFactory() {
     if (actionIds.indexOf(id) < 0) delete fxUI.details[id];
   });
   root.append(h("div", { class: "fx" },
-    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
+    fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxNotePanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
     fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
   const again = noteId ? document.getElementById(noteId) : null;
   if (again) again.focus();
@@ -5101,6 +5136,102 @@ function fxEventsPanel(fx) {
   return fxPanel("Recent events", "The newest 50.", null, body);
 }
 
+/* What the operator does with the weekly note, one request at a time. What came
+   of it is said by the redrawn panel itself, in the card or over the note. Only
+   a refusal needs a word of its own: fxUI.weekly holds it until the next action
+   or its Dismiss, and it is brought into view, since the button pressed may be
+   far below the top of the panel. A 409 means another note has come since: the
+   panel is drawn from it. */
+async function fxNoteSend(body) {
+  if (fxUI.busy.note) return;
+  fxUI.busy.note = true;
+  fxUI.weekly = null;
+  renderFactory();
+  try {
+    const data = await api("POST", "/api/factory/note", body);
+    fxGen += 1;
+    state.fx = data;
+    syncDecisionsBadge();
+  } catch (e) {
+    if (e.status === 409) await fxFetch();
+    fxUI.weekly = e.message;
+  }
+  delete fxUI.busy.note;
+  if (state.view === "factory") renderFactory();
+  const refused = document.getElementById("fx-weekly-refused");
+  if (refused) refused.scrollIntoView({ block: "nearest" });
+  if (body.action !== "add" || fxUI.weekly) return;
+  refreshGit();
+  api("GET", "/api/backlog").then(function (b) {      // the new item, for the link to it
+    state.items = b.items || [];
+    refresh();
+  }, function () {});
+}
+
+function fxNotePanel(fx) {
+  const view = fxNoteView(fx.note);
+  if (!view) return null;
+  const busy = fxUI.busy.note === true;
+  const button = function (label, action, onClick, primary) {
+    return h("button", { class: "btn small" + (primary ? " primary" : ""), type: "button",
+      "data-action": action, disabled: busy, onClick: onClick }, label);
+  };
+  const detail = function (t) { return h("div", { class: "fx-detail" }, t); };
+  const body = view.says.map(detail);
+  if (fxUI.weekly) {
+    body.unshift(h("div", { class: "band error", id: "fx-weekly-refused", role: "alert" },
+      h("span", null, fxUI.weekly),
+      h("button", { class: "btn small ghost fx-dismiss", type: "button", "data-action": "note-dismiss-message",
+        "aria-label": "Dismiss the message about the weekly note",
+        onClick: function () { fxUI.weekly = null; renderFactory(); } }, "Dismiss")));
+  }
+  if (view.written) body.push(detail(view.written));
+  if (view.lines.length) {
+    body.push(h("div", { class: "fx-ask" }, view.lines.map(function (t) { return h("p", null, t); })));
+  }
+  view.groups.forEach(function (group) {
+    body.push(h("div", { class: "fx-subhead" }, group.title));
+    body.push(h("div", { class: "fx-cards" }, group.suggestions.map(function (s) {
+      const actions = [];
+      if (s.canAdd) {
+        actions.push(button("Add to backlog", "note-add", function () {
+          fxNoteSend({ action: "add", note: view.at, sign: s.sign });
+        }, true));
+      }
+      if (s.copy) {
+        const copy = button("Copy", "note-copy", function () {
+          copyToClipboard(s.copy).then(function (ok) {
+            copy.textContent = ok ? "Copied" : "Copy failed";
+            setTimeout(function () { copy.textContent = "Copy"; }, 1400);
+          });
+        });
+        actions.push(copy);
+      }
+      if (s.canDismiss) {
+        actions.push(button("Not worth it", "note-dismiss", function () {
+          fxNoteSend({ action: "dismiss", note: view.at, sign: s.sign });
+        }));
+      }
+      if (s.item) {
+        actions.push(h("button", { class: "link-btn", type: "button", "data-action": "note-open",
+          onClick: function () { fxOpenInBacklog(s.item); } }, "Open " + s.item));
+      }
+      return h("div", { class: "fx-card fx-weekly-card" },
+        h("div", { class: "fx-ask" }, h("p", null, h("strong", null, s.keeps)),
+          s.todo ? h("p", null, s.todo) : null),
+        s.line ? detail(s.line) : null,
+        s.asItem && !s.settled ? detail(s.asItem) : null,
+        s.description && !s.settled ? detail(s.description) : null,
+        s.settled ? h("div", { class: "fx-ask" }, h("p", null, s.settled)) : null,
+        actions.length ? h("div", { class: "fx-card-actions" }, actions) : null);
+    })));
+  });
+  const panel = fxPanel(view.title, null, view.canAsk
+    ? [button("Write one now", "note-write", function () { fxNoteSend({ action: "write" }); })] : null, body);
+  panel.id = "fx-weekly";
+  return panel;
+}
+
 function fxSettingsPanel(fx) {
   const stored = JSON.stringify(fx.config, null, 2);
   const ta = h("textarea", { class: "fx-config", id: "fx-config", spellcheck: "false",
@@ -5127,7 +5258,8 @@ function fxSettingsPanel(fx) {
     "Blackout windows, the tick interval, log retention, the login check, the governor " +
     "(the account reserve, the project share, the rate per point, how old a usage reading may be), " +
     "the stage modes in \"stages\" (off, report or on for prioritize, select, groom, triage and " +
-    "questions, with their models and limits; screen has a model and limits and follows questions), " +
+    "questions, with their models and limits; screen has a model and limits and follows questions; off or on " +
+    "for note, the weekly note), " +
     "the one-way doors in \"oneWayDoors\" (empty means the built-in list), the hours a reversible " +
     "decision waits before it takes its recommended answer in \"decisions\" (deadlineHours), " +
     "Telegram messages in \"notify\" (telegram off or on, detail full or minimal, quiet hours, the daily digest), " +

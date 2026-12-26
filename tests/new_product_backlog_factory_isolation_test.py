@@ -24,7 +24,10 @@ walk takes an item that makes a new screen: triage's card leads to a drawing,
 the drawing waits for the operator through every tick, is changed on the
 command line and drawn again, and is approved in the tab; the build and the
 review get it, a small difference makes the merge the operator's, and the
-note of their send-back reaches every later build and review.
+note of their send-back reaches every later build and review. The last walk
+is the weekly note's: runs fail twice in two ways, a Monday comes and one run
+writes a note, one suggestion is added in the tab and selected the next day,
+the other is turned down on the command line, and the second Monday is quiet.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
 (BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
@@ -69,6 +72,7 @@ import factory_git as fgit  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_mock  # noqa: E402
+import factory_note  # noqa: E402
 import factory_notify as notify  # noqa: E402
 import factory_questions as questions  # noqa: E402
 import factory_review as review  # noqa: E402
@@ -241,6 +245,9 @@ class FullDayIsolationTest(unittest.TestCase):
         # The sixth walk: each mock run's input, the page the next one gives,
         # and what the last build found in its copy.
         self.mocks, self.mock_page, self.build_page = [], MOCK_GOOD, None
+        # The weekly note's walk: the results the next runs give, and the signs
+        # each note run was given.
+        self.failing, self.signs = [], []
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -313,6 +320,10 @@ class FullDayIsolationTest(unittest.TestCase):
         if schema is wireframe.WIREFRAME_SCHEMA:
             self.drawings.append(self.given(spec))
             return good(copy.deepcopy(DRAWING))
+        if schema is factory_note.NOTE_SCHEMA:
+            return good(self.suggested(self.given(spec)["signs"]))
+        if self.failing:                    # the weekly note's walk: nothing usable
+            return good(self.failing.pop(0))
         if schema is wireframe.MOCK_SCHEMA:
             self.mocks.append(self.given(spec))
             self.assertEqual(spec["tools"], "Read,Grep,Glob")
@@ -321,6 +332,17 @@ class FullDayIsolationTest(unittest.TestCase):
             self.review_saw = {"input": self.given(spec)}
             return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
         return good(copy.deepcopy(RESULTS.get(id(schema), self.triage)))
+
+    def suggested(self, signs):
+        """A note run's answer: one suggestion for each sign, the first about
+        the project, and one about nothing, which is dropped."""
+        self.signs.append(signs)
+        return {"suggestions": [
+            {"sign": "S1", "about": "project", "keeps": "The check stops at one thing.",
+             "do": "Say it in the notes.", "name": "Say it in the notes",
+             "description": "Write it down in the project's notes."},
+            {"sign": "S2", "about": "factory", "keeps": "The sizing stops too.", "do": "Mend it."},
+            {"sign": "S9", "about": "factory", "keeps": "Nothing.", "do": "Nothing."}]}
 
     @staticmethod
     def given(spec):
@@ -1488,6 +1510,85 @@ class FullDayIsolationTest(unittest.TestCase):
                                                    "wireframe-mock-failed", "wireframe-mock-made",
                                                    "wireframe-approved")], [1, 2, 1, 1, 1])
         self.assert_owned(day_start, "over the whole walk")
+
+    def test_the_weekly_note_from_two_troubles_to_a_quiet_second_monday(self):
+        base = self.git("rev-parse", "HEAD").strip()
+        cfg = store.load_config(self.path)
+        cfg["stages"]["note"]["mode"] = "on"
+        cfg["maxAttempts"] = 3
+        store.save_config(self.path, cfg)
+
+        def on(month, day, hour=7, minute=0):           # on this computer's clock
+            return datetime(2026, month, day, hour, minute).astimezone()
+
+        def notes():
+            return [run for run in self.runs if run.endswith("-note")]
+
+        def ticks(now, times):
+            for _ in range(times):
+                self.tick(now)
+                now += timedelta(minutes=10)
+
+        # A Friday: two runs of one kind give nothing usable, then two of another.
+        no_brief = {key: value for key, value in GROOM.items() if key != "brief"}
+        self.failing = [no_brief, no_brief]
+        ticks(on(12, 18), 3)
+        self.assertEqual(self.stage_of("BL-002"), "triage")
+        self.failing = [{"scores": 5}, {"scores": 5}]
+        ticks(on(12, 18, 9), 3)
+        self.assertEqual((self.stage_of("BL-002"), self.failing), ("decide", []))
+        self.assertEqual(notes(), [])
+        # The Monday: before six the day's own work; after it one run for the
+        # note, which goes before the item's next one.
+        monday = on(12, 21, 6, 5)
+        self.tick(on(12, 21, 5, 50))
+        self.assertEqual(notes(), [])
+        ticks(monday, 1)
+        self.assertEqual((len(notes()), self.runs[-1]), (1, notes()[0]))
+        self.assertEqual(self.stage_of("BL-001"), "triage")
+        self.assertEqual([(s["kind"], s["count"], [i["id"] for i in s["items"]])
+                          for s in self.signs[0]], [("failed", 2, ["BL-002"])] * 2)
+        shown = factory.status(self.path, now=monday)["note"]
+        first, second = [s for g in shown["note"]["groups"] for s in g["suggestions"]]
+        self.assertEqual((first["canAdd"], second["canAdd"], second["canDismiss"]),
+                         (True, False, True))
+        self.assertEqual(self.last_event("note-written")["dropped"], 1)
+        # One is added in the tab, pressed twice; the other is turned down by hand.
+        mark = self.git("rev-parse", "HEAD").strip()
+        press = {"action": "add", "note": shown["note"]["at"], "sign": first["sign"]}
+        settled = [self.post("/api/factory/note", press) for _ in range(2)]
+        self.assertEqual([s["item"] for s in settled], ["BL-003", "BL-003"])
+        items = core.load(self.path)["items"]
+        self.assertEqual([i["name"] for i in items],
+                         ["Export the report", "Fix the chart colours", "Say it in the notes"])
+        self.assertIn("From the factory's weekly note of 21 December 2026.",
+                      items[-1]["description"])
+        self.assertEqual(self.git("log", "-1", "--format=%s"),
+                         "chore(backlog): BL-003: added from the weekly note\n")
+        self.assert_owned(mark, "after a suggestion was added")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = backlog.main(["factory", "note", str(self.path), "--dismiss", "2",
+                                 "--note", shown["note"]["at"]])
+        self.assertEqual((code, out.getvalue()),
+                         (0, asks.NOTE["dismissed"].format(n=4) + "\n"))
+        # The added one is an item as any other: selected, and the same trouble with it.
+        ticks(on(12, 21, 8), 1)
+        self.assertEqual(self.stage_of("BL-001"), "decide")
+        self.failing = [no_brief, no_brief]
+        ticks(on(12, 22), 2)
+        self.assertEqual((self.stage_of("BL-003"), self.failing), ("groom", []))
+        # The second Monday: its item is still open, so nothing is said and nothing paid.
+        before = self.path.parent.joinpath("factory", "note.json").read_text()
+        self.tick(on(12, 28, 6, 5))
+        after = json.loads(self.path.parent.joinpath("factory", "note.json").read_text())
+        self.assertEqual(len(notes()), 1)
+        self.assertEqual(after["note"], json.loads(before)["note"])
+        self.assertEqual(after["week"], "2026-12-28")
+        self.assertEqual(factory.status(self.path, now=on(12, 28))["note"]["says"],
+                         [asks.NOTE["looked"].format(day="28 December 2026")])
+        self.git("check-ignore", "docs/backlog/factory/note.json")
+        self.assert_owned(base, "over the whole walk")
 
 
 if __name__ == "__main__":

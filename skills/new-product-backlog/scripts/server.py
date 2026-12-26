@@ -70,6 +70,13 @@ Routes:
                                    page of its own that runs nothing (MOCK_POLICY),
                                    checked again as it is read; 404 and one plain
                                    sentence when it is not on this computer
+  POST   /api/factory/note      -> the weekly note: have one written now, add a
+                                   suggestion to the backlog or turn it down
+                                   (body: {action: write} or {action: add|dismiss,
+                                   note, sign}: the note's `at` and the sign's
+                                   key as the status gave them); 409 when another
+                                   note has come since; the status, plus settled:
+                                   {action, summary, item (add only)}
   POST   /api/factory/precedents/retire -> retire a precedent (body: {id: D-NNN});
                                    the status, plus retired: the id
   POST   /api/factory/pr        -> the operator's action on a pull request at
@@ -120,6 +127,7 @@ import factory_events
 import factory_intake
 import factory_merge
 import factory_mock
+import factory_note
 import factory_stages
 import factory_store
 import factory_wireframe
@@ -347,6 +355,26 @@ def drawing_args(body: dict) -> dict:
     else:
         note = factory_stages.operator_line("note", note, core.DRAWING_NOTE_MAX)
     return {"item_id": item_id, "since": since, "action": action, "note": note}
+
+
+NOTE_ACTIONS = {"write": ("action",), "add": ("action", "note", "sign"),
+                "dismiss": ("action", "note", "sign")}
+
+
+def note_args(body: dict) -> dict:
+    """What POST /api/factory/note asks for, from a request body, with every
+    type checked, so a bad body is refused before any lock."""
+    action = body.get("action")
+    if not (isinstance(action, str) and action in NOTE_ACTIONS):
+        raise core.BacklogError("action must be write, add or dismiss")
+    fields = NOTE_ACTIONS[action]
+    for key in body:
+        if key not in fields:
+            raise core.BacklogError(f"unknown field: {key}")
+    for key in fields:
+        if not (isinstance(body.get(key), str) and body[key]):
+            raise core.BacklogError(f"{key} must be a non-empty string")
+    return {key: body[key] for key in fields}
 
 
 def settle(backlog_path, args: dict, now) -> dict:
@@ -656,6 +684,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return self._post_factory_decide()
             if route == "/api/factory/drawing":
                 return self._post_factory_drawing()
+            if route == "/api/factory/note":
+                return self._post_factory_note()
             if route == "/api/factory/precedents/retire":
                 return self._post_precedent_retire()
             if route == "/api/factory/pr":
@@ -890,6 +920,32 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped
                 self._send_json(500, {"error": f"the drawing action failed: {e!r}"})
+
+        def _post_factory_note(self):
+            try:
+                args = note_args(self._read_body())         # before any lock
+                now = factory_store.now_utc()
+                with writing():
+                    cfg = factory_store.load_config(path)
+                    if args["action"] == "write":
+                        result = factory_note.ask(path, cfg, factory_store.load_state(path), now)
+                    else:
+                        act = (factory_note.add if args["action"] == "add"
+                               else factory_note.dismiss)
+                        result = act(path, cfg, args["sign"], args["note"], now)
+                    if result["line"] is not None:      # the backlog was written
+                        self._note(result["line"])
+                self._events(result)
+                status = self._factory_status()             # after the lock
+                status["settled"] = {"action": args["action"], "summary": result["summary"],
+                                     "item": result.get("item")}
+                self._send_json(200, status)
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the note's action failed: {e!r}"})
 
         def _post_factory_clear_door(self):
             try:
