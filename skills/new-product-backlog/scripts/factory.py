@@ -2196,7 +2196,17 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             try:
                 if edits:
                     core.edit_item(trial, item_id, **edits)
-                core.set_factory(trial, item_id, after)
+                try:
+                    core.set_factory(trial, item_id, after)
+                except core.BacklogError:
+                    # Perhaps only for want of room, and what earlier runs
+                    # noticed must not cost this run's result.
+                    after, shed = factory_noticed.shed(after)
+                    if not shed:
+                        raise
+                    core.set_factory(trial, item_id, after)
+                    found = list(found) + [("noticed", {"run": work.get("runId"), "from": stage,
+                                                        "kept": 0, "dropped": shed})]
             except core.BacklogError as e:
                 outcome = "invalid-result"
                 error = "the handler's result was refused: " + " ".join(str(e).split())
@@ -2960,8 +2970,9 @@ def board_entry(item: dict) -> dict:
     name, status (a closed item stays on the board until a tick takes it
     off), priority, stage times, attempts, last error, why it was parked,
     and every record key it carries but `noticed`, which the ask's detail
-    says in words. factory_notify builds its board with
-    this too."""
+    says in words. `factoryProposed` is there, and true, only for
+    one the factory proposed itself, which the operator merges whatever its route.
+    factory_notify builds its board with this too."""
     state = item["factory"]
     entry = {
         "id": item.get("id"), "name": item.get("name"), "status": item.get("status"),
@@ -2969,6 +2980,8 @@ def board_entry(item: dict) -> dict:
         "stageSince": state.get("stageSince"), "attempts": state.get("attempts", {}),
         "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
         "parkedReason": state.get("parkedReason")}
+    if factory_noticed.proposed(item):
+        entry["factoryProposed"] = True
     entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS
                   if k in state and k not in core.NOTICED_RECORD_KEYS})
     return entry

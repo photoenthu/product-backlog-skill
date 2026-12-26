@@ -523,7 +523,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     duplicates is no longer open.
     An item that matched a one-way door (in the triage record, the row
     before the accept or the row after it) is never routed hands-off, and
-    the door is written into the triage record. An accept that does not
+    the door is written into the triage record. Nor is one the factory
+    proposed itself (its origin). An accept that does not
     apply the groom's waiting changes lowers hands-off to operator-merges:
     the route was scored on text that was not applied. A card the build
     left (build-blocked) is refused: it is sent back with a note or removed.
@@ -847,6 +848,13 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
                     f"{item_id} matched the one-way door {door['name']} ({door['matched']}): it "
                     "is never routed hands-off; choose operator-merges or needs-decisions")
             chosen = "operator-merges"
+        if chosen == "hands-off" and noticed.proposed(item):
+            # The merge gates hold such an item whatever its route says.
+            if route is not None:
+                raise core.BacklogError(
+                    f"{item_id} is work the factory proposed itself: you merge it, so it is never "
+                    "routed hands-off; choose operator-merges or needs-decisions")
+            chosen = "operator-merges"
         if chosen == "hands-off" and not groom and record.get("pending"):
             # The route was scored on the item as groomed, and that text was
             # not applied: a person merges what is built from the rest.
@@ -1078,7 +1086,7 @@ def _split(data, item, record, now, plan) -> dict:
             # as for a revise, so no part starts with a factory brief.
             name, text = part["name"].strip(), stages.without_brief(part["description"])
             ids.append(core.add_item(
-                data, name=name, description=text, origin=noticed.inherited(item, name, text),
+                data, name=name, description=text, origin=noticed.inherited(item),
                 priority=item["priority"], dependencies=list(item.get("dependencies") or []),
                 do_not_build_before=item.get("doNotBuildBefore"),
                 notes=f"Split from {item_id} by the factory's groom on {day}.{carries}")["id"])

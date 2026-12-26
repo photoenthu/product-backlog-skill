@@ -160,7 +160,8 @@ class PromptTest(unittest.TestCase):
     def test_every_field_and_limit_is_named_where_it_is_asked_for(self):
         for name in ("build", "build_full", "review"):
             text = " ".join(stages.filled(name, "notes", True).split())
-            for word in ("`noticed`", "`backlogItems`", *(f"`{key}`" for key in noticed.KEYS),
+            for word in ("`noticed`", "`backlogItems`", "`noticedBefore`", "which may be public",
+                         *(f"`{key}`" for key in noticed.KEYS),
                          *(f"`{kind}`" for kind in core.NOTICED_KINDS)):
                 self.assertIn(word, text, name)
             for most in (core.NOTICED_NAME_MAX, core.NOTICED_PROBLEM_MAX, core.NOTICED_SEEN_MAX):
@@ -332,6 +333,32 @@ class OntoTest(Rows):
         self.assertEqual(got["events"][-1][1]["dropped"], 2)
         self.assertEqual(len(row), 4)
 
+    def test_a_later_answer_takes_the_place_of_the_same_kinds_unsettled_entries(self):
+        row = [held("old"), held("fixed"), held("seen", who="review"), held("in", item="BL-009"),
+               held("out", skipped="repeat")]
+        item = {"id": "BL-001", "name": "x", "factory": {"noticed": row}}
+        self.assertEqual(noticed.before(item, "build"), [found("old"), found("fixed")])
+        self.assertEqual(noticed.before(item, "review"), [found("seen")])
+
+        def answered(entries, who="build", replaces=True, item=item):
+            store.write_json(self.run_dir / noticed.FILE,
+                             {"entries": entries, "dropped": 0, "replaces": replaces})
+            return noticed.onto(item, {"stage": "verify", "factory": {}}, self.ctx(), who)
+        got = answered([found("old")])
+        self.assertEqual([e["name"] for e in got["factory"]["noticed"]],
+                         ["seen", "in", "out", "old"])
+        self.assertEqual(got["events"][-1][1], {"run": "run-1", "from": "build", "kept": 1,
+                                                "dropped": 0, "replaced": 2})
+        got = answered([], who="review")
+        self.assertEqual([e["name"] for e in got["factory"]["noticed"]],
+                         ["old", "fixed", "in", "out"])
+        # Nothing is left: the record goes from the row.
+        only = {"id": "BL-001", "name": "x", "factory": {"noticed": [held("fixed")]}}
+        self.assertIsNone(answered([], item=only)["factory"]["noticed"])
+        # A blocked build, or an answer with no list, leaves them where they are.
+        self.assertNotIn("events", answered([], replaces=False))
+        self.assertEqual(len(answered([found("new")], replaces=False)["factory"]["noticed"]), 6)
+
     def test_a_row_that_is_nearly_full_loses_the_entries_and_never_the_answer(self):
         left = 100 + 2 * noticed._size(held("a"))       # the keys around them, and two entries
         item = {"id": "BL-001", "name": "x", "factory": {
@@ -343,6 +370,38 @@ class OntoTest(Rows):
         self.assertNotIn("noticed", got["factory"])
         self.assertEqual(got["events"][-1][1], {"run": "run-1", "from": "build", "kept": 0,
                                                 "dropped": 1})
+
+
+class ShedTest(Rows):
+    """What earlier runs noticed never costs a later run's result."""
+
+    def test_a_result_the_row_has_no_room_for_beside_them_goes_on_without_them(self):
+        big = [held(f"n{n}", problem="p" * 400, seen="s" * 300, whyNot="w" * 300)
+               for n in range(5)]
+        for entries, left in ((big, None), (big + [held("in", item="BL-009")], ["in"])):
+            with self.subTest(left=left):
+                a = self.shipped(*entries, stage="triage", status="new", name=f"x{left}")
+
+                def step(item, result):
+                    return {"stage": "questions", "factory": {"concern": "c" * 400},
+                            "edits": {"notes": "Sized."}, "event": ["triaged", {}]}
+                row = self.item(a)["factory"]           # it fits, and the answer does not
+                with mock.patch.object(core, "FACTORY_MAX_BYTES", noticed._size(row) + 50):
+                    work = {"stage": "triage", "item": a, "runId": "run-1",
+                            "handler": {"next": step}}
+                    outcome, error, note_ = factory._settle(self.path, self.cfg, work, "ok", None,
+                                                            {}, NOW)
+                self.assertEqual((outcome, error), ("ok", None))
+                now = self.item(a)
+                self.assertEqual((now["factory"]["stage"], now["notes"]), ("questions", "Sized."))
+                self.assertEqual([e["name"] for e in noticed.on_row(now)], left or [])
+                self.assertIn(("noticed", {"run": "run-1", "from": "triage", "kept": 0,
+                                           "dropped": 5}), note_[3])
+
+    def test_with_none_to_leave_out_it_is_refused_as_ever(self):
+        self.assertEqual(noticed.shed({"stage": "build"}), ({"stage": "build"}, 0))
+        done = {"stage": "done", "noticed": [held(item="BL-009")]}
+        self.assertEqual(noticed.shed(done), (done, 0))
 
 
 class SettleTest(Rows):
@@ -479,13 +538,59 @@ class OriginTest(Rows):
         self.assertEqual([i["id"] for i in order], [c, b, a])
 
     def test_the_operator_merges_it_whatever_the_settings(self):
-        item = {"id": "BL-002", "origin": ORIGIN, "factory": {"stage": "merge"}}
+        # A change that passes every other gate.
+        head = "a" * 40
+        mine = {"id": "BL-002", "factory": {
+            "stage": "merge", "triage": {"route": "hands-off", "door": None},
+            "build": {"head": head, "classes": ["docs"], "door": None, "testsChanged": [],
+                      "triedToPush": False, "lines": 1, "files": 1, "binary": 0},
+            "verify": {"passed": True, "head": head},
+            "reviewed": {"verdict": "pass", "head": head}}}
         for mode in ("off", "report", "on"):
             cfg = config()
             cfg["stages"]["merge"]["mode"] = mode
-            self.assertIn("noticed", merge.gates(item, cfg))
+            rest = [] if mode == "on" else ["mode"]
+            self.assertEqual(merge.gates(mine, cfg), rest)
+            self.assertTrue(merge.would_merge(mine, cfg))
+            item = dict(mine, origin=ORIGIN)
+            self.assertEqual(merge.gates(item, cfg), rest + ["noticed"])
             self.assertFalse(merge.would_merge(item, cfg))
-        self.assertNotIn("noticed", merge.gates(dict(item, origin=None), config()))
+
+    def test_no_card_offers_to_have_the_factory_merge_it(self):
+        a = self.proposed()
+
+        def row(route="hands-off"):
+            data = self.data()
+            core.set_factory(data, a, {
+                "stage": "decide", "stageSince": AT, "attempts": {},
+                "review": {"since": AT, "reasons": ["triage-report"]},
+                "groom": {"at": AT, "run": "r", "verdict": "stands", "summary": "Fine.",
+                          "evidence": [], "applied": True, "pending": {},
+                          "basis": {"item": "i", "neighbours": "n", "head": None, "paths": []}},
+                "triage": {"at": AT, "run": "r", "route": route, "door": None,
+                           "scores": {k: 2 for k in ("selfContained", "narrow", "unambiguous",
+                                                     "checkable")},
+                           "reasons": {}, "taskType": "feature", "complexity": "simple",
+                           "evaluated": True, "couldNotCheck": [], "questions": []}})
+            core.save(self.path, data)
+        row()
+        store.save_config(self.path, self.cfg)
+        [entry] = factory.status(self.path, NOW)["board"]["decide"]
+        self.assertIs(entry["factoryProposed"], True)
+        self.assertIn(asks.NOTICED["own, card"], entry["ask"]["notes"])
+        mine = {key: value for key, value in entry.items() if key != "factoryProposed"}
+        [card, plain] = run_tab(["fxReviewCard"], "fxReviewCard(c).route", [entry, mine])
+        self.assertEqual((card["selected"], card["options"]),
+                         ("operator-merges", ["operator-merges", "needs-decisions"]))
+        self.assertIn("hands-off", plain["options"])
+        waits = [dict(entry, stage="build"), dict(mine, stage="build")]
+        [rows] = run_tab(["fxReadyRows"], "fxReadyRows(c)", [{"build": waits}])
+        self.assertEqual([r["route"] for r in rows], ["You merge it", "The factory merges it"])
+        # The command line is held to the same, and a plain Accept takes the other.
+        with self.assertRaisesRegex(core.BacklogError, "you merge it"):
+            intake.review(self.path, a, "accept", NOW, "cli", route="hands-off")
+        intake.review(self.path, a, "accept", NOW, "cli")
+        self.assertEqual(self.item(a)["factory"]["triage"]["route"], "operator-merges")
 
     def test_the_only_reason_still_has_a_sentence(self):
         item = {"id": "BL-002", "name": "n", "origin": ORIGIN, "factory": {
@@ -508,10 +613,26 @@ class OriginTest(Rows):
         self.assertEqual(note.signs(rows, cfg, {"items": []}, {},
                                     datetime(2026, 12, 20, tzinfo=timezone.utc), NOW), [])
 
-    def test_a_part_of_a_split_is_of_the_same_origin(self):
-        got = noticed.inherited({"origin": ORIGIN}, "Part", "Text")
-        self.assertEqual(got, dict(ORIGIN, text=noticed.text_hash("Part", "Text")))
-        self.assertIsNone(noticed.inherited({"name": "mine"}, "Part", "Text"))
+    def test_a_part_of_a_split_is_proposed_and_never_untouched(self):
+        self.assertIsNone(noticed.inherited({"name": "mine"}))
+        a = self.proposed()
+        parts = [{"name": "One", "description": "1."}, {"name": "Two", "description": "2."}]
+        data = self.data()
+        text = stages.basis_hashes(core.get_item(data, a), data)[0]
+        core.set_factory(data, a, {
+            "stage": "decide", "stageSince": AT, "attempts": {},
+            "review": {"since": AT, "reasons": ["groom-split"]},
+            "groom": {"at": AT, "run": "r", "verdict": "split", "summary": "Two.", "evidence": [],
+                      "basis": {"item": text, "neighbours": "n", "head": None, "paths": []},
+                      "applied": True, "pending": {"parts": parts}}})
+        core.save(self.path, data)
+        intake.review(self.path, a, "accept", NOW, "cli")
+        made = [i for i in self.data()["items"] if i["name"] in ("One", "Two")]
+        self.assertEqual(len(made), 2)
+        for part in made:
+            self.assertTrue(noticed.proposed(part))
+            self.assertFalse(noticed.untouched(part))       # the operator accepted its text
+            self.assertIn("noticed", merge.gates(part, config()))
 
 
 class WordsTest(Rows):
@@ -607,25 +728,33 @@ class LookTest(Rows):
         self.git("commit", "-q", "-m", "export")
         self.head = self.git("rev-parse", "HEAD")
 
-    def look(self, value, told=None, item=None, commit=None):
+    def look(self, value, told=None, item=None, commit=None, who=None):
         if told is not None:
             store.write_json(self.run_dir / "input.json", {"backlogItems": told})
         noticed.look({"noticed": value}, item or {"id": "BL-001", "name": "x"},
-                     dict(self.ctx(), root=self.root), commit or self.head)
+                     dict(self.ctx(), root=self.root), commit or self.head, who)
         path = self.run_dir / noticed.FILE
         return json.loads(path.read_text()) if path.exists() else None
 
     def test_only_a_file_of_the_commit_counts(self):
         got = self.look([found(where=["src/export.py", "src/link.py", "src", "none.py"])])
-        self.assertEqual(got, {"entries": [found()], "dropped": 0})
+        self.assertEqual(got, {"entries": [found()], "dropped": 0, "replaces": False})
 
     def test_the_names_the_run_was_told_of(self):
         told = [{"id": "BL-002", "name": "a", "status": "discarded"},
                 {"id": "BL-003", "name": "b", "status": "shipped"}, None, {"name": 5}]
         item = {"id": "BL-001", "name": "c", "factory": {"noticed": [held("d")]}}
         got = self.look([found("A"), found("C"), found("D")], told, item)
-        self.assertEqual(got, {"entries": [], "dropped": 3})
+        self.assertEqual(got, {"entries": [], "dropped": 3, "replaces": False})
         self.assertEqual(self.look([found("B")], told, item)["dropped"], 0)
+
+    def test_the_names_an_answer_takes_the_place_of_are_free(self):
+        item = {"id": "BL-001", "name": "c", "factory": {"noticed": [
+            held("d"), held("e", who="review"), held("f", item="BL-009")]}}
+        got = self.look([found("d"), found("e"), found("f")], item=item, who="build")
+        self.assertEqual(got, {"entries": [found("d")], "dropped": 2, "replaces": True})
+        got = self.look("not a list", item=item, who="build")
+        self.assertEqual(got, {"entries": [], "dropped": 1, "replaces": False})
 
     def test_whatever_it_holds_nothing_raises(self):
         for value in ("x", 5, None, {}, [5]):

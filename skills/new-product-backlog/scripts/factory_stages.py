@@ -1572,12 +1572,17 @@ DROPPED_NOTE = (" Discarded without asking, because the factory had proposed it 
 def _drops(item, verdict, data) -> bool:
     """Whether a groom in mode on discards the item itself, with no card: it
     found the item not worth doing or a repeat, the factory proposed the item
-    and nobody has changed its text since (factory_noticed.untouched), and no
-    item depends on it. Nobody asked for such an item, so a card for each
+    and nobody has changed its text since (factory_noticed.untouched), no
+    item depends on it, and nobody has ruled on it: it was not sent back (its
+    concern) and the operator accepted no card of it. Nobody asked for such an item, so a card for each
     false alarm would cost the operator more than the item is worth. Once
     only: an item that was dropped before (DROPPED_NOTE in its notes) and is
     open again is one the operator wants, so it gets its card."""
     import factory_noticed          # here: this module loads the ones that load it
+    obj = item.get("factory") or {}
+    triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
+    if obj.get("concern") or triage.get("confirmedBy") or obj.get("confirmedAt"):
+        return False
     return (verdict in ("retire", "merge") and factory_noticed.untouched(item)
             and DROPPED_NOTE.strip() not in (item.get("notes") or "")
             and not any(item["id"] in (other.get("dependencies") or [])
@@ -1640,9 +1645,9 @@ def groom_next(item, result, ctx) -> dict:
             pending.update(status="shipped", commit=result["commit"])
     if changes:
         pending["changes"] = changes
-    if drops:
-        pass                        # done above: nothing waits for the operator
-    elif verdict == "retire":
+    # A dropped item keeps it too: once it is open again its groom is reused,
+    # and the card must then have something to accept.
+    if verdict == "retire":
         pending["status"] = "discarded"
     elif verdict == "merge":
         pending["duplicateOf"] = result["duplicateOf"]

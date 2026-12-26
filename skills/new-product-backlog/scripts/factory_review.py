@@ -945,10 +945,9 @@ def review_input(item, cfg, data, ctx) -> dict:
         surfaces=_surfaces(ctx["backlog_path"], record),
         docNotes=copy.deepcopy(notes) if isinstance(notes, list) else [])
     if store.noticed_on(cfg):
-        payload["build"]["noticed"] = [{key: copy.deepcopy(entry[key]) for key in noticed.KEYS}
-                                       for entry in noticed.pending(item)
-                                       if entry["from"] == "build"]
+        payload["build"]["noticed"] = noticed.before(item, "build")
         payload["backlogItems"] = noticed.others(item, data)
+        payload["noticedBefore"] = noticed.before(item, "review")
     if isinstance(facts.get("filesOmitted"), int):
         payload["filesOmitted"] = facts["filesOmitted"]
     payload.update(stages.previous_problem(item))
@@ -1243,7 +1242,7 @@ def review_validate(result, item, ctx) -> list:
     if verdict == "pass" and real > 0:
         problems.append("verdict: pass must carry no entry of offDrawing that is real")
     if not problems:
-        noticed.look(result, item, ctx, head)
+        noticed.look(result, item, ctx, head, "review")
     return problems
 
 

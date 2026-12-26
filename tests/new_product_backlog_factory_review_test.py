@@ -2796,7 +2796,15 @@ class NextTest(Project):
         data = core.load(self.backlog)
         given = review.review_input(item, self.cfg, data, self.ctx())
         self.assertEqual(given["build"]["noticed"], [dict(entry, name="A")])
-        self.assertEqual(given["backlogItems"], [])
+        self.assertEqual((given["backlogItems"], given["noticedBefore"]), ([], []))
+        before = dict(entry, name="An earlier review's", **{"from": "review", "run": "run-0"})
+        again = copy.deepcopy(item)
+        again["factory"]["noticed"].append(before)
+        self.assertEqual([e["name"] for e in review.review_input(
+            again, self.cfg, data, self.ctx())["noticedBefore"]], ["An earlier review's"])
+        self.assertEqual(review.review_validate(passed(noticed=[entry]), again, self.ctx()), [])
+        self.assertEqual([e["name"] for e in review.review_next(
+            again, passed(), self.ctx())["factory"]["noticed"]], ["A", "B", "No test covers it"])
         for result, stage in ((passed(noticed=[entry]), "merge"),
                               (changes(noticed=[entry]), "build")):
             self.assertEqual(review.review_validate(result, item, self.ctx()), [])

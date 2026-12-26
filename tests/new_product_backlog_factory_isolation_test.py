@@ -246,6 +246,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.fenced = None      # a number: every run's texts hold a code fence, and how many did
         self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
         self.noticed = {}                   # what a build and a review run noticed, by who
+        self.grooms = {}                    # a groom's result for an item, by its name
         self.review_saw = None              # what that walk's review run found in its checkout
         self.build_saw = None               # the last build run's input
         self.chart = "COLOURS = ('red', 'blue')\n"      # what a build run writes
@@ -343,6 +344,8 @@ class FullDayIsolationTest(unittest.TestCase):
             return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
         if is_review(schema):
             return good(dict(copy.deepcopy(REVIEW), **self.noticed.get("review", {})))
+        if schema is stages.GROOM_SCHEMA and self.grooms:
+            return good(copy.deepcopy(self.grooms.get(self.given(spec)["item"]["name"], GROOM)))
         return good(copy.deepcopy(RESULTS.get(id(schema), self.triage)))
 
     def suggested(self, signs):
@@ -901,6 +904,95 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
     @requires_sandbox
+    @requires_sandbox
+    def test_what_a_build_noticed_is_dropped_or_built_and_the_operator_merges_it(self):
+        """What came of a shipped item goes round the factory itself: one the
+        groom finds not worth doing is discarded with no card,
+        and put back by the operator it gets a card whose Accept works. The
+        other is built, and waits for the operator though merging is on and
+        every other rule would let the factory merge it."""
+        def entry(name):
+            return {"kind": "defect", "name": name, "problem": "The app is wrong.",
+                    "where": ["src/app.py"], "seen": "Read.", "whyNot": "Another matter.",
+                    "from": "build", "run": "run-0"}
+        data = core.load(self.path)
+        core.edit_item(data, "BL-001", status="discarded")
+        core.edit_item(data, "BL-002", status="shipped")
+        core.set_factory(data, "BL-002", {
+            "stage": "done", "stageSince": store.iso(DAY), "attempts": {},
+            "noticed": [entry("Not worth it"), entry("Worth it")]})
+        core.save(self.path, data)
+        self.git("commit", "-q", "-m", "shipped before", "--", "docs/backlog")
+        cfg = store.load_config(self.path)
+        cfg["stages"]["select"]["perDay"] = 2
+        cfg["stages"]["triage"]["mode"] = "on"
+        cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{"name": "chart", "run": "test -f src/chart.py",
+                                                "timeoutSeconds": 60}]
+        cfg["merge"]["classes"]["code"] = ["src/**"]
+        cfg["merge"]["auto"] = ["code"]
+        store.save_config(self.path, cfg)
+        self.triage = dict(TRIAGE, scores={k: 2 for k in SCORES})       # nothing to ask
+        self.grooms = {"Not worth it": {"verdict": "retire", "summary": "It works as it is.",
+                                        "evidence": []}}
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        now = DAY
+
+        def ticks_until(what, reached):
+            nonlocal now
+            for _ in range(14):
+                self.exec_tick(now, what)
+                now += timedelta(minutes=10)
+                if reached():
+                    return
+            self.fail(f"never reached: {what}")
+
+        def item(name):
+            return next(i for i in core.load(self.path)["items"] if i["name"] == name)
+
+        # Both are added, selected and groomed. One is gone without a card.
+        ticks_until("the groom that drops one", lambda: any(
+            i["name"] == "Not worth it" and i["status"] == "discarded"
+            for i in core.load(self.path)["items"]))
+        gone, kept = item("Not worth it")["id"], item("Worth it")["id"]
+        self.assertEqual(self.last_event("noticed-dropped")["item"], gone)
+        self.assertNotIn("review-settled", [e["type"] for e in events.recent(self.path, 200)])
+
+        # The other is built and its pull request opened.
+        ticks_until("the pull request",
+                    lambda: ((item("Worth it").get("factory") or {}).get("pr") or {}).get("number"))
+        self.assertNotIn("factory", item("Not worth it"))
+        pr = self.row(kept)["pr"]
+        self.replan(log, {"pr view": self.view("OPEN", pr["head"],
+                                               self.git("rev-parse", "origin/main").strip())})
+        for _ in range(4):                      # past the time a merge waits
+            self.exec_tick(now, "while it waits for the operator")
+            now += timedelta(minutes=10)
+        self.assertEqual((self.stage_of(kept), self.row(kept)["pr"]["why"]), ("merge", ["noticed"]))
+        self.assertNotIn("pr merge", [c["key"] for c in gh_calls(log)])
+        [pull] = json.loads(json.dumps(factory.status(self.path, now=now)))["prs"]
+        self.assertEqual(pull["who"], "operator")
+        self.assertIn(asks.NOTICED["own"], [p["title"] for p in pull["ask"]["know"]])
+
+        # The operator wants the dropped one after all: its groom is used again,
+        # and this time they are asked. Accept does what the card says.
+        data = core.load(self.path)
+        core.edit_item(data, gone, status="new")
+        core.save(self.path, data)
+        self.git("commit", "-q", "-m", "kept", "--", "docs/backlog")
+        now += timedelta(days=1)
+        ticks_until("the card", lambda: self.stage_of(gone) == "decide")
+        shown, _ = self.entry(gone, now)
+        self.assertIs(shown["ask"]["offerAccept"], True)
+        self.accept_by_server(gone)
+        self.assertEqual(item("Not worth it")["status"], "discarded")
+        self.assertNotIn("factory", item("Not worth it"))
+
     def test_a_code_fence_in_the_runs_texts_costs_no_run_and_reaches_nobody(self):
         self.fenced = 0
         self.review_adds = {"ask": ASK, "findings": [

@@ -2472,6 +2472,7 @@ def build_input(item, cfg, data, ctx) -> dict:
     }
     if store.noticed_on(cfg):
         payload["backlogItems"] = noticed.others(item, data)
+        payload["noticedBefore"] = noticed.before(item, "build")
     payload.update(stages.previous_problem(item))
     return payload
 
@@ -3523,7 +3524,7 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     if dropped:
         facts["docNotesDropped"] = dropped
     store.write_json(store.runs_dir(backlog) / ctx["run"] / FACTS_FILE, facts)
-    noticed.look(result, item, ctx, head)
+    noticed.look(result, item, ctx, head, "build")
     return []
 
 

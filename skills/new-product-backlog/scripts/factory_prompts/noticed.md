@@ -10,12 +10,19 @@ same text at the same places, and a test compares them.
 ## build
    - `backlogItems`: every other item of the project's backlog, each with its `id`, `name`
      and `status`. It is only for `noticed` (see "What to return"): what is on it is known.
+   - `noticedBefore`: what an earlier build of this item put into `noticed` and nobody has
+     added to the backlog yet.
 {noticed}
 - `noticed`: at most 3 defects or gaps you met while working and did not fix, the most
   serious first. Code adds them to the project's backlog once this change is in, and a later
   build does them, so write each for somebody who has not seen this build. Something that has
   nothing to do with this item belongs here too. Do not go looking for some: hand over what
   you came across, and leave the field out when there is nothing.
+  - When `noticedBefore` holds something, your list takes its place. Hand over again, in the
+    same words, each entry that still holds. Leave out what is fixed now or was wrong, and
+    answer with an empty list when nothing is left.
+  - Say nothing of an entry in any other field of your answer. Those texts go into the pull
+    request, which may be public, and an entry can describe a weakness nobody has fixed yet.
   - What this item needs is never an entry. Do it now. The review checks this list for it.
   - Not an entry either: a step only the operator can take, a check after a deploy, a text
     for an instruction file, anything a decision or an assumption settled, a matter of
@@ -36,6 +43,8 @@ same text at the same places, and a test compares them.
 ## build_full
    - `backlogItems`: every other item of the project's backlog, each with its `id`, `name`
      and `status`. It is only for `noticed` (see "What to return"): what is on it is known.
+   - `noticedBefore`: what an earlier build of this item put into `noticed` and nobody has
+     added to the backlog yet.
 {noticed}
 - A sub-agent may report a defect or a gap it came across and that its task does not cover.
   You decide what becomes of it: what the item needs is done in this build, and the rest can
@@ -46,6 +55,11 @@ same text at the same places, and a test compares them.
   build does them, so write each for somebody who has not seen this build. Something that has
   nothing to do with this item belongs here too. Do not go looking for some: hand over what
   you came across, and leave the field out when there is nothing.
+  - When `noticedBefore` holds something, your list takes its place. Hand over again, in the
+    same words, each entry that still holds. Leave out what is fixed now or was wrong, and
+    answer with an empty list when nothing is left.
+  - Say nothing of an entry in any other field of your answer. Those texts go into the pull
+    request, which may be public, and an entry can describe a weakness nobody has fixed yet.
   - What this item needs is never an entry. Do it now. The review checks this list for it.
   - Not an entry either: a step only the operator can take, a check after a deploy, a text
     for an instruction file, anything a decision or an assumption settled, a matter of
@@ -71,6 +85,8 @@ same text at the same places, and a test compares them.
    - `backlogItems`: every other item of the project's backlog, each with its `id`, `name`
      and `status`. It is only for your own `noticed` (see "What to return"): what is on it is
      known.
+   - `noticedBefore`: what an earlier review of this item put into `noticed` and nobody has
+     added to the backlog yet.
 {noticed}
    Go through the build's `noticed` too. An entry the item itself needs was not to be put off:
    it goes into `unfinished`.
@@ -80,6 +96,13 @@ same text at the same places, and a test compares them.
   in, and a later build does them, so write each for somebody who has not seen this review.
   Do not go looking for some: hand over what you came across, and leave the field out when
   there is nothing. It changes nothing about your verdict.
+  - When `noticedBefore` holds something, your list takes its place. Hand over again, in the
+    same words, each entry that still holds. Leave out what is fixed now or was wrong, and
+    answer with an empty list when nothing is left.
+  - Say nothing of an entry, yours or the build's, in any other field of your answer. Those
+    texts go into the pull request, which may be public, and an entry can describe a weakness
+    nobody has fixed yet. The one exception is an entry that this item itself needs: it goes
+    into `unfinished`.
   - Never an entry: what this change breaks or leaves out (a finding, or `unfinished`), what
     the build's own `noticed` holds already, a step only the operator can take, a check after
     a deploy, a text for an instruction file, anything a decision or an assumption settled, a

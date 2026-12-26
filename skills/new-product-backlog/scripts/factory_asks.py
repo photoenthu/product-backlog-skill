@@ -527,6 +527,7 @@ NOTICED = {
     "own": "The factory proposed this work itself.",
     "own, text": ("It came up while {item} was being {done}. If you do not want it, close the "
                   "pull request."),
+    "own, card": "The factory proposed this work itself, so it will not merge it without you.",
     "head": "Noticed along the way",
     "entry": "{kind}: {name}. {problem} ({where}) {fate}",
     "added": "It is on the backlog as {item}.",
@@ -1899,6 +1900,9 @@ def card(item, plan=None, stale=None, target=None):
     # A rewrite alone is refused: the same button works without the changes.
     without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
     offer = not plan.get("refusal") and (without or (can and (reason is None or accept is not None)))
+    if offer and factory_noticed.proposed(item) and verdict not in (
+            "done", "retire", "split", "merge"):
+        notes.append(NOTICED["own, card"])
     merges = None
     if target and verdict == "merge" and refused is None:       # so it is open, and named
         merges = _said(CARD_TARGET, _target_marks(marks, target))

@@ -3786,6 +3786,7 @@ class InputTest(Project):
         self.cfg["stages"]["build"]["mode"] = "on"
         on = build.build_input(item, self.cfg, data, self.ctx())
         self.assertIn({"id": other, "name": "Another", "status": "new"}, on.pop("backlogItems"))
+        self.assertEqual(on.pop("noticedBefore"), [])
         self.assertEqual(on, off)
 
     def test_evidence_a_profile_a_skill_and_a_retry(self):
@@ -3970,7 +3971,8 @@ class ValidateTest(Validated):
             self.assertEqual(self.validate(built(noticed=odd), again=n > 0), [], repr(odd))
         # The file counts in the finished commit, where the build added it.
         self.assertEqual(self.validate(built(noticed=[self.NOTICED, 5]), again=True), [])
-        self.assertEqual(self.noticed_file(), {"entries": [self.NOTICED], "dropped": 1})
+        self.assertEqual(self.noticed_file(), {"entries": [self.NOTICED], "dropped": 1,
+                                               "replaces": True})
         answer = build.build_next(self.item, built(), self.ctx())
         self.assertEqual(answer["factory"]["noticed"],
                          [dict(self.NOTICED, **{"from": "build", "run": "run-1"})])
@@ -3984,9 +3986,23 @@ class ValidateTest(Validated):
         there, gone = dict(self.NOTICED, where=["src/old.py"]), dict(self.NOTICED, name="b")
         result = blocked(noticed=[there, gone])
         self.assertEqual(self.validate(result), [])
-        self.assertEqual(self.noticed_file(), {"entries": [there], "dropped": 1})
+        self.assertEqual(self.noticed_file(), {"entries": [there], "dropped": 1,
+                                               "replaces": False})
         answer = build.build_next(self.item, result, self.ctx())
         self.assertEqual((answer["stage"], len(answer["factory"]["noticed"])), ("decide", 1))
+
+    def test_a_rebuild_answers_for_what_the_build_before_it_noticed(self):
+        self.cfg["stages"]["build"]["mode"] = "on"
+        old = [dict(self.NOTICED, name=name, **{"from": "build", "run": "run-0"})
+               for name in ("The README is empty", "Fixed since")]
+        self.item["factory"]["noticed"] = old
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        self.assertEqual(self.validate(built()), [])                # it says nothing of them
+        self.assertNotIn("noticed", build.build_next(self.item, built(), self.ctx())["factory"])
+        self.assertEqual(self.validate(built(noticed=[self.NOTICED]), again=True), [])
+        got = build.build_next(self.item, built(), self.ctx())["factory"]["noticed"]
+        self.assertEqual([(e["name"], e["run"]) for e in got], [("The README is empty", "run-1")])
 
     def test_switched_off_the_field_is_let_through_and_not_kept(self):
         self.made()

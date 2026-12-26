@@ -129,13 +129,34 @@ def kept(raw, there, names=()) -> tuple:
     return found, len(raw) - len(found)
 
 
-def look(result, item, ctx, commit) -> None:
+def before(item, who) -> list:
+    """What earlier runs of `who` (build or review) left on the row and nobody
+    has settled, without the row's own keys: the run is told of it, and its
+    answer takes the place of it (look)."""
+    return [{key: entry[key] for key in KEYS} for entry in pending(item) if entry["from"] == who]
+
+
+def _answered(item, who) -> tuple:
+    """(kept, replaced): the row's entries as a new answer of `who` leaves
+    them, and those it takes the place of."""
+    held = on_row(item)
+    gone = [e for e in held if e["from"] == who and "item" not in e and "skipped" not in e]
+    return [e for e in held if e not in gone], gone
+
+
+def look(result, item, ctx, commit, who=None) -> None:
     """Write what is kept of `result` into the run's folder, for onto. Asked
     once the result has passed its stage's checks. `commit` is the commit
     whose files count. The names that are taken come from the run's own
     input.json (what it was told of the backlog), the item's name and its
     row. Never raises: whatever goes wrong here costs the entries, never the
-    run."""
+    run.
+
+    With `who` (build or review) a list in the result takes the place of what
+    earlier runs of that kind left on the row: the run was told of those
+    (before), and one that a rebuild has fixed since must not be added. A
+    result without a list replaces nothing, and so does a build that ended
+    blocked, which gives no `who`."""
     try:
         if not store.noticed_on(ctx["cfg"]) or FIELD not in result:
             return
@@ -148,7 +169,9 @@ def look(result, item, ctx, commit) -> None:
             told = None
         names = [row.get("name") for row in told if isinstance(row, dict)
                  and row.get("status") != "shipped"] if isinstance(told, list) else []
-        names += [item.get("name")] + [entry["name"] for entry in on_row(item)]
+        replaces = who is not None and isinstance(result[FIELD], list)
+        held = _answered(item, who)[0] if replaces else on_row(item)
+        names += [item.get("name")] + [entry["name"] for entry in held]
 
         def there(path) -> bool:
             try:
@@ -157,7 +180,8 @@ def look(result, item, ctx, commit) -> None:
                 return False
 
         entries, dropped = kept(result[FIELD], there, names)
-        store.write_json(folder / FILE, {"entries": entries, "dropped": dropped})
+        store.write_json(folder / FILE, {"entries": entries, "dropped": dropped,
+                                         "replaces": replaces})
     except Exception:
         return
 
@@ -183,18 +207,18 @@ def in_order(entries) -> list:
 
 
 def _looked(ctx) -> tuple:
-    """(entries, dropped) that look wrote for this run; nothing for a file
-    that is missing or in another shape."""
+    """(entries, dropped, replaces) that look wrote for this run; nothing for
+    a file that is missing or in another shape."""
     try:
         found = json.loads((store.runs_dir(ctx["backlog_path"]) / ctx["run"] / FILE)
                            .read_text(encoding="utf-8"))
         entries, dropped = found["entries"], found["dropped"]
     except (OSError, ValueError, RecursionError, KeyError, TypeError):
-        return [], 0
+        return [], 0, False
     if not (isinstance(entries, list) and store._whole(dropped, 0, 10 ** 6)):
-        return [], 0
+        return [], 0, False
     good = [entry for entry in entries if isinstance(entry, dict) and set(entry) == set(KEYS)]
-    return good, dropped + len(entries) - len(good)
+    return good, dropped + len(entries) - len(good), found.get("replaces") is True
 
 
 def _size(obj) -> int:
@@ -205,15 +229,17 @@ def _size(obj) -> int:
 def onto(item, answer, ctx, who) -> dict:
     """A stage's `answer` with what its run noticed added to the row's
     record, and a `noticed` event with how many were kept and dropped. `who`
-    is build or review. What the row holds already stays as it is, first. On
-    a row that is nearly full the new entries are dropped from the end, never
-    the answer. Runs under the write lock: it reads one small file."""
+    is build or review. What the row holds already stays as it is, first, but
+    for what this answer takes the place of (look), which the event counts as
+    `replaced`. On a row that is nearly full the new entries are dropped from
+    the end, never the answer. Runs under the write lock: it reads one small
+    file."""
     if not store.noticed_on(ctx["cfg"]):
         return answer
-    entries, dropped = _looked(ctx)
-    if not entries and not dropped:
+    entries, dropped, replaces = _looked(ctx)
+    held, gone = _answered(item, who) if replaces else (list(on_row(item)), [])
+    if not entries and not dropped and not gone:
         return answer
-    held = list(on_row(item))
     known = {name_key(entry["name"]) for entry in held}
     fresh = [dict(entry, **{"from": who, "run": ctx["run"]}) for entry in entries
              if name_key(entry["name"]) not in known]
@@ -224,12 +250,25 @@ def onto(item, answer, ctx, who) -> dict:
             dict(row, noticed=held + fresh)) > core.FACTORY_MAX_BYTES - ROOM):
         fresh.pop()
     dropped += len(entries) - len(fresh)
-    out = dict(answer, events=list(answer.get("events") or [])
-               + [["noticed", {"run": ctx["run"], "from": who, "kept": len(fresh),
-                               "dropped": dropped}]])
-    if fresh:
-        out["factory"] = dict(answer.get("factory") or {}, noticed=held + fresh)
+    said = {"run": ctx["run"], "from": who, "kept": len(fresh), "dropped": dropped}
+    if gone:
+        said["replaced"] = len(gone)
+    out = dict(answer, events=list(answer.get("events") or []) + [["noticed", said]])
+    if fresh or gone:
+        out["factory"] = dict(answer.get("factory") or {}, noticed=(held + fresh) or None)
     return out
+
+
+def shed(obj) -> tuple:
+    """(the row without the entries nobody has settled, how many they were).
+    For a stage's answer the row has no room for: what a run noticed must
+    never cost another run's paid result (factory._settle)."""
+    held = on_row({"factory": obj})
+    left = [e for e in held if "item" in e or "skipped" in e]
+    if len(left) == len(held):
+        return obj, 0
+    out = {key: value for key, value in obj.items() if key != FIELD}
+    return dict(out, noticed=left) if left else out, len(held) - len(left)
 
 
 # ---------------------------------------------------- an item of this origin ----
@@ -247,12 +286,15 @@ def origin(source, who, name, description, now) -> dict:
             "text": text_hash(name, description)}
 
 
-def inherited(item, name, description) -> dict | None:
-    """The `origin` of a part of `item`, with a hash of the part's own text,
-    or None when the item has none."""
-    if not proposed(item):
-        return None
-    return dict(item["origin"], text=text_hash(name, description))
+ACCEPTED = "accepted"
+"""`origin.text` of an item whose text the operator has accepted. It is no
+hash, so the item never counts as untouched."""
+
+
+def inherited(item) -> dict | None:
+    """The `origin` of a part of `item`, or None when the item has none. The
+    operator accepted the split, so no groom drops a part by itself."""
+    return dict(item["origin"], text=ACCEPTED) if proposed(item) else None
 
 
 def proposed(item) -> bool:

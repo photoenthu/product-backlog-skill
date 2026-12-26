@@ -2595,6 +2595,10 @@ class GroomNextTest(GroomRepo):
                 self.assertEqual(answer["events"], [["noticed-dropped", dict(said, name=name)]])
                 item = self.apply(answer)
                 self.assertEqual(item["status"], "discarded")
+                # Its groom is reused once it is open again: there is something to accept.
+                self.assertEqual(item["factory"]["groom"]["pending"],
+                                 {"status": "discarded"} if "duplicateOf" not in said
+                                 else {"duplicateOf": self.b})
                 self.assertTrue(item["notes"].endswith(line + stages.DROPPED_NOTE), item["notes"])
                 # The operator wants it after all: from now on it is asked about.
                 data = self.data()
@@ -2619,6 +2623,16 @@ class GroomNextTest(GroomRepo):
         asks_(result={"verdict": "split", "summary": "Two.", "evidence": [], "parts": parts})
         self.proposed(description="The operator wrote this.")
         asks_()
+        # Somebody has ruled on it: it was sent back, or a card of it was accepted.
+        for ruled in ({"concern": "Look again."}, {"confirmedAt": at(GNOW)},
+                      {"triage": {"confirmedBy": "cli"}}):
+            self.proposed()
+            data = self.data()
+            item = core.get_item(data, self.a)
+            self.assertTrue(noticed.untouched(item))
+            self.assertTrue(stages._drops(item, "retire", data))
+            item["factory"].update(ruled)
+            self.assertFalse(stages._drops(item, "retire", data), ruled)
         self.proposed()
         data = self.data()
         core.edit_item(data, self.b, dependencies=[self.a])

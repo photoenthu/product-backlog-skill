@@ -2062,10 +2062,12 @@ function fxReviewCard(entry) {
   const routed = accept && !noRoute && !!triage;
   let route = null;
   if (routed) {
-    const options = ROUTES.filter(function (r) { return !(doorFound && r === "hands-off"); });
+    // Neither is merged by the factory: a flagged item, and one it proposed itself.
+    const yours = doorFound || entry.factoryProposed === true;
+    const options = ROUTES.filter(function (r) { return !(yours && r === "hands-off"); });
     const proposed = ROUTES.indexOf(triage.route) >= 0 ? triage.route : null;
     let selected = proposed && options.indexOf(proposed) >= 0 ? proposed : "";
-    if (proposed === "hands-off" && doorFound) selected = "operator-merges";
+    if (proposed === "hands-off" && yours) selected = "operator-merges";
     route = { proposed: proposed, selected: selected, options: options, words: ROUTE_WORDS };
   }
   const hasPending = Object.keys(pending).length > 0;
@@ -2113,8 +2115,10 @@ function fxReadyRows(board) {
   ["build", "questions"].forEach(function (stage) {
     const list = board && Array.isArray(board[stage]) ? board[stage] : [];
     list.forEach(function (it) {
-      const route = it && it.triage && typeof it.triage.route === "string" && it.triage.route
+      let route = it && it.triage && typeof it.triage.route === "string" && it.triage.route
         ? it.triage.route : "not chosen yet";
+      // The operator merges what the factory proposed itself, whatever its route.
+      if (route === "hands-off" && it.factoryProposed === true) route = "operator-merges";
       const count = function (v) {
         return Array.isArray(v) ? v.filter(function (x) { return !!x && typeof x === "object"; }).length : 0;
       };
