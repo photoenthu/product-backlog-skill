@@ -733,6 +733,34 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .dx-write[hidden], .dx-change[hidden] { display: none; }
 .dx-assumed { color: var(--muted); }
 .dx-assumed-group + .dx-assumed-group, #dx-settled + .dx-assumed-group { margin-top: 10px; }
+/* A drawing: boxes for the parts of a screen, never controls. */
+.dx-drawing-card .dx-headline { font-size: 15px; }
+.dx-drawing-card .fx-card-actions .fx-detail { margin-top: 0; }
+.dx-screen, .dx-screen + .fx-ask-head { margin-top: 14px; border-top: 1px dashed var(--border-2); padding-top: 12px; }
+.dx-drawing { max-width: 960px; margin-top: 8px; border: 1px solid var(--border-2); border-radius: 8px; padding: 8px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+.dx-drawing-row { display: flex; gap: 8px; }
+.dx-area { flex: 1 1 0; min-width: 0; border: 1px dashed var(--border-2); border-radius: 6px; padding: 6px 8px; }
+.dx-area-main { flex-grow: 2; }
+.dx-area-over { border-style: solid; border-width: 2px; }
+.dx-area-title { font-size: 11.5px; color: var(--muted); }
+.dx-area-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; }
+.dx-part { overflow-wrap: anywhere; min-width: 0; }
+.dx-part-heading { font-weight: 700; font-size: 14px; }
+.dx-part-field, .dx-part-choice, .dx-part-list, .dx-part-table, .dx-part-image {
+  border: 1px solid var(--border-2); border-radius: 4px; padding: 3px 8px; }
+.dx-part-field { min-width: 140px; color: var(--muted); }
+.dx-part-choice { border-radius: 14px; }
+.dx-part-choice::before { content: "\25CB" / ""; margin-right: 6px; color: var(--muted); }
+/* Filled and flat, so a drawn button is not taken for one of the card's own. */
+.dx-part-button { background: var(--surface-3); border-radius: 4px; padding: 4px 12px; font-weight: 600; }
+.dx-part-link .dx-part-label { text-decoration: underline; }
+/* Alone they fill the row; beside another part they share it. */
+.dx-part-image, .dx-part-table, .dx-part-list { flex: 1 1 180px; padding: 10px 8px; }
+.dx-part-word { color: var(--muted); }
+.dx-new { margin-left: 6px; font-size: 10.5px; font-weight: 700; padding: 0 5px; border-radius: 4px;
+  border: 1px solid var(--border-2); color: var(--accent); }
+@media (max-width: 680px) { .dx-drawing-row { flex-direction: column; } .dx-area { flex: none; } }
 
 /* ---------- Auto-prioritize view ---------- */
 .pz {
@@ -1707,7 +1735,7 @@ function factoryHealth(status, nowMs) {
   const outlived = run && st.lastOutcome === "error" && lastTick > 0 && heartbeat < lastTick;
   if (run && !outlived) {
     return { state: "running",
-      label: "Running " + run.stage + (run.item ? " for " + run.item : ""),
+      label: "Running " + (run.stage === "wireframe" ? "drawing" : run.stage) + (run.item ? " for " + run.item : ""),
       detail: "Started " + minutes(Date.parse(run.startedAt || "") || nowMs) + " minutes ago." };
   }
   if (st.hold && typeof st.hold === "object") {
@@ -2610,7 +2638,8 @@ function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
       const settling = stage === "decide" || stage === "build";
       const questions = isObj(it.questions) ? it.questions : {};
       const canContinue = stage === "decide" && !it.review && isText(questions.screenedAt) &&
-        !open.length && !isText(it.confirmedAt);
+        !open.length && !isText(it.confirmedAt) &&
+        !(isObj(it.drawingAsk) && it.drawingAsk.state !== "approved");   // approved, never continued
       if (!open.length && !(settling && (decisions.length || objects(stored).length || canContinue))) return;
       const ask = isObj(it.questionsAsk) ? it.questionsAsk : {};
       const sent = {};
@@ -2667,8 +2696,9 @@ function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
 
 // <dxCount>
 /* What waits for the operator in the Decisions tab: every open decision on
-   an item at decide, and every item at decide waiting for Continue
-   (screened, no review, nothing open, not confirmed). The server's rule
+   an item at decide, every drawing they can answer now, and every item at
+   decide waiting for Continue (screened, no review, nothing open, not
+   confirmed, no drawing nobody approved). The server's rule
    (decisions.open, factory decisions): an item sent back keeps its
    decisions until a groom clears them, and they wait for nobody. The tab's
    badge and the Factory tab's "Needs you" line both show it. */
@@ -2683,14 +2713,64 @@ function dxCount(board) {
         return isObj(d) && !isObj(d.answer);
       }).length;
       const q = isObj(it.questions) ? it.questions : {};
+      const drawing = isObj(it.drawingAsk) ? it.drawingAsk.state : "approved";
       const waits = stage === "decide" && !it.review && typeof q.screenedAt === "string" && q.screenedAt !== "" &&
-        !open && !(typeof it.confirmedAt === "string" && it.confirmedAt !== "");
-      n += open + (waits ? 1 : 0);
+        !open && !(typeof it.confirmedAt === "string" && it.confirmedAt !== "") && drawing === "approved";
+      n += open + (waits ? 1 : 0) + (drawing === "waits" ? 1 : 0);
     });
   });
   return n;
 }
 // </dxCount>
+
+// <dxDrawings>
+/* The drawings to show in the Decisions tab: one for each item at decide whose
+   drawing nobody approved yet, oldest stageSince first. One that cannot be
+   answered yet (a question is open, a suggestion waits) is shown too: its
+   card says what comes first. The words come from the entry's drawingAsk
+   (factory_asks.drawing_card), which the server cleans. */
+function dxDrawings(board) {
+  const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
+  const list = isObj(board) && Array.isArray(board.decide) ? board.decide : [];
+  const found = list.filter(function (it) {
+    return isObj(it) && isObj(it.drawingAsk) && ["waits", "open", "review"].indexOf(it.drawingAsk.state) >= 0;
+  }).map(function (it) {
+    return { id: String(it.id), name: typeof it.name === "string" ? it.name : "", since: it.stageSince,
+      ask: it.drawingAsk };
+  });
+  found.sort(function (a, b) {
+    const x = String(a.since), y = String(b.since);
+    if (x !== y) return x < y ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  return found;
+}
+// </dxDrawings>
+
+// <dxDrawingRows>
+/* How the areas of one screen stand on the page: left, main and right side by
+   side in one row, top and bottom across, and what opens on top in a box of
+   its own. The areas come in the server's order. */
+function dxDrawingRows(areas) {
+  const rows = [];
+  (Array.isArray(areas) ? areas : []).forEach(function (a) {
+    if (!a || typeof a !== "object" || !Array.isArray(a.rows)) return;
+    const kind = a.place === "over" ? "over"
+      : ["left", "main", "right"].indexOf(a.place) >= 0 ? "middle" : "wide";
+    const last = rows[rows.length - 1];
+    if (kind === "middle" && last && last.kind === "middle") last.areas.push(a);
+    else rows.push({ kind: kind, areas: [a] });
+  });
+  return rows;
+}
+// </dxDrawingRows>
+
+// <fxStageName>
+/* A stage's name as the operator reads it, as factory_asks.stage_name says it. */
+function fxStageName(stage) {
+  return stage === "wireframe" ? "drawing" : stage;
+}
+// </fxStageName>
 
 // <dxShareText>
 /* The two shares of the operator's answers (status.decisions.shares): the
@@ -4329,7 +4409,7 @@ function fxSettledText(settled, id) {
   }
   if (settled.action === "accept") {
     return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
-      (settled.stage ? ", now at " + settled.stage : ", left the factory") + "." + left;
+      (settled.stage ? ", now at " + (settled.stage === "wireframe" ? "drawing" : settled.stage) : ", left the factory") + "." + left;
   }
   if (settled.action === "send-back") return who + ": sent back to groom.";
   return who + ": removed from the factory. It is not selected again." + left;
@@ -4598,7 +4678,7 @@ function fxStaleRowEl(row) {
   const again = fxGroomAgainButton(row.id, row.since, row.note, ui);
   ui.el = h("li", { class: "fx-stale", "data-id": row.id },
     h("span", { class: "ts" }, row.id),
-    row.name + " (at " + row.stage + ") may be out of date: " + row.signal + ". ",
+    row.name + " (at " + fxStageName(row.stage) + ") may be out of date: " + row.signal + ". ",
     again, err.box);
   if (fxUI.busy[String(row.id)]) ui.busy(true);
   return ui.el;
@@ -4872,7 +4952,7 @@ function fxBoardPanel(fx) {
     .map(function (r) { return r.id; });
   const rows = FX_STAGES.filter(function (s) { return (fx.board[s] || []).length; }).map(function (s) {
     return h("tr", null,
-      h("th", { scope: "row" }, s),
+      h("th", { scope: "row" }, fxStageName(s)),
       h("td", null, fx.board[s].map(function (it) {
         const tries = (it.attempts && it.attempts[s]) || 0;
         const line = it.id + " " + it.name +
@@ -4923,7 +5003,7 @@ function fxRecordPanel(fx) {
    (or an object in a list) is shown as JSON. The caller puts it in textContent. */
 function fxEventText(e) {
   const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
-                 "check", "to", "result", "by", "changes", "moved", "held", "count", "conflicts", "branch", "detail",
+                 "check", "to", "result", "by", "changes", "moved", "held", "count", "round", "screens", "conflicts", "branch", "detail",
                  "error", "reason", "file", "left", "who", "why", "docNotesDropped", "instructions"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
@@ -5141,6 +5221,7 @@ function dxCardError(id, where) {
 
 function dxSettledText(settled, id) {
   if (!settled || typeof settled !== "object") return id + ": done.";
+  if (settled.action === "approve" || settled.action === "change") return id + ": " + settled.summary + ".";
   if (settled.summary) return (settled.item || id) + " " + settled.summary + ".";
   return fxSettledText(settled, id);
 }
@@ -5279,7 +5360,7 @@ function dxOpenEl(card, d, ui) {
     d.suggestion ? h("div", { class: "fx-detail fx-pre dx-suggestion" }, d.suggestion.text) : null,
     settling ? controls.slice(1)
       : h("div", { class: "fx-detail dx-readonly" }, "It can be answered when " + card.id +
-          " is at decide or build. It is at " + card.stage + " now."),
+          " is at decide or build. It is at " + fxStageName(card.stage) + " now."),
     d.detail || d.flaggedBy ? dxFold("decision:" + card.id + ":" + d.id, "Exact meaning", exact) : null);
 }
 
@@ -5359,7 +5440,7 @@ function dxCardEl(card) {
   const canChange = card.stage === "decide" || card.stage === "build";
   const kids = [h("div", { class: "fx-card-head" },
     h("strong", { class: "fx-card-title" }, card.id + " " + card.name),
-    h("span", { class: "fx-tag" }, "at " + card.stage + " since " + fxWhen(card.since)))];
+    h("span", { class: "fx-tag" }, "at " + fxStageName(card.stage) + " since " + fxWhen(card.since)))];
   if (card.open.length) {
     kids.push(h("div", { class: "fx-ask-head dx-headline" }, card.headline));
     kids.push(h("div", { class: "dx-decisions" }, card.open.map(function (d) { return dxOpenEl(card, d, ui); })));
@@ -5396,10 +5477,95 @@ function dxCardEl(card) {
   return ui.el;
 }
 
+/* One part of a drawing, as a plain box that says what it is. It is a picture
+   of the part: nothing in it can be pressed or typed in. */
+function dxPartEl(part) {
+  return h("span", { class: "dx-part dx-part-" + part.kind },
+    part.word ? h("span", { class: "dx-part-word" }, part.word + ": ") : null,
+    h("span", { class: "dx-part-label" }, part.label),
+    part.new ? h("span", { class: "dx-new" }, "NEW") : null);
+}
+function dxAreaEl(area) {
+  return h("div", { class: "dx-area dx-area-" + area.place },
+    h("div", { class: "dx-area-title" }, area.title),
+    area.rows.map(function (row) { return h("div", { class: "dx-area-row" }, row.map(dxPartEl)); }));
+}
+function dxListEls(head, texts) {
+  return head ? [h("div", { class: "fx-ask-head" }, head),
+    h("ul", { class: "fx-ask-list" }, texts.map(function (t) { return h("li", null, t); }))] : null;
+}
+function dxScreenEl(screen) {
+  return h("div", { class: "dx-screen" },
+    h("div", { class: "fx-card-head" }, h("strong", { class: "fx-card-title" }, screen.title),
+      h("span", { class: "fx-tag" }, screen.tag)),
+    screen.reach ? h("div", { class: "fx-detail" }, screen.reach) : null,
+    h("div", { class: "dx-drawing" }, dxDrawingRows(screen.areas).map(function (row) {
+      return h("div", { class: "dx-drawing-row dx-drawing-" + row.kind }, row.areas.map(dxAreaEl));
+    })),
+    dxListEls(screen.actionsHead, screen.actions), dxListEls(screen.casesHead, screen.cases));
+}
+
+/* A drawing that waits: what changes, each screen as boxes, why, and the two
+   answers. The answers are there only when the server says so (ask.approve):
+   else ask.note stands in their place. Both name the stageSince the card was
+   drawn from, so a drawing made since then is never approved unseen. */
+function dxDrawingEl(d) {
+  const ask = d.ask, key = "drawing:" + d.id;
+  const err = dxCardError(d.id, key);
+  const ui = fxActionUI(err.say, []);
+  ui.where = err.where;
+  const forget = function (k) { return k === key; };
+  const kids = [h("div", { class: "fx-card-head" },
+      h("strong", { class: "fx-card-title" }, d.id + " " + d.name),
+      h("span", { class: "fx-tag" }, "since " + fxWhen(d.since))),
+    h("div", { class: "fx-ask-head dx-headline" }, ask.headline),
+    ask.changes ? h("div", { class: "fx-ask" }, ask.changes) : null,
+    ask.screens.map(dxScreenEl),
+    ask.why ? [h("div", { class: "fx-ask-head" }, ask.whyHead), h("div", { class: "fx-ask" }, ask.why)] : null,
+    ask.considered ? [h("div", { class: "fx-ask-head" }, ask.consideredHead),
+      h("div", { class: "fx-ask" }, ask.considered)] : null,
+    dxListEls(ask.askedHead, ask.asked)];
+  const files = ask.screens.filter(function (s) { return s.file; });
+  if (files.length) {
+    kids.push(dxFold("files:" + d.id, "Full detail", files.map(function (s) {
+      return h("div", { class: "fx-detail" }, s.title + ": " + s.file);
+    })));
+  }
+  if (ask.approve) {
+    const approve = h("button", { class: "btn small primary", type: "button", "data-action": "approve-drawing",
+      onClick: function () {
+        // An approval would drop a change they wrote and did not send.
+        if (dxLine(note.value)) {
+          ui.say("You wrote a change. Press Ask for changes to send it, or empty the box to approve.");
+          return;
+        }
+        dxSend(d.id, "/api/factory/drawing", { id: d.id, since: d.since, action: "approve" }, ui, forget);
+      } }, "Approve");
+    const note = dxField(key, "What to change in the drawing of " + d.id,
+      "What should be different? (1 to 500 characters)", 500);
+    const change = h("button", { class: "btn small", type: "button", "data-action": "change-drawing",
+      onClick: function () {
+        const text = dxLine(note.value);
+        if (!text) { ui.say("Say what should be different first."); return; }
+        dxSend(d.id, "/api/factory/drawing", { id: d.id, since: d.since, action: "change", note: text }, ui, forget);
+      } }, "Ask for changes");
+    ui.controls.push(approve, note, change);
+    kids.push(h("div", { class: "fx-card-actions" }, approve, h("span", { class: "fx-detail" }, ask.approve)),
+      h("div", { class: "fx-card-actions" }, note, change));
+  } else {
+    kids.push(h("div", { class: "fx-detail dx-drawing-note" }, ask.note));
+  }
+  kids.push(err.box);
+  ui.el = h("div", { class: "fx-card dx-card dx-drawing-card", "data-id": d.id, "data-dx-item": d.id }, kids);
+  if (dxUI.busy[d.id]) ui.busy(true);
+  return ui.el;
+}
+
 /* "Waiting on you" holds the cards of items at decide or build; an item
    anywhere else that still has an open decision (sent back, parked) is
-   listed under it, in "Not at decide": nothing is applied to it there. */
-function dxWaitingPanel(fx, cards) {
+   listed under it, in "Not at decide": nothing is applied to it there. The
+   drawings come after the questions, which are answered first. */
+function dxWaitingPanel(fx, cards, drawings) {
   const settling = function (c) { return c.stage === "decide" || c.stage === "build"; };
   const waiting = cards.filter(function (c) { return settling(c) && (c.open.length || c.canContinue); });
   const away = cards.filter(function (c) { return !settling(c) && c.open.length; });
@@ -5409,8 +5575,8 @@ function dxWaitingPanel(fx, cards) {
     : mode === "report"
       ? "The factory chooses nothing by itself in this project. An item goes on only when you have answered its questions or pressed Continue."
       : "The factory asks no new questions in this project. What is here was asked before.";
-  const body = [waiting.length
-    ? h("div", { class: "fx-cards", id: "dx-waiting" }, waiting.map(dxCardEl))
+  const body = [waiting.length || drawings.length
+    ? h("div", { class: "fx-cards", id: "dx-waiting" }, waiting.map(dxCardEl), drawings.map(dxDrawingEl))
     : h("div", { class: "fx-detail", id: "dx-waiting" }, "Nothing is waiting for your answer.")];
   if (away.length) {
     body.push(h("div", { class: "fx-subhead" }, "Not at decide"));
@@ -5418,7 +5584,7 @@ function dxWaitingPanel(fx, cards) {
       "They are not counted as waiting."));
     body.push(h("div", { class: "fx-cards", id: "dx-away" }, away.map(dxCardEl)));
   }
-  return fxPanel("Waiting on you", sub, null, body);
+  return fxPanel("Waiting on you", sub + (drawings.length ? " A drawing always waits for you." : ""), null, body);
 }
 
 /* Settled decisions, newest answer first (at most 50), with Change while the
@@ -5572,7 +5738,7 @@ function renderDecisions() {
   dxUI.drawn = {};
   dxUI.folds = {};
   const cards = dxCardsNow(fx);
-  const panels = [dxWaitingPanel(fx, cards), dxSettledPanel(cards), dxPrecedentsPanel(fx), dxSharesPanel(fx)];
+  const panels = [dxWaitingPanel(fx, cards, dxDrawings(fx.board)), dxSettledPanel(cards), dxPrecedentsPanel(fx), dxSharesPanel(fx)];
   Object.keys(dxUI.details).forEach(function (key) { if (!dxUI.folds[key]) delete dxUI.details[key]; });
   if (fxUI.loadError) root.append(h("div", { class: "band error" }, "Could not refresh. " + fxUI.loadError));
   if (dxUI.error) root.append(h("div", { class: "band error" }, dxUI.error));

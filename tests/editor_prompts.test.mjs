@@ -44,6 +44,9 @@ const dxCards = extract("dxCards");
 const dxDeadlineText = extract("dxDeadlineText");
 const dxAskLines = extract("dxAskLines");
 const dxCount = extract("dxCount");
+const dxDrawings = extract("dxDrawings");
+const dxDrawingRows = extract("dxDrawingRows");
+const fxStageName = extract("fxStageName");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
 const dxDecideBody = extract("dxDecideBody");
@@ -100,7 +103,8 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
-                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxShareText", "dxPrecedentRows",
+                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows",
+                    "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText"]) {
@@ -431,6 +435,8 @@ const running = fx({ state: { lastTick: "2026-12-14T14:00:00Z", run: {
   heartbeat: "2026-12-14T14:59:30Z" } } });
 assert.equal(factoryHealth(running, T).state, "running");
 assert.equal(factoryHealth(running, T).label, "Running build for BL-012");
+const drawingRun = fx({ state: Object.assign({}, running.state, { run: Object.assign({}, running.state.run, { stage: "wireframe" }) }) });
+assert.equal(factoryHealth(drawingRun, T).label, "Running drawing for BL-012");
 assert.match(factoryHealth(running, T).detail, /60 minutes ago/);
 const probing = fx({ state: { lastTick: "2026-12-14T14:59:00Z", run: {
   stage: "probe", item: null, startedAt: "2026-12-14T14:59:00Z",
@@ -649,6 +655,8 @@ assert.equal(fxEventText({ type: "prioritize-skipped", reason: "the outcome goal
 assert.equal(fxEventText({ type: "x", items: [], detail: "", error: null, ts: "t" }), "x");
 assert.equal(fxEventText({ type: "x", changes: { name: "<b>N</b>" }, waiting: true }),
              'x · changes {"name":"<b>N</b>"}');
+assert.equal(fxEventText({ type: "wireframe-drawn", item: "BL-1", round: 2, screens: 1 }),
+  "wireframe-drawn · item BL-1 · round 2 · screens 1");
 assert.equal(fxEventText({ type: "x", items: [{ id: "BL-1" }, "BL-2"] }),
              'x · items {"id":"BL-1"}, BL-2');
 
@@ -1044,6 +1052,8 @@ assert.equal(fxSettledText({ item: "BL-015", action: "accept", mergedInto: "BL-0
   "BL-015: merged into BL-012. Its pull request #5 stays open on GitHub: merge or close it there.");
 assert.equal(fxSettledText({ item: "BL-015", action: "remove", left: "Its branch b stays on GitHub" }, "BL-015"),
   "BL-015: removed from the factory. It is not selected again. Its branch b stays on GitHub.");
+assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: "wireframe" }, "BL-015"),
+  "BL-015: accepted, now at drawing.");
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: null, route: null }, "BL-015"),
   "BL-015: accepted, left the factory.");
 
@@ -1571,6 +1581,43 @@ assert.equal(dxCount({ decide: [{ id: "w", decisions: [dOpen, dByCli] }], groom:
 for (const none of [undefined, null, {}, { decide: "x" }, { decide: [null] }]) {
   assert.equal(dxCount(none), 0, JSON.stringify(none));
 }
+
+/* ---------- dxDrawings, dxDrawingRows, fxStageName ---------- */
+const drawingAsk = (state) => ({ state, headline: "One new screen", screens: [] });
+const drawnItem = (id, since, state, more) => Object.assign(
+  { id, name: "Reset " + IMG, stageSince: since, drawingAsk: drawingAsk(state) }, more);
+const drawnBoard = { decide: [drawnItem("BL-3", "t2", "waits"), drawnItem("BL-2", "t1", "open"),
+  drawnItem("BL-1", "t2", "review"), drawnItem("BL-4", "t0", "approved"),
+  drawnItem("BL-7", "t0", "closed"), { id: "BL-5" }, null, 7],
+  build: [drawnItem("BL-6", "t0", "elsewhere")] };
+assert.deepEqual(dxDrawings(drawnBoard).map((d) => d.id), ["BL-2", "BL-1", "BL-3"]);   // oldest first
+assert.equal(dxDrawings(drawnBoard)[0].name, "Reset " + IMG);                          // text, as it is
+for (const none of [undefined, null, 5, {}, { decide: "x" }, { decide: [{ drawingAsk: [] }] }]) {
+  assert.deepEqual(dxDrawings(none), [], JSON.stringify(none));
+}
+
+const place = (p) => ({ place: p, title: p, rows: [] });
+assert.deepEqual(dxDrawingRows(["top", "left", "main", "right", "bottom", "over"].map(place))
+  .map((r) => [r.kind, r.areas.map((a) => a.place)]),
+  [["wide", ["top"]], ["middle", ["left", "main", "right"]], ["wide", ["bottom"]], ["over", ["over"]]]);
+assert.deepEqual(dxDrawingRows([place("main")]).map((r) => r.kind), ["middle"]);
+for (const odd of [undefined, null, "x", {}, [null, 5, { place: "main" }]]) {
+  assert.deepEqual(dxDrawingRows(odd), [], JSON.stringify(odd));
+}
+
+assert.equal(fxStageName("wireframe"), "drawing");
+for (const s of ["groom", "decide", "merge", "constructor", ""]) assert.equal(fxStageName(s), s);
+
+// A drawing that waits is counted once and is never offered Continue.
+const drawnToo = (state) => Object.assign({}, waitingOnly, { drawingAsk: drawingAsk(state) });
+assert.equal(dxCount({ decide: [drawnToo("waits")] }), 1);
+assert.equal(dxCount({ decide: [Object.assign({}, confirmed, { drawingAsk: drawingAsk("waits") })] }), 1);
+assert.equal(dxCount({ decide: [{ id: "w", decisions: [dOpen], drawingAsk: drawingAsk("open") }] }), 1);
+assert.equal(dxCount({ decide: [drawnToo("approved")] }), 1);          // approved: Continue waits
+assert.equal(dxCount({ decide: [drawnToo("closed")] }), 0);
+assert.equal(dxCount({ build: [drawnToo("elsewhere")] }), 0);
+assert.deepEqual(cardsOf({ decide: [drawnToo("waits")] }, DNOW, "on").filter((c) => c.canContinue), []);
+assert.equal(cardsOf({ decide: [drawnToo("approved")] }, DNOW, "on")[0].canContinue, true);
 
 /* ---------- dxShareText: the two shares ---------- */
 assert.deepEqual(dxShareText({ recommended: { agreed: 3, total: 4 }, precedent: { agreed: 1, total: 2 } }), [
