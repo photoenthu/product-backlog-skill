@@ -23,7 +23,7 @@ escalation trigger 1). The factory does not.
 4. After approval, a real difference in the finished build goes back to the build; a small one
    is reported under "Before you merge".
 5. Nothing is approved by silence. There is no deadline.
-6. Off by default in each project. nibmate gets it only at the maintainer's word.
+6. Off by default in each project. Another project gets it only at the maintainer's word.
 
 ## Words
 
@@ -323,8 +323,8 @@ An entry that says "the spec says" corrects the text above.
 
 # Settled while building
 
-Entries 32 to 50 are what the build settled beyond the plan or against it. An entry that changes a
-sentence above says which. Entry 51 lists the limits that came with them.
+Entries 32 to 50 and 52 to 55 are what the build settled beyond the plan or against it. An entry that
+changes a sentence above says which. Entries 51 and 56 list the limits that came with them.
 
 32. **"What happens" follows the drawing.** On the card the actions stand in the order the parts are
     drawn in, and no action is listed for a part that is not drawn.
@@ -413,3 +413,8 @@ sentence above says which. Entry 51 lists the limits that came with them.
     (`status.drawings.pausedText`, from `factory_wireframe.paused_text`), with `<path>` where the
     command line has the backlog's own path. It is a line of the health area and no alert, so
     Telegram says nothing new.
+56. **One more limit: a drawing can be older than an answer.** When an answer is changed on an item
+    at decide that has a review card, the approval goes and the item stays, because the card comes
+    first. If the operator then clears the card with `factory set-stage <id> decide`, the old drawing
+    waits and can be approved, and nothing marks that an answer changed after it was made. Both acts
+    are the operator's.

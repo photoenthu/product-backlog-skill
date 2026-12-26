@@ -1962,13 +1962,16 @@ and oversight (the auditor).
   server sends the card ready-made (`drawingAsk`). It draws boxes with `h()`; a part of a drawing
   is never a control. A card of a wrong shape (`dxDrawable`) is one line that names the command,
   and never empties the tab. A change that was refused is repeated in the message when the item
-  has no drawing card any more (`dxRefusedText`). No event, no Telegram message and no commit line holds a drawing's text or
-  a note.
+  has no drawing card any more (`dxRefusedText`). No event, no Telegram message and no commit
+  line holds a drawing's text or a note.
 - **What is measured and what is not.** Seen while building: the card in headless Chrome on a
-  temporary project, wide and narrow, with hostile text and a refused stale approval; and the
-  isolation test's fourth walk with fake runs (a change asked for on the command line, a second
-  drawing, an approval in the tab, a build, a small difference that makes the merge the
-  operator's, and a send-back whose note reaches the later builds and reviews). Not measured:
+  temporary project, wide and narrow, with hostile text, a refused stale approval, a refused
+  change whose note is said again, a damaged card as one line, and the health area's line for an
+  item that waits while drawings are off; and two walks of the isolation test with fake runs.
+  The fourth: a change asked for on the command line, a second drawing, an approval in the tab, a
+  build, a small difference that makes the merge the operator's, and a send-back whose note
+  reaches the later builds and reviews. The fifth: an item with a question and a new screen, drawn
+  after the answer, drawn again after the answer was changed, approved and built. Not measured:
   the drawing prompt and the new review prompt have never run for real, so neither a drawing's
   cost, its length and its quality, nor how often a run goes over a limit of its schema
   (`WIREFRAME_SCHEMA` carries limits, unlike the review's `ask` and `offDrawing`: the CLI
@@ -1980,7 +1983,9 @@ and oversight (the auditor).
   switch goes on without a drawing; with drawings off, an item with an unapproved drawing that
   the operator puts back at an earlier stage goes on to `build` when its stages are done (both
   acts are the operator's); a drawing run whose item was moved away and back meanwhile is stored
-  as current although an answer changed in between; on a row with no room the notes beside the
+  as current although an answer changed in between; an answer changed behind a review card, the
+  card then cleared by `set-stage ... decide`, leaves the old drawing approvable with no mark that
+  an answer changed after it; on a row with no room the notes beside the
   drawing are lost at the next automatic return; an address inside the product that starts with
   `/home/<word>/`, `/root/` or a temporary root is shortened.
 
