@@ -19,7 +19,12 @@ edits CLAUDE.md beside its code change, the review runs in a checkout that
 holds the base's CLAUDE.md and is shown the edit in its diff, the review
 writes an ask with one part that is not well-formed, which is left out while
 the rest reaches the row and opens the pull request's text, the pull
-request names the file, and local main is brought up with the edit.
+request names the file, and local main is brought up with the edit. A fourth
+walk takes an item that makes a new screen: triage's card leads to a drawing,
+the drawing waits for the operator through every tick, is changed on the
+command line and drawn again, and is approved in the tab; the build and the
+review get it, a small difference makes the merge the operator's, and the
+note of their send-back reaches every later build and review.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
 (BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
@@ -66,6 +71,7 @@ import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
+import factory_wireframe as wireframe  # noqa: E402
 import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 import server  # noqa: E402
@@ -158,6 +164,22 @@ ASK = {"changed": "The charts now use red and blue.",
             "text": "Open a chart and look before you merge."},
            {"about": "own", "level": "know", "title": "Two\nlines."}]}
 
+# The fourth walk: what the run that draws the new screen gives, every time.
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+
 SLUG = "o/r"
 OTHER_COMMIT = "the other session's own commit"
 URL = "https://github.com/o/r/pull/5"
@@ -190,6 +212,10 @@ class FullDayIsolationTest(unittest.TestCase):
         self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
         self.review_saw = None              # what that walk's review run found in its checkout
         self.build_saw = None               # the last build run's input
+        self.chart = "COLOURS = ('red', 'blue')\n"      # what a build run writes
+        # The fourth walk: triage's result, each drawing run's input, and what
+        # the review adds to its usual result.
+        self.triage, self.drawings, self.review_adds = TRIAGE, [], None
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -250,7 +276,20 @@ class FullDayIsolationTest(unittest.TestCase):
             return self.full_build_run(spec)
         if self.edit_instructions and spec.get("jsonSchema") is review.REVIEW_SCHEMA:
             return self.review_run(spec)
-        return good(copy.deepcopy(RESULTS.get(id(spec["jsonSchema"]), TRIAGE)))
+        schema = spec.get("jsonSchema")
+        if schema is wireframe.WIREFRAME_SCHEMA:
+            self.drawings.append(self.given(spec))
+            return good(copy.deepcopy(DRAWING))
+        if self.review_adds is not None and schema is review.REVIEW_SCHEMA:
+            self.review_saw = {"input": self.given(spec)}
+            return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
+        return good(copy.deepcopy(RESULTS.get(id(schema), self.triage)))
+
+    @staticmethod
+    def given(spec):
+        """What the launcher gave a run: the input.json of its run folder."""
+        path = Path(spec["resultPath"]).parent / "input.json"
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def build_run(self, spec):
         """A build, as a model would make it: a new file committed in the
@@ -259,7 +298,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertFalse(str(repo).startswith(str(self.root)), repo)
         env = dict(os.environ, **spec["extraEnv"])
         self.build_saw = json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))
-        (repo / "src" / "chart.py").write_text("COLOURS = ('red', 'blue')\n")
+        (repo / "src" / "chart.py").write_text(self.chart)
         paths = ["src/chart.py"]
         if self.edit_instructions:
             # The build keeps the instruction file true: one fact, added to
@@ -360,29 +399,9 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue())
 
     def answer_by_server(self, item_id, qn, option):
-        """The Decisions tab's answer: the server's route, with a real
-        committer, flushed as the editor flushes it."""
-        committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
-                                      delay=3600)
-        handler = server.make_handler(self.path, root=self.root, committer=committer)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        thread.start()
-        try:
-            body = json.dumps({"id": item_id, "since": self.row(item_id)["stageSince"],
-                               "decision": qn, "option": option}).encode()
-            url = f"http://127.0.0.1:{httpd.server_address[1]}/api/factory/decide"
-            request = urllib.request.Request(url, data=body, method="POST",
-                                             headers={"Content-Type": "application/json"})
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(request, timeout=30) as reply:
-                self.assertEqual(reply.status, 200)
-            committer.flush()
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=5)
-            committer.close()
+        """The Decisions tab's answer."""
+        self.post("/api/factory/decide", {"id": item_id, "decision": qn, "option": option,
+                                          "since": self.row(item_id)["stageSince"]})
 
     def answer_by_telegram(self, item_id, qn, option):
         """A press of the decision's button, handled by telegram.handle as the
@@ -410,9 +429,9 @@ class FullDayIsolationTest(unittest.TestCase):
     def test_a_whole_day_leaves_another_sessions_files_alone(self):
         self.walk_to_build()
 
-    def accept_by_server(self, item_id):
-        """The Factory tab's Accept: the server's review route, with a real
-        committer, flushed as the editor flushes it. Returns settled."""
+    def post(self, route, body):
+        """One action in the tab: the server's route, with a real committer,
+        flushed as the editor flushes it. Returns settled."""
         committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
                                       delay=3600)
         handler = server.make_handler(self.path, root=self.root, committer=committer)
@@ -420,10 +439,8 @@ class FullDayIsolationTest(unittest.TestCase):
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
         try:
-            body = json.dumps({"id": item_id, "action": "accept",
-                               "since": self.row(item_id)["stageSince"]}).encode()
-            url = f"http://127.0.0.1:{httpd.server_address[1]}/api/factory/review"
-            request = urllib.request.Request(url, data=body, method="POST",
+            url = f"http://127.0.0.1:{httpd.server_address[1]}{route}"
+            request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                              headers={"Content-Type": "application/json"})
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=30) as reply:
@@ -436,6 +453,11 @@ class FullDayIsolationTest(unittest.TestCase):
             thread.join(timeout=5)
             committer.close()
         return settled
+
+    def accept_by_server(self, item_id):
+        """The Factory tab's Accept."""
+        return self.post("/api/factory/review", {
+            "id": item_id, "action": "accept", "since": self.row(item_id)["stageSince"]})
 
     def test_a_split_and_a_merge_accepted_commit_only_owned_paths(self):
         """A groom that proposes a split, accepted by the CLI, and a merge card
@@ -1013,6 +1035,150 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertNotIn("CLAUDE.md", self.touched(day_start))
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
+
+    @requires_sandbox
+    def test_an_item_with_a_new_screen_is_drawn_approved_built_and_compared(self):
+        day_start = self.git("rev-parse", "HEAD").strip()
+        base = self.git("rev-parse", "origin/main").strip()
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        cfg = store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = "on"
+        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["merge"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{"name": "chart", "run": "test -f src/chart.py",
+                                                "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        # Nothing to ask: every score is 2, so the item never sees the questions.
+        self.triage = dict(TRIAGE, scores={k: 2 for k in SCORES}, screens="new")
+
+        # Triage's card. Accepting it leads to a drawing, not to the build.
+        now = DAY
+        for _ in range(8):
+            self.exec_tick(now, "before the triage card")
+            now += timedelta(minutes=10)
+            if self.stage_of("BL-002") == "decide":
+                break
+        self.assertEqual(self.row("BL-002")["triage"]["screens"], "new")
+        mark = self.git("rev-parse", "HEAD").strip()
+        settled = self.post("/api/factory/review", {
+            "id": "BL-002", "action": "accept", "since": self.row("BL-002")["stageSince"]})
+        self.assertEqual(settled["stage"], "wireframe")
+        self.assert_owned(mark, "after the accept")
+
+        # The first drawing. It waits, whatever the ticks do. (This item had no
+        # questions, so nothing would move it anyway: the decisions tests hold
+        # the rule for one that had.)
+        self.assertEqual(self.exec_tick(now, "after the drawing")["result"], "ok")
+        self.assertEqual((self.drawings[0]["previous"], self.drawings[0]["notes"]), (None, []))
+        for _ in range(2):
+            now += timedelta(minutes=10)
+            self.exec_tick(now, "while the drawing waits")
+            self.assertEqual(self.stage_of("BL-002"), "decide")
+        row = self.row("BL-002")
+        self.assertEqual(row["wireframe"]["round"], 1)
+        self.assertNotIn("confirmedAt", row)
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.WIREFRAME_SCHEMA_VERSION)
+        shown, status = self.entry("BL-002", now)
+        self.assertEqual((shown["drawingAsk"]["state"], status["drawings"]["waiting"]),
+                         ("waits", 1))
+        old_card = row["stageSince"]
+
+        # The operator asks for a change on the command line, and it is drawn again.
+        mark = self.git("rev-parse", "HEAD").strip()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(backlog.main(["factory", "drawing", str(self.path), "BL-002",
+                                           "--change", "Put the button first."]), 0)
+        self.assertEqual(self.stage_of("BL-002"), "wireframe")
+        self.assert_owned(mark, "after the change was asked")
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the second drawing")["result"], "ok")
+        self.assertEqual(self.drawings[1]["previous"], DRAWING)
+        self.assertEqual(self.drawings[1]["notes"], ["Put the button first."])
+        row = self.row("BL-002")
+        self.assertEqual((row["stage"], row["wireframe"]["round"]), ("decide", 2))
+        self.assertNotEqual(row["stageSince"], old_card)
+
+        # Approved in the tab: the build starts from the drawing.
+        mark = self.git("rev-parse", "HEAD").strip()
+        settled = self.post("/api/factory/drawing", {
+            "id": "BL-002", "since": row["stageSince"], "action": "approve"})
+        self.assertEqual((settled["action"], settled["stage"]), ("approve", "build"))
+        self.assert_owned(mark, "after the approval")
+        self.review_adds = {"screens": "new", "offDrawing": [
+            {"what": "The Send link button is under the field.", "why": "The page is narrow.",
+             "real": False}]}
+        now += timedelta(minutes=10)
+        for what, stage in (("build", "verify"), ("verify", "review"), ("review", "merge")):
+            self.assertEqual(self.exec_tick(now, f"after {what}")["result"], "ok", what)
+            self.assertEqual(self.stage_of("BL-002"), stage)
+            now += timedelta(minutes=10)
+        self.assertEqual(self.build_saw["wireframe"], DRAWING)
+        saw = self.review_saw["input"]
+        self.assertEqual((saw["wireframe"], saw["asksScreens"], saw["operatorNotes"]),
+                         (DRAWING, True, []))
+
+        # A small difference passes the review and makes the merge the operator's.
+        reviewed = self.row("BL-002")["reviewed"]
+        self.assertEqual((reviewed["verdict"], reviewed["screens"], len(reviewed["offDrawing"])),
+                         ("pass", "new", 1))
+        self.assertNotIn("undrawn", reviewed)
+        self.exec_tick(now, "after the pull request was opened")
+        pr = self.row("BL-002")["pr"]
+        self.assertEqual((pr["state"], pr["who"]), ("open", "operator"))
+        self.assertIn("escalated", pr["why"])
+        [created] = [c for c in gh_calls(log) if c["key"] == "pr create"]
+        self.assertIn("It differs from the drawing you approved.", created["stdin"])
+        self.assertIn("Different from the approved drawing:", created["stdin"])
+        [pull] = factory.status(self.path)["prs"]
+        self.assertIn("off-drawing", [p["about"] for p in pull["ask"]["look"]])
+        self.assertEqual(self.remote_refs()["refs/heads/main"], base)
+
+        # The operator sends it back with a note that contradicts the drawing.
+        # The build and the review get it, and so does the build after the
+        # review's own return, which replaces the evidence of the note.
+        self.replan(log, {"pr view": self.view("OPEN", pr["head"], base)})
+        note = "Leave the heading out after all."
+        mark = self.git("rev-parse", "HEAD").strip()
+        self.post("/api/factory/pr", {"id": "BL-002", "action": "send-back", "note": note,
+                                      "since": self.row("BL-002")["stageSince"]})
+        self.assertEqual(self.stage_of("BL-002"), "build")
+        self.assert_owned(mark, "after the send-back")
+        self.chart = "COLOURS = ('red', 'green')\n"
+        self.review_adds = {"verdict": "changes", "screens": "new", "offDrawing": [
+            {"what": "There is no Send link button.", "why": "It sends by itself.",
+             "real": True}]}
+        for what, stage in (("build", "verify"), ("verify", "review"), ("review", "build")):
+            now += timedelta(minutes=10)
+            self.assertEqual(self.exec_tick(now, f"after the second {what}")["result"], "ok", what)
+            self.assertEqual(self.stage_of("BL-002"), stage)
+        self.assertEqual((self.build_saw["evidenceFrom"], self.build_saw["operatorNotes"]),
+                         ("operator", [note]))
+        self.assertEqual(self.review_saw["input"]["operatorNotes"], [note])
+        self.chart = "COLOURS = ('blue', 'green')\n"
+        now += timedelta(minutes=10)
+        self.assertEqual(self.exec_tick(now, "after the third build")["result"], "ok")
+        self.assertEqual((self.build_saw["evidenceFrom"], self.build_saw["operatorNotes"]),
+                         ("review", [note]))
+        self.assertEqual(self.build_saw["wireframe"], DRAWING)
+
+        # No event holds the drawing's words or a note.
+        kinds = [e["type"] for e in events.recent(self.path, 200)]
+        self.assertEqual([kinds.count(k) for k in ("wireframe-drawn", "wireframe-change-asked",
+                                                   "wireframe-approved")], [2, 1, 1])
+        log_text = json.dumps(events.recent(self.path, 200))
+        for words in (DRAWING["headline"], "Put the button first.", "Send link", note):
+            self.assertNotIn(words, log_text)
+        # A commit's line names the stage as the operator reads it.
+        subjects = self.git("log", "--format=%s", f"{day_start}..HEAD")
+        self.assertIn("drawing", subjects)
+        self.assertNotIn("wireframe", subjects)
+        self.assert_owned(day_start, "over the whole walk")
 
 
 if __name__ == "__main__":
