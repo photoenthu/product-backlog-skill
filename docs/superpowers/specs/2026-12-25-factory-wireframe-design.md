@@ -134,7 +134,8 @@ a key of section 5. Older checks stay as they are.
 - The review input gives the drawing and `asksScreens`. Two result fields:
   - `screens` (`none`, `small`, `new`): what the finished change does to screens. Required while
     the mode is `on`, else it is not read.
-  - `offDrawing`: a list, at most 12, of `what` (160), `why` (160) and `real` (true or false).
+  - `offDrawing`: a list, at most 12, of `what` (160), `why` (160) and `real` (true or false);
+    what goes over a limit is cut, never refused.
     Required when the row has an approved drawing (an empty list says it matches), else it is
     not read. `real`: something approved is missing or works differently.
 - `pass` is refused beside a `real` entry; `changes` may rest on one alone. Real entries go
@@ -394,3 +395,8 @@ sentence above says which. Entry 51 lists the limits that came with them.
     `review_validate` has no problem with a field that was not asked for, whatever it holds, and
     `review_next` keeps nothing of it: no key on the record, none in the event, no `undrawn`, no
     new schema version. Section 5 said it must be left out, and is corrected above.
+53. **A long list of differences costs no review.** The result schema of `offDrawing` holds no
+    length and no count, because the CLI enforces a limit it is given and the run can then end with
+    no result. The prompt names the limits and code keeps them (`_off_kept`): a `what` or a `why`
+    that is too long is cut at a word's end with "…", and of more than 12 entries the real ones are
+    kept first, in order. Any other error of shape fails the attempt as before.

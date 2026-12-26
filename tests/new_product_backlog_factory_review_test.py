@@ -612,8 +612,10 @@ class PromptTest(unittest.TestCase):
                            "text": {"type": "string", "minLength": 1, "maxLength": 200},
                            "why": {"type": "string", "minLength": 1, "maxLength": 300}}}})
         self.assertEqual(props["screens"], {"type": "string", "enum": ["none", "small", "new"]})
-        line = {"type": "string", "minLength": 1, "maxLength": 160}
-        self.assertEqual(props["offDrawing"], {"type": "array", "maxItems": 12, "items": {
+        # No limit here: the CLI enforces one, and the review can end with no
+        # result. review_next bounds the list.
+        line = {"type": "string", "minLength": 1}
+        self.assertEqual(props["offDrawing"], {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["what", "why", "real"],
             "properties": {"what": line, "why": line, "real": {"type": "boolean"}}}})
         self.assertEqual(props["acceptance"]["maxItems"], 20)
@@ -2355,21 +2357,60 @@ class DrawingReviewTest(Drawn):
         self.assertTrue(found.endswith("or a real entry in offDrawing"), found)
 
     def test_every_entry_is_checked(self):
-        long = "x" * (core.OFF_DRAWING_TEXT_MAX + 1)
         for entry, words in ((None, "must have exactly what, why, real"),
                              ({"what": "a", "why": "b"}, "must have exactly"),
                              (dict(OFF, more=1), "must have exactly"),
                              (dict(OFF, what="a\nb"), "offDrawing[0].what"),
-                             (dict(OFF, why=long), "offDrawing[0].why"),
+                             (dict(OFF, why=" "), "offDrawing[0].why"),
+                             (dict(OFF, what="x" * 500 + "\x1b"), "offDrawing[0].what"),
                              (dict(OFF, real="no"), "offDrawing[0].real: must be true or false")):
             with self.subTest(entry=repr(entry)[:60]):
                 [found] = self.problems(passed(screens="new", offDrawing=[entry]))
                 self.assertIn(words, found)
-        for value in ("x", None, {}, [OFF] * (core.OFF_DRAWING_MAX + 1)):
-            self.assertIn("offDrawing: must be a list of at most 12",
+        for value in ("x", None, {}):
+            self.assertIn("offDrawing: must be a list",
                           self.problems(passed(screens="new", offDrawing=value)))
-        self.assertEqual(self.problems(passed(screens="new",
-                                              offDrawing=[OFF] * core.OFF_DRAWING_MAX)), [])
+        many = [OFF] * core.OFF_DRAWING_MAX + [dict(OFF, real="no")]
+        self.assertEqual(self.problems(passed(screens="new", offDrawing=many)),
+                         ["offDrawing[12].real: must be true or false"])
+
+    def test_a_text_over_the_limit_is_cut_and_costs_no_review(self):
+        most = core.OFF_DRAWING_TEXT_MAX
+        entry = {"what": "a" + " word" * 40, "why": "x" * (most + 1), "real": False}
+        result = passed(screens="new", offDrawing=[entry, dict(OFF, what="y" * most)])
+        self.assertEqual(self.problems(result), [])
+        record = self.answer(result)["factory"]["reviewed"]
+        [first, second] = record["offDrawing"]
+        self.assertEqual(first["what"], "a" + " word" * 31 + "\u2026")
+        self.assertEqual(first["why"], "x" * (most - 1) + "\u2026")
+        self.assertEqual(second["what"], "y" * most)
+        even = dict(OFF, what="word " * 40)             # the limit falls at a word's end
+        got = self.answer(passed(screens="new", offDrawing=[even]))
+        self.assertEqual(got["factory"]["reviewed"]["offDrawing"][0]["what"],
+                         " ".join(["word"] * 32) + "\u2026")
+        self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+
+    def test_a_list_over_the_limit_keeps_the_real_ones_first(self):
+        most = core.OFF_DRAWING_MAX
+        entry = lambda n, real: {"what": f"Thing {n}.", "why": "So.", "real": real}
+        small = [entry(n, False) for n in range(most)]
+        listed = small + [entry(98, True), entry(99, True)]
+        asked = {"verdict": "escalate", "reason": "Much differs.", "screens": "new"}
+        result = dict(asked, offDrawing=listed)
+        self.assertEqual(self.problems(result), [])
+        got = self.answer(result)
+        self.assertEqual(got["factory"]["reviewed"]["offDrawing"],
+                         [entry(98, True), entry(99, True)] + small[:most - 2])
+        self.assertEqual(got["events"][0][1]["offDrawing"], most)
+        # A list that fits keeps the order the review gave it.
+        fits = small[:3] + [entry(98, True)]
+        self.assertEqual(self.answer(dict(asked, offDrawing=fits))["factory"]["reviewed"]
+                         ["offDrawing"], fits)
+        # The thirteenth entry still says that something is missing.
+        self.assertEqual(self.problems(passed(screens="new", offDrawing=listed)),
+                         ["verdict: pass must carry no entry of offDrawing that is real"])
+        back = self.answer(changes(screens="new", offDrawing=listed))["factory"]["rework"]
+        self.assertIn("differs from the drawing: Thing 98. (why: So.)", back["evidence"])
 
     def test_the_record_and_the_event(self):
         got = self.answer(passed(screens="new", offDrawing=[OFF]))

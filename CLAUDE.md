@@ -1934,10 +1934,12 @@ and oversight (the auditor).
   holds, it fails no review and nothing of it is kept. Why: the prompt names both to every
   review, and a paid one must not be lost over an answer nobody asked for. An entry
   names what is missing or different, and what was added: a whole screen the drawing does not
-  show is `real`. A `real` entry refuses a `pass` and goes back as evidence. Any entry, and
-  `undrawn`, makes the merge a person's, with the stored reason `escalated` (its words in
-  `REASON_WORDS` name the case). Why any entry: the operator approved something else, and a
-  difference the factory merged alone would be read by nobody.
+  show is `real`. The result schema gives `offDrawing` no length and no count, and `_off_kept`
+  cuts what is over core's limits, the `real` entries kept first: never put a limit into the
+  schema, and never refuse the review for one. A `real` entry refuses a `pass` and goes back as
+  evidence. Any entry, and `undrawn`, makes the merge a person's, with the stored reason
+  `escalated` (its words in `REASON_WORDS` name the case). Why any entry: the operator approved
+  something else, and a difference the factory merged alone would be read by nobody.
 - **`undrawn` is read from the row** (`asks.undrawn`), wherever a merge or an ask is decided:
   the record's own word, or `screens` `new` with no approved drawing. Why: a row can arrive
   with a pull and lack the word.
@@ -1960,8 +1962,8 @@ and oversight (the auditor).
   operator's, and a send-back whose note reaches the later builds and reviews). Not measured:
   the drawing prompt and the new review prompt have never run for real, so neither a drawing's
   cost, its length and its quality, nor how often a run goes over a limit of its schema
-  (`WIREFRAME_SCHEMA` carries limits, unlike the review's `ask`: the CLI enforces them and the
-  run can then end with no result), nor how often triage says `new` when it should, nor how
+  (`WIREFRAME_SCHEMA` carries limits, unlike the review's `ask` and `offDrawing`: the CLI
+  enforces them and the run can then end with no result), nor how often triage says `new` when it should, nor how
   well a review compares or a build follows a drawing; and the message on the real Telegram
   service. Never write that a build with a drawing is as good as a manual one. Stated limits:
   the review reads code and cannot see a page; an extra screen on an item with an approved

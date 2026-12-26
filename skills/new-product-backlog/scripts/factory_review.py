@@ -207,8 +207,8 @@ REVIEW_SCHEMA = _object({
         {"file": _text(core.PATH_MAX), "text": _text(core.NOT_PLAIN_TEXT_MAX),
          "why": _text(core.NOT_PLAIN_WHY_MAX)}, ["file", "text", "why"])},
     "screens": {"type": "string", "enum": list(core.SCREEN_CHANGES)},
-    "offDrawing": {"type": "array", "maxItems": core.OFF_DRAWING_MAX, "items": _object(
-        {"what": _text(core.OFF_DRAWING_TEXT_MAX), "why": _text(core.OFF_DRAWING_TEXT_MAX),
+    "offDrawing": {"type": "array", "items": _object(
+        {"what": {"type": "string", "minLength": 1}, "why": {"type": "string", "minLength": 1},
          "real": {"type": "boolean"}}, ["what", "why", "real"])},
     "reason": _text(core.REVIEWED_REASON_MAX),
     "ask": {"type": "object", "properties": {
@@ -225,7 +225,9 @@ because the CLI is handed this schema and its structured-output tool refuses
 a result that breaks a limit of it (measured on 2026-12-25, Claude Code
 2.1.327): the model tries again, and the run can end with no result. A
 sentence that is too long must never cost a paid review. The prompt says
-every limit, and factory_asks.kept bounds and filters what comes back."""
+every limit, and factory_asks.kept bounds and filters what comes back.
+`offDrawing` names no length and no count for the same reason: _off_kept
+bounds it, and drops no fact that something differs."""
 
 ASK_ROOM = 4 * 1024
 """Bytes of the row's bound (core.FACTORY_MAX_BYTES) an ask must leave free
@@ -946,13 +948,13 @@ def _is_whole(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _line_problem(value, most: int, label: str):
+def _line_problem(value, most, label: str):
     """Why `value` is not one plain line (stages.plain_line_problem) of 1 to
-    `most` characters, or None. Such a text reaches the row, an event and a
+    `most` characters (any number when `most` is None), or None. Such a text reaches the row, an event and a
     pull request."""
     if not (isinstance(value, str) and value.strip()):
         return f"{label}: must be a non-empty text"
-    if len(value) > most:
+    if most is not None and len(value) > most:
         return f"{label}: must be at most {most} characters, not {len(value)}"
     found = stages.plain_line_problem(value)
     return f"{label}: {found}" if found else None
@@ -1063,14 +1065,41 @@ def _not_plain_problems(entry, label, edited) -> list:
 
 def _off_drawing_problems(entry, label) -> list:
     """Problems with one entry of `offDrawing`: exactly a what, a why, each
-    one plain line within its limit, and a real that is true or false."""
+    one plain line, and a real that is true or false. A line over the limit
+    is no problem: _off_kept cuts it."""
     if not (isinstance(entry, dict) and set(entry) == set(OFF_KEYS)):
         return [f"{label}: must have exactly " + ", ".join(OFF_KEYS)]
-    problems = [_line_problem(entry[key], core.OFF_DRAWING_TEXT_MAX, f"{label}.{key}")
+    problems = [_line_problem(entry[key], None, f"{label}.{key}")
                 for key in ("what", "why")]
     if not isinstance(entry["real"], bool):
         problems.append(f"{label}.real: must be true or false")
     return [found for found in problems if found]
+
+
+def _cut_line(value: str, most: int) -> str:
+    """`value`, or when it is over `most` characters its beginning up to the
+    end of a word and an ellipsis, `most` characters together at most. A
+    single word that is too long is cut inside."""
+    text = value.strip()
+    if len(text) <= most:
+        return text
+    head = text[:most - 1]
+    if not text[most - 1].isspace():
+        head = head.rsplit(None, 1)[0]
+    return head.rstrip() + fgit.ELLIPSIS
+
+
+def _off_kept(entries) -> list:
+    """The entries of `offDrawing` as the reviewed record holds them: each
+    text within core.OFF_DRAWING_TEXT_MAX (_cut_line), and at most
+    core.OFF_DRAWING_MAX of them. A longer list keeps the real ones first,
+    each kind in the order the review gave it. So a review is not lost over a
+    long sentence, and the record still says that something differs."""
+    if len(entries) > core.OFF_DRAWING_MAX:
+        entries = sorted(entries, key=lambda e: not e["real"])[:core.OFF_DRAWING_MAX]
+    return [{"what": _cut_line(e["what"], core.OFF_DRAWING_TEXT_MAX),
+             "why": _cut_line(e["why"], core.OFF_DRAWING_TEXT_MAX),
+             "real": e["real"]} for e in entries]
 
 
 def review_validate(result, item, ctx) -> list:
@@ -1093,9 +1122,10 @@ def review_validate(result, item, ctx) -> list:
 
     `screens` and `offDrawing` follow the same facts. While the project uses
     drawings (asksScreens) `screens` is required, one of core.SCREEN_CHANGES.
-    With an approved drawing (drawn) `offDrawing` is required, a list of at
-    most core.OFF_DRAWING_MAX entries (_off_drawing_problems), and an empty
-    one says the change matches the drawing. An entry that is `real` carries
+    With an approved drawing (drawn) `offDrawing` is required, a list of
+    entries (_off_drawing_problems), and an empty one says the change matches
+    the drawing. Too many of them, or a text that is too long, is no problem:
+    review_next bounds the list (_off_kept). An entry that is `real` carries
     a `changes` by itself, and a `pass` beside one is refused. A field the
     run was not asked for is not read, whatever it holds: it is no problem
     here and review_next keeps nothing of it. Why: the prompt names both
@@ -1167,8 +1197,8 @@ def review_validate(result, item, ctx) -> list:
         problems.append(OFF_REQUIRED)
     elif drawn:
         listed = result["offDrawing"]
-        if not (isinstance(listed, list) and len(listed) <= core.OFF_DRAWING_MAX):
-            problems.append(f"offDrawing: must be a list of at most {core.OFF_DRAWING_MAX}")
+        if not isinstance(listed, list):
+            problems.append("offDrawing: must be a list")
         else:
             for n, entry in enumerate(listed):
                 problems.extend(_off_drawing_problems(entry, f"offDrawing[{n}]"))
@@ -1302,8 +1332,7 @@ def review_next(item, result, ctx) -> dict:
     if not_plain:
         record["notPlain"] = not_plain
     drawn = facts.get("drawn") is True
-    off = [{key: entry[key] for key in OFF_KEYS}
-           for entry in (result["offDrawing"] if drawn else [])]
+    off = _off_kept(result["offDrawing"]) if drawn else []
     screens = result.get("screens") if facts.get("asksScreens") is True else None
     if screens in ("small", "new"):
         record["screens"] = screens
