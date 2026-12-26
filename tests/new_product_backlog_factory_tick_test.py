@@ -5549,6 +5549,178 @@ class JobHoldBoundTest(Engine):
                          {"job:prioritize": {"kind": "login", "count": 2}})
 
 
+def apart_job(due=None, **extra):
+    """a_job that the day never waits for. `due` is a reason, or a function
+    that gives one."""
+    job = a_job(apart=True, finish=lambda path, cfg, result, now, run_id: {
+        "events": [["note-written", {"run": run_id}]]}, **extra)
+    job["due"] = due if callable(due) else lambda cfg, data, state, now, path: due
+    return job
+
+
+class JobApartTest(Engine):
+    """A job the day's work never waits for (factory_jobs, "apart")."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_modes(prioritize="off")
+
+    def item_at_groom(self):
+        data = core.load(self.path)
+        core.set_factory(data, self.a, {"stage": "groom", "stageSince": store.iso(NOW),
+                                        "attempts": {}})
+        core.save(self.path, data)
+
+    def by_code(self, seconds=60):
+        """A stage done by code: no hold and no budget applies to it."""
+        h = handler("triage")
+        del h["spec"]
+        h.update(run=lambda item, ctx: {"verdict": "stands"}, limit=lambda item, cfg: seconds)
+        return h
+
+    def test_the_selection_comes_first_and_the_job_before_the_items(self):
+        b = self.add("B", stage=None)
+        self.set_modes(select="on")
+        stages, jobs = {"groom": handler()}, {"weekly": apart_job()}
+        first = self.tick(self.writes(), stages=stages, jobs=jobs)
+        self.assertEqual((first["stage"], first["result"]), ("weekly", "ok"))
+        self.assertTrue(self.state()["daily"]["selected"])      # in the same tick, before the run
+        self.assertEqual(self.factory_of(b)["stage"], "groom")
+        types = self.types()
+        self.assertLess(types.index("selected"), types.index("run-started"))
+
+    def test_an_ordinary_job_still_holds_the_selection_and_goes_first(self):
+        self.set_modes(select="on", prioritize="report")
+        jobs = {"weekly": apart_job(), "prioritize": a_job()}
+        first = self.tick(self.writes(), jobs=jobs)
+        self.assertEqual(first["stage"], "prioritize")
+        self.assertFalse(self.state()["daily"]["selected"])
+        second = self.tick(self.writes(), jobs=jobs, now=NOW + timedelta(minutes=10))
+        self.assertEqual(second["stage"], "weekly")
+
+    def test_a_reason_not_to_run_is_recorded_nowhere(self):
+        self.set_modes(select="on")
+        self.assertEqual(self.tick(jobs={"weekly": apart_job("not this week")})["outcome"], "idle")
+        self.assertTrue(self.state()["daily"]["selected"])
+        self.assertEqual(self.of_type("weekly-skipped"), [])
+        self.assertEqual(self.daily("weekly"), {"outcome": None, "attempts": 0, "error": None})
+
+    def test_it_is_asked_again_after_it_succeeded_and_not_after_it_gave_up(self):
+        asked = []
+        jobs = {"weekly": apart_job(lambda cfg, data, state, now, path: asked.append(now) or (
+            None if len(asked) in (1, 3) else "done"))}
+        for n, outcome in enumerate(("ran", "idle", "ran")):
+            self.assertEqual(self.tick(self.writes(), jobs=jobs,
+                                       now=NOW + timedelta(minutes=10 * n))["outcome"], outcome)
+        self.assertEqual(self.daily("weekly")["outcome"], "ok")
+        failing, asked[:] = {"weekly": apart_job()}, []
+        for n in (4, 5, 6):
+            self.tick(self.runner(bad()), jobs=failing, now=NOW + timedelta(minutes=10 * n))
+        self.assertEqual(self.daily("weekly")["outcome"], "gave-up")
+        self.assertEqual(len(self.of_type("job-gave-up")), 1)
+        self.assertEqual(len(self.specs), 4)                    # the third failing tick ran none
+
+    def test_a_check_that_refuses_it_does_not_stop_work_that_check_lets_through(self):
+        self.put_hold("login", next_probe=NOW + timedelta(hours=1))
+        jobs, stages = {"weekly": apart_job()}, {"groom": self.by_code()}
+        result = self.tick(stages=stages, jobs=jobs)
+        self.assertEqual((result["outcome"], result["item"]), ("ran", self.a))
+        self.assertEqual(self.specs, [])
+        self.assertEqual(self.daily("weekly")["attempts"], 0)
+        self.assertIsNone(self.state()["refused"])
+
+    def test_a_run_too_long_for_the_time_left_gives_way_to_a_shorter_one(self):
+        self.configure(blackout=MARKET)                 # opens at 14:30 UTC
+        at = datetime(2026, 12, 14, 14, 15, tzinfo=timezone.utc)
+        jobs, stages = {"weekly": apart_job()}, {"groom": handler()}
+        for h, seconds in ((jobs["weekly"], 1200), (stages["groom"], 300)):
+            made = h["spec"]
+            h["spec"] = lambda *a, made=made, seconds=seconds: dict(made(*a),
+                                                                   timeoutSeconds=seconds)
+        result = self.tick(self.writes(), stages=stages, jobs=jobs, now=at)
+        self.assertEqual((result["outcome"], result["stage"]), ("ran", "groom"))
+        self.assertEqual(self.of_type("tick-refused"), [])
+
+    def test_the_reserve_refuses_the_job_and_then_the_tick(self):
+        Governed.put_meter(self, util=0.95)
+        result = self.tick(jobs={"weekly": apart_job()}, stages={"groom": handler()})
+        self.assertEqual(result["outcome"], "reserve")
+        self.assertEqual(self.specs, [])
+        self.assertEqual(len(self.of_type("tick-refused")), 1)
+
+    def test_with_nothing_else_due_the_tick_is_refused_as_ever(self):
+        self.put_hold("login", next_probe=NOW + timedelta(hours=1))
+        result = self.tick(jobs={"weekly": apart_job()})
+        self.assertEqual(result["outcome"], "hold")
+        self.assertEqual(self.state()["refused"]["check"], "hold")
+        self.configure(blackout=MARKET)
+        store.save_state(self.path, dict(self.state(), hold=None))
+        result = self.tick(jobs={"weekly": apart_job()})
+        self.assertEqual(result["outcome"], "blackout")
+        self.assertEqual(len(self.of_type("tick-refused")), 2)
+        self.assertEqual(self.specs, [])
+
+    def test_a_shortcut_settles_the_job_with_no_run_whatever_is_refused(self):
+        self.put_hold("login", next_probe=NOW + timedelta(hours=1))
+        seen = []
+
+        def shortcut(cfg, data, state, now, path):
+            seen.append((now, path, sorted(data)))
+            with core.write_lock(path):         # the engine holds no lock here
+                return {"events": [["note-written", {"suggestions": 0}]]}
+
+        jobs = {"weekly": apart_job(shortcut=shortcut)}
+        self.assertEqual(self.tick(jobs=jobs)["outcome"], "idle")
+        self.assertEqual(seen, [(NOW, self.path, ["items", "schemaVersion"])])
+        self.assertEqual(self.of_type("note-written")[0]["suggestions"], 0)
+        self.assertEqual(self.daily("weekly")["outcome"], "ok")
+        self.assertEqual(self.specs, [])
+
+    def test_a_shortcut_that_declines_leads_to_the_run(self):
+        jobs = {"weekly": apart_job(shortcut=lambda cfg, data, state, now, path: None)}
+        self.assertEqual(self.tick(self.writes(), jobs=jobs)["stage"], "weekly")
+
+    def test_a_shortcut_that_fails_is_an_attempt_and_the_items_go_on(self):
+        def raises(cfg, data, state, now, path):
+            raise core.BacklogError("the note could not be read")
+        for shortcut, error in ((raises, "shortcut raised: BacklogError: the note could not be "
+                                         "read"),
+                                (lambda *a: [], "shortcut must return an object"),
+                                (lambda *a: {"next": 1},
+                                 "shortcut returned unknown key(s): next")):
+            with self.subTest(error=error):
+                state = self.state()
+                state["daily"] = None
+                store.save_state(self.path, state)
+                self.item_at_groom()
+                result = self.tick(self.writes(), stages={"groom": handler()},
+                                   jobs={"weekly": apart_job(shortcut=shortcut)})
+                self.assertEqual((result["outcome"], result["stage"]), ("ran", "groom"))
+                self.assertEqual(self.daily("weekly"),
+                                 {"outcome": None, "attempts": 1, "error": error})
+
+    def test_an_ordinary_job_may_have_a_shortcut_too(self):
+        self.set_modes(prioritize="report")
+        jobs = {"prioritize": a_job(shortcut=lambda cfg, data, state, now, path: {
+            "state": {"prioritizeHash": "h-2", "refused": "x"}})}
+        self.assertEqual(self.tick(jobs=jobs)["outcome"], "idle")
+        self.assertEqual(self.state()["prioritizeHash"], "h-2")
+        self.assertEqual(self.specs, [])
+
+    def test_its_input_can_ask_for_the_tick_s_time(self):
+        given = []
+
+        def make(cfg, data, path, ctx):
+            given.append((ctx["now"], ctx["run"], ctx["root"]))
+            return {"signs": []}
+        jobs = {"weekly": apart_job(input=make, context=True)}
+        self.assertEqual(self.tick(self.writes(), jobs=jobs)["result"], "ok")
+        self.assertEqual(given, [(NOW, "20261214T150000Z-weekly", self.root)])
+
+    def test_a_pause_its_own_run_raises_is_bounded_like_any_job_s(self):
+        self.assertEqual(factory._held_key(None, "weekly"), "job:weekly")
+
+
 class TelegramReadTest(Project):
     """With notify.telegram on, a tick reads Telegram (again while a read
     handled a full batch, at most factory.TICK_READS_MAX times) and a run's

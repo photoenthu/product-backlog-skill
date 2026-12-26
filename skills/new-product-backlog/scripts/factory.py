@@ -19,7 +19,9 @@ code that a test can drive with a fake.
      to read a stale meter before an item runs, or to judge an item run that
      failed without saying why), else a job that is due today (a run that
      belongs to no item, factory_jobs.py), else the next item whose stage has
-     a handler and is not switched off, the furthest along first. Before
+     a handler and is not switched off, the furthest along first. A job
+     "apart" (factory_jobs.py) is asked after the day's selection and before
+     the items, and the day never waits for it. Before
      the items, once a UTC day and once the day's jobs are settled, the
      daily selection takes open items into the factory at groom
      (factory_intake.py). An item a handler's
@@ -726,6 +728,11 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     Items already looked at in this tick are not asked again, and neither
     are the jobs (all of them were asked before any item was chosen).
 
+    A job apart (factory_jobs.is_apart) whose run a hold, a blackout window
+    or the budget refuses is set aside the same way: the tick chooses again,
+    and work done by code, which no hold and no budget stops, still runs. The
+    refusal is the tick's only when nothing else is due.
+
     The machine's run slot is given back before choosing again and taken
     again for the next work, by the same rule as any work: the slot is held
     only while one piece of work is prepared and run. A factory waiting in
@@ -805,16 +812,20 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
             return {"outcome": "idle"}
         code = work.get("code") is True     # a stage done by code: no model, no hold, no budget
         hold = state.get("hold")
+        refusal = None                  # (check, detail)
         if hold is not None and not code and not _passes_hold(cfg, hold, work, now):
-            return _refuse(path, state, now, "hold",
-                           f"{hold.get('kind')}: {hold.get('detail')}")
-        refused = _blackout(path, cfg, state, now, work["spec"]["timeoutSeconds"])
-        if refused is not None:
-            return refused
-        if work["kind"] != "probe" and not code:
-            refused = _budget(path, cfg, state, now, work)
-            if refused is not None:
-                return refused
+            refusal = "hold", f"{hold.get('kind')}: {hold.get('detail')}"
+        if refusal is None:
+            refusal = _in_blackout(cfg, now, work["spec"]["timeoutSeconds"])
+        if refusal is None and work["kind"] != "probe" and not code:
+            refusal = _over_budget(path, cfg, state, now, work)
+        if refusal is not None:
+            if work["kind"] == "job" and factory_jobs.is_apart(work["handler"]):
+                # The day's work goes on without it. The jobs and the
+                # selection were asked: `again` leaves them out.
+                set_aside.append(NotNow(*refusal))
+                continue
+            return _refuse(path, state, now, *refusal)
         try:
             # Last, because it is the only check shared with other projects: a
             # factory that its own checks would refuse must not take up a place.
@@ -864,9 +875,15 @@ def _forget_not_now(path, state, stages) -> None:
 
 
 def _blackout(path, cfg, state, now, seconds):
-    """The refusal for a run of up to `seconds` starting at `now` while a
-    blackout window is open or would open during it, else None. Asked at
-    admission, and again once a prepare has passed, with the clock then."""
+    """The tick's refusal when _in_blackout gives one, else None. Asked once
+    a prepare has passed, with the clock then."""
+    refusal = _in_blackout(cfg, now, seconds)
+    return None if refusal is None else _refuse(path, state, now, *refusal)
+
+
+def _in_blackout(cfg, now, seconds):
+    """("blackout", why) for a run of up to `seconds` starting at `now` while
+    a blackout window is open or would open during it, else None."""
     block = windows.blocks(cfg["blackout"], now, seconds)
     if block is None:
         return None
@@ -874,7 +891,7 @@ def _blackout(path, cfg, state, now, seconds):
         detail = "in a blackout window until " + store.iso(block["until"])
     else:
         detail = "a blackout window opens at " + store.iso(block["startsAt"])
-    return _refuse(path, state, now, "blackout", detail)
+    return "blackout", detail
 
 
 def _admitted(state, work) -> None:
@@ -908,9 +925,10 @@ def _passes_hold(cfg, hold: dict, work: dict, now) -> bool:
     return not cfg["probe"]["enabled"] and _hold_probe_due(hold, now)
 
 
-def _budget(path, cfg, state, now, work):
+def _over_budget(path, cfg, state, now, work):
     """The account reserve, then the project's share, for an item's or a
-    job's run. The refusal, or None. The only place a tick reads the ledger."""
+    job's run: (check, detail) when one refuses it, else None. The only place
+    a tick reads the ledger."""
     gov = cfg["governor"]
     meter = work["meter"]
     model = work["spec"]["model"]
@@ -927,7 +945,7 @@ def _budget(path, cfg, state, now, work):
 
     problem = governor.reserve_problem(meter, gov, model, now, spent_since)
     if problem is not None:
-        return _refuse(path, state, now, "reserve", problem)
+        return "reserve", problem
     if gov["share"]["mode"] == "off":
         return None
     start, end = governor.week(meter, governor.governing(meter, model), now)
@@ -936,8 +954,8 @@ def _budget(path, cfg, state, now, work):
     if not share["over"]:
         return None
     if share["mode"] == "on":
-        return _refuse(path, state, now, "share", "%s has used $%.2f of about $%.2f this week"
-                       % (share["family"], share["usedUsd"], share["allowedUsd"]))
+        return "share", "%s has used $%.2f of about $%.2f this week" % (
+            share["family"], share["usedUsd"], share["allowedUsd"])
     reported = f"{share['family']}:{store.iso(end)}"
     if state.get("shareReported") != reported:      # report mode: when the family or the week changes
         events.append(path, "share-would-refuse", now=now, family=share["family"],
@@ -980,17 +998,20 @@ def _with_context(handler, args, path, cfg, data, now, run) -> tuple:
 
 
 def _next_work(path, cfg, state, now, stages, jobs, tried=None, again=False):
-    """The probe when it is due; else a job that is due today; else the
+    """The probe when it is due; else a job that is due today; else, once the
+    day's selection was asked, a job apart that is due; else the
     first item whose stage has a handler, furthest along first, then highest
     priority, then lowest id. Job and item work carry the meter they were
     judged by, read once here. `again`: choosing again after a stage was
     set aside, when the jobs and the day's selection were already asked;
     `tried` holds the items already looked at in this tick (see _next_item)."""
-    work = None if again else _next_job(path, cfg, state, now, jobs)
+    work = None if again else _next_job(path, cfg, state, now, jobs, apart=False)
     if work is None:
         if not again:
             _select(path, cfg, state, now, jobs, stages)
-        work = _next_item(path, cfg, now, stages, state, tried)
+            work = _next_job(path, cfg, state, now, jobs, apart=True)
+        if work is None:
+            work = _next_item(path, cfg, now, stages, state, tried)
     if work is not None:
         try:
             work["meter"] = machine.read_meter()
@@ -1050,15 +1071,18 @@ def _select(path, cfg, state, now, jobs, stages) -> None:
         _commit(path, [picked["line"]], state, now)
 
 
-def _next_job(path, cfg, state, now, jobs):
+def _next_job(path, cfg, state, now, jobs, apart):
     """The first job that has not succeeded or given up today and is due,
-    with the run it asks for. A job that is not due is recorded as skipped,
-    with its reason. A job whose due or spec fails has failed an attempt;
-    the next is tried. Rolls state["daily"] over to today first."""
+    with the run it asks for: of the jobs apart, or of the others. A job
+    that is not due is recorded as skipped, with its reason (a job apart is
+    not: factory_jobs). One whose shortcut settles it needs no run, and the
+    next is tried. A job whose due, shortcut or spec fails has failed an
+    attempt; the next is tried. Rolls state["daily"] over to today first."""
     factory_jobs.today(state, now)
     data = None
     for name, job in jobs.items():
-        if not factory_jobs.open_today(state, name, now):
+        if factory_jobs.is_apart(job) is not apart \
+                or not factory_jobs.open_today(state, name, now, apart):
             continue
         if data is None:
             data = core.load(path)
@@ -1068,10 +1092,18 @@ def _next_job(path, cfg, state, now, jobs):
             _job_failed(path, cfg, state, name, f"due raised: {type(e).__name__}: {e}", now)
             continue
         if reason is not None:
-            if isinstance(reason, str) and reason.strip():
-                factory_jobs.skipped(path, state, name, reason, now)
-            else:
+            if not (isinstance(reason, str) and reason.strip()):
                 _job_failed(path, cfg, state, name, "due must return None or a reason", now)
+            elif not apart:
+                factory_jobs.skipped(path, state, name, reason, now)
+            continue
+        settled, note = factory_jobs.settle_in_code(path, cfg, state, name, job, data, now)
+        if settled:
+            # The state first, as for a run: a job that is done is recorded
+            # before anything is said about it.
+            store.save_state(path, state)
+            _announce_job(path, note, now, state)
+            data = None                 # the shortcut may have written the backlog
             continue
         run_id = _run_id(now, name, None)
         result_path = store.runs_dir(path) / run_id / "result.json"
@@ -1248,7 +1280,9 @@ def _prepared_input(path, cfg, work, now, state=None):
         return None, None
     try:                            # copies: the run's validate sees the data unchanged
         if work["kind"] == "job":
-            payload = make(cfg, copy.deepcopy(work["row"]), path)
+            payload = make(*_with_context(
+                work["handler"], (cfg, copy.deepcopy(work["row"]), path),
+                path, cfg, work["row"], now, work["runId"]))
             record = ((state or {}).get("daily") or {}).get(work["stage"])
             if (isinstance(payload, dict) and isinstance(record, dict)
                     and record.get("outcome") is None and record.get("attempts")
