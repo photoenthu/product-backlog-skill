@@ -93,6 +93,14 @@ class RegistryTest(unittest.TestCase):
                 self.assertEqual(stages.switched_on(cfg, registry), {"docs": 2})
                 self.assertNotIn("wireframe", stages.switched_on(cfg, stages.STAGES))
 
+    def test_the_weekly_note_runs_only_when_it_is_on(self):
+        registry = {"note": 1, "docs": 2}
+        self.assertEqual(stages.switched_on(config(note="on"), registry), registry)
+        without = config()
+        del without["stages"]["note"]
+        for cfg in (config(), without, {}, None):
+            self.assertEqual(stages.switched_on(cfg, registry), {"docs": 2})
+
     def test_verify_and_review_follow_build_and_merge_has_its_own_mode(self):
         registry = {"build": 1, "verify": 2, "review": 3, "merge": 4, "docs": 5}
         self.assertEqual(stages.switched_on(config(), registry), {"docs": 5})

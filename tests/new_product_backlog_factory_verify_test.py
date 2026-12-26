@@ -461,6 +461,7 @@ class FailTest(Project):
                  if e["type"] in ("verified", "sent-back-to-build")]
         self.assertEqual(types, ["verified", "sent-back-to-build"])
         self.assertFalse(self.of_type("verified")[0]["passed"])
+        self.assertEqual(self.of_type("verified")[0]["failed"], "second")
 
     def test_a_second_failure_parks_the_item_with_the_evidence(self):
         self.configure(commands=[command("unit", "echo it broke; exit 1")])

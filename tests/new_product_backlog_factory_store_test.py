@@ -175,6 +175,49 @@ class DrawingsSwitchTest(unittest.TestCase):
             self.assertIs(store.drawings_on(cfg), False)
 
 
+class NoteConfigTest(_Project):
+    """stages.note: the weekly note, off unless the config says on."""
+
+    def problems(self, **change):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["stages"]["note"].update(change)
+        return store.validate_config(cfg)
+
+    def test_off_and_on_are_the_two_modes(self):
+        for mode in ("off", "on"):
+            self.assertEqual(self.problems(mode=mode), [])
+        self.assertEqual(self.problems(mode="report"), [
+            "config.stages.note.mode: must be off or on (the note only tells, so there is "
+            "nothing to report first)"])
+
+    def test_the_other_settings_are_held_as_every_stages_are(self):
+        for key, bad in (("model", "claude-opus-5-5"), ("maxTurns", 0), ("maxBudgetUsd", 0),
+                         ("timeoutSeconds", 5)):
+            with self.subTest(key=key):
+                self.assertEqual(len(self.problems(**{key: bad})), 1)
+
+    def test_a_config_saved_by_an_older_plugin_reads_as_off(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        del cfg["stages"]["note"]
+        store.ensure_dir(self.path)
+        store.config_path(self.path).write_text(json.dumps(cfg))
+        self.assertEqual(store.load_config(self.path)["stages"]["note"]["mode"], "off")
+
+    def test_anything_unclear_is_off(self):
+        on = copy.deepcopy(store.DEFAULT_CONFIG)
+        on["stages"]["note"]["mode"] = "on"
+        self.assertIs(store.note_on(on), True)
+        for cfg in (None, [], {}, {"stages": None}, {"stages": {}}, {"stages": {"note": 1}},
+                    {"stages": {"note": {}}}, {"stages": {"note": {"mode": "report"}}},
+                    store.DEFAULT_CONFIG):
+            self.assertIs(store.note_on(cfg), False)
+
+    def test_the_note_is_git_ignored_and_not_owned(self):
+        self.assertIn("note.json\n", store.GITIGNORE)
+        self.assertEqual(store.note_path(self.path), store.factory_dir(self.path) / "note.json")
+        self.assertNotIn(store.note_path(self.path), store.owned_paths(self.path))
+
+
 class StagesConfigTest(_Project):
     STAGES = {
         "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60,
@@ -203,6 +246,8 @@ class StagesConfigTest(_Project):
         "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
                    "maxBudgetUsd": 3.0, "timeoutSeconds": 1200},
         "merge": {"mode": "off"},
+        "note": {"mode": "off", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 2.0,
+                 "timeoutSeconds": 900},
     }
     STAGES["select"] = dict(STAGES["select"], inFlight=3)
 

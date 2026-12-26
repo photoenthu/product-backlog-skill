@@ -1311,11 +1311,13 @@ def review_next(item, result, ctx) -> dict:
     lines that are not plain and the real differences from the drawing back
     to the build as evidence. A `pass` and an `escalate` also keep what is
     well formed of the result's `ask`, as record["ask"], and the event says
-    how many points were kept and how many parts left out (_kept_ask). It
-    changes neither the stage nor the pull-request record. A `changes` keeps
-    none: nobody is asked."""
+    how many points were kept and how many parts left out (_kept_ask). For
+    those two the event also has "why" (the reasons the pull request starts
+    with, factory_merge.first_record) and "classes" (build.classes), each
+    when there is one. Neither changes the stage or the pull-request record.
+    A `changes` keeps no ask: nobody is asked."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
-    _build_record, head, _base = _records(item)
+    built, head, _base = _records(item)
     facts = _facts(ctx, head)
     withheld = [fgit.clean(w, core.WITHHELD_TEXT_MAX) for w in facts["withheld"]
                 if isinstance(w, str) and w.strip()][:core.WITHHELD_MAX]
@@ -1369,6 +1371,10 @@ def review_next(item, result, ctx) -> dict:
         import factory_merge as merge   # here: factory_merge imports this module
         view = dict(item, factory=dict(item.get("factory") or {}, reviewed=record))
         pr = merge.first_record(view, cfg, now)
+        # For the weekly note, which counts from the log: why the pull request
+        # is a person's, and the classes of the change.
+        said.update({key: value for key, value in (
+            ("why", list(pr["why"])), ("classes", built.get("classes"))) if value})
         ask, counts = _kept_ask(view, cfg, result, record, pr)
         if ask is not None:
             record["ask"] = ask

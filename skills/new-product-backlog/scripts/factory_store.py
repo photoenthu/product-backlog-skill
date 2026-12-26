@@ -67,6 +67,7 @@ EDITORS_LOCK_SECONDS = 5    # register_editor waits this long for the editors fo
 VERSION = 1
 MODES = ("off", "report", "on")
 DRAWING_MODES = ("off", "on")      # stages.wireframe.mode
+NOTE_MODES = ("off", "on")         # stages.note.mode
 TELEGRAM_MODES = ("off", "on")
 DETAIL_LEVELS = ("full", "minimal")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -105,7 +106,7 @@ CLASS_PATTERNS_MAX = 50
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
-             "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\n*.tmp\n*.bad\n")
+             "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\nnote.json\n*.tmp\n*.bad\n")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -181,6 +182,9 @@ DEFAULT_CONFIG = {
         "review": {"model": "opus", "modelAfterOpus": "fable", "maxTurns": 60,
                    "maxBudgetUsd": 3.0, "timeoutSeconds": 1200},
         "merge": {"mode": "off"},
+        # The weekly note on what keeps going wrong (factory_note.py): a job.
+        "note": {"mode": "off", "model": "opus", "maxTurns": 40, "maxBudgetUsd": 2.0,
+                 "timeoutSeconds": 900},
     },
     # One-way doors: [{"name", "words", "paths"}]. Empty means the built-in list.
     "oneWayDoors": [],
@@ -419,6 +423,12 @@ def load_groomed(backlog_path, strict: bool = False) -> dict:
             raise core.BacklogError("the groom memory is not a JSON object")
         return {}
     return data
+
+
+def note_path(backlog_path) -> Path:
+    """The weekly note (factory_note.py): git-ignored, as the event log it is
+    made from."""
+    return factory_dir(backlog_path) / "note.json"
 
 
 def save_groomed(backlog_path, data: dict) -> None:
@@ -693,6 +703,14 @@ def drawings_on(cfg) -> bool:
     return isinstance(entry, dict) and entry.get("mode") == "on"
 
 
+def note_on(cfg) -> bool:
+    """Whether this project gets the weekly note: stages.note.mode is "on".
+    As drawings_on: False for anything it cannot read. Never raises."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    entry = stages.get("note") if isinstance(stages, dict) else None
+    return isinstance(entry, dict) and entry.get("mode") == "on"
+
+
 def instruction_mode(cfg) -> str:
     """Whether a build may edit the project's instruction files: "edit" when
     stages.build.instructions says so, else "notes". Also "notes" for a
@@ -726,6 +744,10 @@ def _validate_stages(stages) -> list[str]:
             if stage["mode"] not in DRAWING_MODES:
                 problems.append(f"{p}.mode: must be off or on (a drawing nobody waits for would "
                                 "be paid for and never looked at)")
+        elif name == "note":
+            if stage["mode"] not in NOTE_MODES:
+                problems.append(f"{p}.mode: must be off or on (the note only tells, so there "
+                                "is nothing to report first)")
         elif "mode" in keys and stage["mode"] not in MODES:
             problems.append(f"{p}.mode: must be off, report or on")
         if "model" in keys and stage["model"] not in MODEL_ALIASES:
@@ -1037,8 +1059,9 @@ def load_state(backlog_path, strict: bool = False) -> dict:
 
 
 def _set_aside(path: Path) -> str:
-    """Rename a damaged state file to state.json.<UTC stamp>.bad, never over an
-    earlier one. Returns the new name; raises BacklogError if it cannot."""
+    """Rename a damaged file (state.json, note.json) to <name>.<UTC stamp>.bad,
+    never over an earlier one. Returns the new name; raises BacklogError if it
+    cannot."""
     stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
     target = path.with_name(f"{path.name}.{stamp}.bad")
     n = 1
@@ -1048,7 +1071,7 @@ def _set_aside(path: Path) -> str:
     try:
         os.replace(path, target)
     except OSError as e:
-        raise core.BacklogError(f"could not set the damaged factory state aside: {e}")
+        raise core.BacklogError(f"could not set the damaged {path.name} aside: {e}")
     return target.name
 
 

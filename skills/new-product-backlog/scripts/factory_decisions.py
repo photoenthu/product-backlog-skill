@@ -966,7 +966,7 @@ def dispute(backlog_path, item_id, index, text, now, via, note=None, precedent=T
         new["note"] = note
     plan = _plan(path, precedent, None)
     return _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new,
-                               plan, text, {},
+                               plan, text, {"disputed": True},
                                subject=f"assumption {index + 1} is now {decision['id']},")
 
 

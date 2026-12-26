@@ -1659,7 +1659,7 @@ class StageChecksTest(DoctorBase):
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
                          "prioritize off, select off, groom off, triage off, questions off, "
-                         "wireframe off, build off, merge off")
+                         "wireframe off, build off, merge off, weekly note off")
         # Builds may edit the instruction files: said beside build's mode,
         # and only then.
         cfg = store.load_config(self.path)
@@ -1667,7 +1667,8 @@ class StageChecksTest(DoctorBase):
         store.save_config(self.path, cfg)
         self.assertEqual(self.doctor()["stages"]["detail"],
                          "prioritize off, select off, groom off, triage off, questions off, "
-                         "wireframe off, build off, instructions edit, merge off")
+                         "wireframe off, build off, instructions edit, merge off, "
+                         "weekly note off")
         cfg["stages"]["build"]["instructions"] = "notes"
         store.save_config(self.path, cfg)
         self.modes(prioritize="report", select="on", groom="report", triage="report")
@@ -1677,7 +1678,7 @@ class StageChecksTest(DoctorBase):
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
                          "prioritize report, select on, groom report, triage report, "
-                         "questions off, wireframe off, build off, merge off")
+                         "questions off, wireframe off, build off, merge off, weekly note off")
 
     def test_a_mode_combination_that_waits_silently_is_noted_without_failing(self):
         self.git_beside_claude()
@@ -1686,7 +1687,7 @@ class StageChecksTest(DoctorBase):
         self.assertTrue(check["ok"])
         self.assertEqual(check["detail"],
                          "prioritize off, select on, groom off, triage off, questions off, "
-                         "wireframe off, build off, merge off; "
+                         "wireframe off, build off, merge off, weekly note off; "
                          "note: selected items wait at groom while groom is off")
         for groom in ("report", "on"):
             with self.subTest(groom=groom):
@@ -1695,11 +1696,12 @@ class StageChecksTest(DoctorBase):
                 self.assertTrue(check["ok"])
                 self.assertEqual(check["detail"],
                                  f"prioritize off, select on, groom {groom}, triage off, "
-                                 "questions off, wireframe off, build off, merge off; "
+                                 "questions off, wireframe off, build off, merge off, "
+                                 "weekly note off; "
                                  "note: items groomed as stands or revise wait at triage "
                                  "while triage is off, with no review card")
         self.modes(select="off", groom="off", triage="report")
-        self.assertNotIn("note", self.doctor()["stages"]["detail"])
+        self.assertNotIn("; note: ", self.doctor()["stages"]["detail"])
 
     def test_all_stages_off_warns_about_nothing(self):
         checks = self.doctor()            # no goals and no git: neither matters while off

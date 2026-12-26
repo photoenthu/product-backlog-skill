@@ -1842,9 +1842,9 @@ STAGE_WORDS = {
     "decide": "waiting for your answers", "build": "building it", "verify": "testing it",
     "review": "reviewing it", "merge": "merging it", "docs": "writing its documents",
     "prioritize": "putting the backlog in order",
-    "wireframe": "drawing its screens",
+    "wireframe": "drawing its screens", "note": "writing the weekly note",
 }
-"""A stage, or the daily job, as a person says it. A stage that is not here is
+"""A stage, or a job, as a person says it. A stage that is not here is
 "working on it"."""
 STAGE_NAMES = {"wireframe": "drawing"}
 """A stage whose name in code is not the word the operator reads."""

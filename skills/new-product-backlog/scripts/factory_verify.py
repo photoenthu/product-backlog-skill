@@ -616,8 +616,10 @@ def verify_next(item, result, ctx) -> dict:
     record.update({key: result[key] for key in ("head", "passed", "sandbox", "commands")})
     if "baseTests" in result:
         record["baseTests"] = result["baseTests"]
-    found = [["verified", {"run": run, "passed": result["passed"],
-                           "baseTests": result.get("baseTests")}]]
+    said = {"run": run, "passed": result["passed"], "baseTests": result.get("baseTests")}
+    if not result["passed"]:            # which command: the weekly note counts by it
+        said["failed"] = store.one_line(result["failed"]["name"], core.CHECK_NAME_MAX)
+    found = [["verified", said]]
     if "baseIncomplete" in result:
         found.append(["verify-base-incomplete", {"run": run, "reason": result["baseIncomplete"]}])
     if "leftovers" in result:

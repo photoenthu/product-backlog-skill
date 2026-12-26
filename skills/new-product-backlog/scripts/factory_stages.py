@@ -42,13 +42,18 @@ JOBS: dict = {}
 validate, finish, and the optional result)."""
 
 
+ON_ONLY = {"wireframe": store.drawings_on, "note": store.note_on}
+"""A stage or job that is off unless the config says "on" in so many words:
+its block missing is off too."""
+
+
 def switched_on(cfg: dict, registry: dict) -> dict:
     """The entries of `registry` whose mode (store.stage_mode: screen follows
     questions) is not off. A name with no entry in cfg["stages"] (a test's
-    handler, a later sub-project's stage) is always on, but for wireframe:
-    it is on only when store.drawings_on says so."""
+    handler, a later sub-project's stage) is always on, but for those of
+    ON_ONLY: each is on only when its own function says so."""
     return {name: entry for name, entry in registry.items()
-            if (store.drawings_on(cfg) if name == "wireframe"
+            if (ON_ONLY[name](cfg) if name in ON_ONLY
                 else store.stage_mode(cfg, name) != "off")}
 
 

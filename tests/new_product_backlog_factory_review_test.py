@@ -86,6 +86,13 @@ def finding(severity="blocker", file="src/thing.py", text="THING must be 2.", li
     return out
 
 
+def counted(events):
+    """A review's events without "why" and "classes", which every review that
+    goes to merge adds for the weekly note (test_the_event_says_why...)."""
+    return [[kind, {k: v for k, v in fields.items() if k not in ("why", "classes")}]
+            for kind, fields in events]
+
+
 def passed(**over):
     result = {"verdict": "pass",
               "acceptance": [{"criterion": "The thing is added.", "status": "met",
@@ -1790,8 +1797,8 @@ class WithheldTest(Project):
         record = answer["factory"]["reviewed"]
         self.assertNotIn("withheld", record)
         self.assertFalse(review.person_merges(record))
-        self.assertEqual(answer["events"], [["reviewed", {"run": "run-1", "verdict": "pass",
-                                                          "blockers": 0}]])
+        self.assertEqual(counted(answer["events"]), [["reviewed", {
+            "run": "run-1", "verdict": "pass", "blockers": 0}]])
 
     def test_a_folder_named_in_nfd_is_shown_in_full(self):
         # N1: git on a Mac turns a path on its command line into NFC; the name
@@ -2275,8 +2282,8 @@ class NotPlainNextTest(Edited):
         got = self.answer(passed(notPlain=[]))
         self.assertEqual(got["stage"], "merge")
         self.assertNotIn("notPlain", got["factory"]["reviewed"])
-        self.assertEqual(got["events"][0], ["reviewed", {"run": "run-1", "verdict": "pass",
-                                                         "blockers": 0}])
+        self.assertEqual(counted(got["events"])[0], ["reviewed", {
+            "run": "run-1", "verdict": "pass", "blockers": 0}])
         self.assertFalse(review.person_merges(got["factory"]["reviewed"]))
 
     def test_changes_send_the_lines_back_as_evidence(self):
@@ -2326,8 +2333,8 @@ class NotPlainNextTest(Edited):
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
         self.assertTrue(review.person_merges(record))
         self.assertIn("escalated", got["factory"]["pr"]["why"])
-        self.assertEqual(got["events"][0][1], {"run": "run-1", "verdict": "escalate",
-                                               "blockers": 0, "notPlain": 1})
+        self.assertEqual(counted(got["events"])[0][1], {"run": "run-1", "verdict": "escalate",
+                                                     "blockers": 0, "notPlain": 1})
 
     def test_evidence_without_the_lines_is_as_before(self):
         self.assertEqual(review.evidence([finding("blocker")], ["One thing."]),
@@ -2478,8 +2485,8 @@ class DrawingReviewTest(Drawn):
         quiet = self.answer(passed(screens="none", offDrawing=[]))
         self.assertEqual({"screens", "offDrawing", "undrawn"} & set(quiet["factory"]["reviewed"]),
                          set())
-        self.assertEqual(quiet["events"][0][1], {"run": "run-1", "verdict": "pass",
-                                                 "blockers": 0})
+        self.assertEqual(counted(quiet["events"]), [["reviewed", {
+            "run": "run-1", "verdict": "pass", "blockers": 0}]])
 
     def test_a_point_about_a_difference_is_kept_only_beside_one(self):
         asked = {"points": [point("off-drawing", "look", "The button moved.", "It is on top.")]}
@@ -2520,9 +2527,9 @@ class UndrawnTest(Drawn):
         record = got["factory"]["reviewed"]
         self.assertIs(record["undrawn"], True)
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
-        self.assertEqual(got["events"][0][1], {"run": "run-1", "verdict": "pass", "blockers": 0,
-                                               "screens": "new", "undrawn": True,
-                                               "escalated": True})
+        self.assertEqual(counted(got["events"])[0][1], {
+            "run": "run-1", "verdict": "pass", "blockers": 0, "screens": "new",
+            "undrawn": True, "escalated": True})
         self.assertTrue(review.person_merges(record))
         small = self.answer(passed(screens="small"))["factory"]["reviewed"]
         self.assertEqual((small["screens"], "undrawn" in small), ("small", False))
@@ -2620,7 +2627,7 @@ class AskTest(Project):
         record = got["factory"]["reviewed"]
         self.assertEqual(record["ask"], ASK)
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
-        self.assertEqual(got["events"], [["reviewed", {
+        self.assertEqual(counted(got["events"]), [["reviewed", {
             "run": "run-1", "verdict": "pass", "blockers": 0,
             "ask": {"points": 2, "dropped": 0}}]])
         # The rest is what it is without one: stage, record, pull request.
@@ -2767,7 +2774,7 @@ class NextTest(Project):
         record = {"at": at(NOW), "run": "run-1", "head": self.head, "model": "opus",
                   "verdict": "pass", "reason": passed()["reason"],
                   "acceptance": passed()["acceptance"], "findings": passed()["findings"]}
-        self.assertEqual(got, {"stage": "merge",
+        self.assertEqual(dict(got, events=counted(got["events"])), {"stage": "merge",
                                "factory": {"reviewed": record,
                                            "pr": {"state": "local", "since": at(NOW),
                                                   "branch": BRANCH, "who": "operator",
@@ -2822,8 +2829,19 @@ class NextTest(Project):
         self.assertEqual(got["stage"], "merge")
         self.assertEqual(got["factory"]["reviewed"]["verdict"], "escalate")
         self.assertNotIn("acceptance", got["factory"]["reviewed"])
-        self.assertEqual(got["events"], [["reviewed", {"run": "run-1", "verdict": "escalate",
-                                                       "blockers": 1}]])
+        self.assertEqual(counted(got["events"]), [["reviewed", {
+            "run": "run-1", "verdict": "escalate", "blockers": 1}]])
+
+    def test_the_event_says_why_a_person_merges_it_and_what_it_touches(self):
+        got = self.answer(passed())
+        self.assertEqual(got["events"][0][1]["why"], got["factory"]["pr"]["why"])
+        self.assertEqual(got["events"][0][1]["classes"],
+                         self.item()["factory"]["build"]["classes"])
+        self.assertNotIn("why", self.answer(changes())["events"][0][1])
+        with mock.patch("factory_merge.first_record", return_value={
+                "state": "local", "since": at(NOW), "branch": BRANCH, "who": "factory",
+                "why": []}):
+            self.assertNotIn("why", self.answer(passed())["events"][0][1])
 
     def test_changes_go_back_to_build_with_the_findings_as_evidence(self):
         got = self.answer(changes())

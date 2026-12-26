@@ -2114,7 +2114,7 @@ class AlertTest(unittest.TestCase):
             self.assertEqual(bool(asks._model(value)), factory._known_model(value) is not None,
                              value)
         self.assertEqual(set(asks.STAGE_WORDS),
-                         (set(core.FACTORY_STAGES) - {"done", "parked"}) | {"prioritize"})
+                         (set(core.FACTORY_STAGES) - {"done", "parked"}) | {"prioritize", "note"})
 
     def test_a_stage_is_named_as_the_reader_knows_it(self):
         self.assertEqual(asks.stage_name("wireframe"), "drawing")

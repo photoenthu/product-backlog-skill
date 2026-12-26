@@ -1422,7 +1422,7 @@ class DisputeTest(Disk):
         self.assertEqual(self.doc()["precedents"][0]["answer"], "Keep it in the API module.")
         self.assertEqual(self.logged(), [
             {"type": "decision-settled", "item": a, "decision": "Q2", "by": "operator",
-             "via": "cli", "precedent": "D-001"},
+             "via": "cli", "precedent": "D-001", "disputed": True},
             {"type": "precedent-added", "precedent": "D-001", "item": a, "decision": "Q2"}])
         self.assertEqual(result["line"],
                          f"factory: {a} assumption 1 is now Q2, answered, now at decide")
