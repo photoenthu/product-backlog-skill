@@ -90,12 +90,27 @@ write to the operator. A prompt whose run writes something the operator
 reads holds it, at most once, as a whole line."""
 
 
+NOTICED_MARK = "{noticed}"
+"""The line of a prompt that stands for what the prompt says about work a run
+came across and did not do (noticed.md), read as INSTRUCTIONS_MARK is. With
+the switch off every such line is taken out and noticed.md is not read."""
+
+
 def instruction_parts(mode: str) -> dict:
-    """Prompt name -> the parts of its section in instructions_<mode>.md,
-    each part a list of lines.
+    """Prompt name -> the parts of its section in instructions_<mode>.md
+    (_parts). ValueError for a mode there is none of."""
+    if mode not in store.INSTRUCTION_MODES:
+        raise ValueError(f"{mode!r} is not a mode of the instruction files: "
+                         + ", ".join(store.INSTRUCTION_MODES))
+    return _parts(f"instructions_{mode}", INSTRUCTIONS_MARK)
+
+
+def _parts(file: str, mark: str) -> dict:
+    """Prompt name -> the parts of its section in <file>.md, each part a list
+    of lines, separated by a line that is `mark`.
 
     A section starts at a line "## <prompt name>" and ends at the next line
-    that starts with "## ". Inside it a line that is INSTRUCTIONS_MARK and
+    that starts with "## ". Inside it a line that is `mark` and
     nothing else separates one part from the next, so a section always has
     one part more than it has such lines. Every other line belongs to a part,
     a blank one too: the notes file must give back release 0.18.1's prompts
@@ -103,10 +118,7 @@ def instruction_parts(mode: str) -> dict:
     What stands before the first section is for the maintainer and reaches no
     prompt. A name that heads two sections is refused: the second would
     replace the first without a word."""
-    if mode not in store.INSTRUCTION_MODES:
-        raise ValueError(f"{mode!r} is not a mode of the instruction files: "
-                         + ", ".join(store.INSTRUCTION_MODES))
-    lines = prompt(f"instructions_{mode}").split("\n")
+    lines = prompt(file).split("\n")
     if lines[-1] == "":
         lines.pop()                 # the file's last line end starts no line
     sections: dict = {}
@@ -115,11 +127,11 @@ def instruction_parts(mode: str) -> dict:
         if line.startswith(SECTION_START):
             name = line[len(SECTION_START):].strip()
             if name in sections:
-                raise ValueError(f"instructions_{mode}.md has two sections named {name!r}")
+                raise ValueError(f"{file}.md has two sections named {name!r}")
             parts = sections[name] = [[]]
         elif parts is None:
             continue
-        elif line == INSTRUCTIONS_MARK:
+        elif line == mark:
             parts.append([])
         else:
             parts[-1].append(line)
@@ -152,7 +164,7 @@ def voiced(name: str) -> str:
     return "\n".join(_voiced(name, prompt(name).split("\n")))
 
 
-def filled(name: str, mode: str) -> str:
+def filled(name: str, mode: str, noticed: bool = False) -> str:
     """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
     it that is VOICE_MARK, when it has one, is replaced by voice.md, the same
     in both modes (_voiced), and each line that is INSTRUCTIONS_MARK and
@@ -165,20 +177,35 @@ def filled(name: str, mode: str) -> str:
     not the same number, a missing section included: a prompt sent with a mark
     left in it, or with a part left out, would tell a build the wrong thing
     about what it may write, and no later check reads a prompt. A prompt with
-    neither mark and no section is returned as it is."""
+    neither mark and no section is returned as it is.
+
+    With `noticed` (factory_store.noticed_on) the lines that are NOTICED_MARK
+    get their parts from noticed.md by the same rules; without it they are
+    taken out, so the prompt says nothing of work it came across."""
     lines = _voiced(name, prompt(name).split("\n"))
-    parts = instruction_parts(mode).get(name, [])
-    marks = lines.count(INSTRUCTIONS_MARK)
+    lines = _put(name, lines, INSTRUCTIONS_MARK, f"instructions_{mode}",
+                 instruction_parts(mode).get(name, []))
+    if noticed:
+        lines = _put(name, lines, NOTICED_MARK, "noticed",
+                     _parts("noticed", NOTICED_MARK).get(name, []))
+    return "\n".join(line for line in lines if line != NOTICED_MARK)
+
+
+def _put(name: str, lines: list, mark: str, file: str, parts: list) -> list:
+    """`lines` of prompt `name` with the n-th line that is `mark` replaced by
+    the n-th of `parts`, the lines <file>.md holds for it. ValueError when
+    there are not as many of one as of the other."""
+    marks = lines.count(mark)
     if marks != len(parts):
-        raise ValueError(f"the prompt {name} holds {marks} {INSTRUCTIONS_MARK} line(s) and "
-                         f"instructions_{mode}.md has {len(parts)} part(s) for it")
+        raise ValueError(f"the prompt {name} holds {marks} {mark} line(s) and "
+                         f"{file}.md has {len(parts)} part(s) for it")
     out, rest = [], iter(parts)
     for line in lines:
-        if line == INSTRUCTIONS_MARK:
+        if line == mark:
             out.extend(next(rest))
         else:
             out.append(line)
-    return "\n".join(out)
+    return out
 
 
 def project_root(path) -> Path:
@@ -1538,6 +1565,25 @@ def _kept_ask(item, record, factory, ask) -> tuple:
     return kept, dropped
 
 
+DROPPED_NOTE = (" Discarded without asking, because the factory had proposed it itself. To keep it, "
+                "set its status back to new.")
+
+
+def _drops(item, verdict, data) -> bool:
+    """Whether a groom in mode on discards the item itself, with no card: it
+    found the item not worth doing or a repeat, the factory proposed the item
+    and nobody has changed its text since (factory_noticed.untouched), and no
+    item depends on it. Nobody asked for such an item, so a card for each
+    false alarm would cost the operator more than the item is worth. Once
+    only: an item that was dropped before (DROPPED_NOTE in its notes) and is
+    open again is one the operator wants, so it gets its card."""
+    import factory_noticed          # here: this module loads the ones that load it
+    return (verdict in ("retire", "merge") and factory_noticed.untouched(item)
+            and DROPPED_NOTE.strip() not in (item.get("notes") or "")
+            and not any(item["id"] in (other.get("dependencies") or [])
+                        for other in data["items"]))
+
+
 def groom_next(item, result, ctx) -> dict:
     """The groom record and the item's next stage, from a result that passed
     groom_validate. Mode on applies the additive part (the brief in the
@@ -1550,6 +1596,10 @@ def groom_next(item, result, ctx) -> dict:
     tooVague and pr stay. Runs inside core.write_lock: no git, no lock, no slow
     work. What the groom wrote for the operator (`ask`) is kept part by part
     on the record, and the event says how many parts were left out.
+
+    One verdict is carried out without the operator (_drops): a retire or a
+    merge of an item the factory proposed itself. It is discarded with the
+    notes line and a noticed-dropped event.
 
     The basis is what the run saw, read from its input.json, never the
     backlog as it is now: an edit made while the run was going is a reason
@@ -1564,7 +1614,12 @@ def groom_next(item, result, ctx) -> dict:
     if verdict == "revise":
         # A field that changes nothing is dropped, as the validator judged it.
         changes = copy.deepcopy(effective_changes(result.get("changes") or {}, item))
+    drops = mode == "on" and _drops(item, verdict, ctx["data"])
     line = notes_line(day, result["summary"])
+    if drops and verdict == "merge":
+        line += f" It repeats {result['duplicateOf']}."
+    if drops:
+        line += DROPPED_NOTE
     deps = list(item.get("dependencies") or [])
     edits, pending = {}, {}
     if mode == "on":
@@ -1574,6 +1629,8 @@ def groom_next(item, result, ctx) -> dict:
             additive["brief"] = brief
         if verdict == "done":
             additive.update(status="shipped", commit=result["commit"])
+        if drops:
+            additive["status"] = "discarded"
         edits = groom_edits(item, additive, day)
     else:
         if brief:
@@ -1583,7 +1640,9 @@ def groom_next(item, result, ctx) -> dict:
             pending.update(status="shipped", commit=result["commit"])
     if changes:
         pending["changes"] = changes
-    if verdict == "retire":
+    if drops:
+        pass                        # done above: nothing waits for the operator
+    elif verdict == "retire":
         pending["status"] = "discarded"
     elif verdict == "merge":
         pending["duplicateOf"] = result["duplicateOf"]
@@ -1606,6 +1665,8 @@ def groom_next(item, result, ctx) -> dict:
               "applied": mode == "on", "pending": pending}
     placed = place_after_groom(dict(after, factory=dict(item.get("factory") or {},
                                                         groom=record)), ctx["cfg"], now)
+    if drops:
+        placed = {"stage": "done", "factory": {}}   # discarded: the next tick takes it out
     # A groomed-again item is asked afresh: its earlier answers come back as
     # precedents. tooVague stays, so a second too-vague screen reaches the operator.
     placed["factory"].update(groom=record, concern=None, questions=None, decisions=None,
@@ -1617,6 +1678,11 @@ def groom_next(item, result, ctx) -> dict:
     gone = factory_wireframe.dropped(item.get("factory"), "groomed-again")
     if gone:
         placed["events"] = list(placed.get("events") or []) + gone
+    if drops:
+        said = {"name": item["name"], "verdict": verdict}
+        if verdict == "merge":
+            said["duplicateOf"] = result["duplicateOf"]
+        placed["events"] = list(placed.get("events") or []) + [["noticed-dropped", said]]
     dropped = 0
     if "ask" in result:
         kept, dropped = _kept_ask(item, record, placed["factory"], result["ask"])

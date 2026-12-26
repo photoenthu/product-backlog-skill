@@ -70,17 +70,20 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(asks.GIVEN + asks.OUTCOMES + (core.ASK_OWN,), core.ASK_ABOUT)
         self.assertEqual(asks.LATE, tuple(r for r in core.PR_REASONS if r in asks.LATE))
         self.assertEqual(asks.SETTINGS, ("mode", "route", "class"))
+        # "noticed" is said by the point about where the item came from.
         # Every reason a pull request can carry is said somewhere.
         self.assertEqual(set(core.PR_REASONS),
                          set(asks.LATE) | set(asks.SETTINGS)
-                         | {"door", "tests-changed", "size", "tried-to-push", "escalated"})
+                         | {"door", "tests-changed", "size", "tried-to-push", "escalated",
+                            "noticed"})
         self.assertEqual((asks.CHECKS_SHOWN, asks.CHECK_SHOWN),
                          (merge.FAILED_SHOWN, merge.FAILED_NAME_SHOWN))
 
     def test_the_module_imports_no_other_factory_module(self):
         text = (SCRIPTS / "factory_asks.py").read_text(encoding="utf-8")
         found = re.findall(r"^\s*(?:import|from) (\w+)", text, re.M)
-        self.assertEqual(set(found), {"__future__", "re", "shlex", "core", "factory_store"})
+        self.assertEqual(set(found), {"__future__", "re", "shlex", "core", "factory_store",
+                                      "factory_noticed"})
 
 
 class ConcernsTest(unittest.TestCase):
@@ -945,7 +948,8 @@ class PullAskTest(unittest.TestCase):
         self.assertEqual(self.shown(), {
             "verb": "merge", "changed": "Added an Export button.", "changedBy": "build",
             "look": [], "know": [], "after": [], "standing": asks.STANDING["mode"],
-            "detail": {"choices": 0, "decisions": 0, "assumptions": 0, "leftOut": 0}})
+            "detail": {"choices": 0, "decisions": 0, "assumptions": 0, "leftOut": 0,
+                       "noticed": 0}})
 
     def test_a_row_from_before_the_release_gets_a_whole_ask(self):
         ask = self.shown(
@@ -1161,7 +1165,8 @@ class PullAskTest(unittest.TestCase):
                           "surfaces": [left, dict(left, status="changed"), dict(left, name=5)]},
                    decisions=[{}, None], assumptions=[{}, {}, {}, "x"])
         self.assertEqual(asks.pull_ask(item, config())["detail"],
-                         {"choices": 2, "decisions": 1, "assumptions": 3, "leftOut": 3})
+                         {"choices": 2, "decisions": 1, "assumptions": 3, "leftOut": 3,
+                          "noticed": 0})
 
     def test_rows_of_wrong_shapes_raise_nothing(self):
         whole = {"verb", "changed", "changedBy", "look", "know", "after", "standing", "detail"}
@@ -1188,7 +1193,7 @@ class LinesTest(unittest.TestCase):
            "know": [{"about": "size", "title": "Large.", "text": "", "by": "code"},
                     {"about": "door", "title": "Flagged.", "text": "By a word.", "by": "code"}],
            "after": ["Tell the team.", "Close the ticket."], "standing": None,
-           "detail": {"choices": 4, "decisions": 1, "assumptions": 3, "leftOut": 2}}
+           "detail": {"choices": 4, "decisions": 1, "assumptions": 3, "leftOut": 2, "noticed": 1}}
 
     def test_the_whole_ask_in_order(self):
         self.assertEqual(asks.lines(self.ASK), [
@@ -1199,7 +1204,8 @@ class LinesTest(unittest.TestCase):
             ["know", "Large."], ["know", "Flagged. By a word."],
             ["head", "After merging"],
             ["after", "Tell the team."], ["after", "Close the ticket."],
-            ["detail", "Full detail: 4 choices, 1 decision, 3 assumptions, 2 left out"]])
+            ["detail", "Full detail: 4 choices, 1 decision, 3 assumptions, 2 left out, "
+                       "1 noticed"]])
 
     def test_one_thing_and_the_verb_push(self):
         ask = dict(self.ASK, verb="push", look=self.ASK["look"][:1])

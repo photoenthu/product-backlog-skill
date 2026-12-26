@@ -123,6 +123,7 @@ import factory_build as build
 import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
+import factory_noticed as noticed
 import factory_governor as governor
 import factory_verify as verify
 import factory_workspace as ws
@@ -298,9 +299,10 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
         ws.pass_paths(ctx["backlog_path"], item["id"], ws.new_token())["checkout"])
     copy_path = os.path.join(checkout, *INPUT_COPY)
     mode = store.instruction_mode(cfg)
-    text = (stages.filled("review", mode).replace("{input}", copy_path)
+    text = (stages.filled("review", mode, store.noticed_on(cfg)).replace("{input}", copy_path)
             .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
-    return stages.stage_spec(cfg, "review", text, jsonSchema=REVIEW_SCHEMA,
+    return stages.stage_spec(cfg, "review", text,
+                             jsonSchema=noticed.schema(REVIEW_SCHEMA, cfg),
                              model=review_model(item, cfg), cwd=checkout, inputCopy=copy_path)
 
 
@@ -942,6 +944,11 @@ def review_input(item, cfg, data, ctx) -> dict:
         replayed=record.get("replayed") is True,
         surfaces=_surfaces(ctx["backlog_path"], record),
         docNotes=copy.deepcopy(notes) if isinstance(notes, list) else [])
+    if store.noticed_on(cfg):
+        payload["build"]["noticed"] = [{key: copy.deepcopy(entry[key]) for key in noticed.KEYS}
+                                       for entry in noticed.pending(item)
+                                       if entry["from"] == "build"]
+        payload["backlogItems"] = noticed.others(item, data)
     if isinstance(facts.get("filesOmitted"), int):
         payload["filesOmitted"] = facts["filesOmitted"]
     payload.update(stages.previous_problem(item))
@@ -1139,14 +1146,15 @@ def review_validate(result, item, ctx) -> list:
     answer to a question nobody asked.
 
     `ask` is a field of the result and nothing in it is a problem, whatever
-    its shape: review_next keeps what is well formed (factory_asks.kept).
+    its shape: review_next keeps what is well formed (factory_asks.kept). So
+    is `noticed` (factory_noticed.look), asked for or not.
 
     A git that fails, and facts that cannot be read, make a problem, never
     a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{key}: is not a field of the result" for key in result
-                if key not in REVIEW_SCHEMA["properties"]]
+                if key not in REVIEW_SCHEMA["properties"] and key != noticed.FIELD]
     verdict = result.get("verdict")
     if verdict not in core.REVIEW_VERDICTS:
         problems.append("verdict: must be one of " + ", ".join(core.REVIEW_VERDICTS))
@@ -1234,6 +1242,8 @@ def review_validate(result, item, ctx) -> list:
         problems.append("verdict: pass must carry nothing in notPlain")
     if verdict == "pass" and real > 0:
         problems.append("verdict: pass must carry no entry of offDrawing that is real")
+    if not problems:
+        noticed.look(result, item, ctx, head)
     return problems
 
 
@@ -1315,7 +1325,9 @@ def review_next(item, result, ctx) -> dict:
     those two the event also has "why" (the reasons the pull request starts
     with, factory_merge.first_record) and "classes" (build.classes), each
     when there is one. Neither changes the stage or the pull-request record.
-    A `changes` keeps no ask: nobody is asked."""
+    A `changes` keeps no ask: nobody is asked. What the run noticed that this
+    change neither made nor has to fix goes onto the row whatever the verdict
+    (factory_noticed.onto)."""
     now, cfg, run = ctx["now"], ctx["cfg"], ctx["run"]
     built, head, _base = _records(item)
     facts = _facts(ctx, head)
@@ -1380,13 +1392,13 @@ def review_next(item, result, ctx) -> dict:
             record["ask"] = ask
         if counts is not None:
             said["ask"] = counts
-        return {"stage": "merge", "factory": {"reviewed": record, "pr": pr},
-                "events": [seen]}
+        return noticed.onto(item, {"stage": "merge", "factory": {"reviewed": record, "pr": pr},
+                                   "events": [seen]}, ctx, "review")
     answer = build.back(item, cfg, "review", evidence(
         findings, unfinished, not_plain, [e for e in off if e["real"]]), now)
     answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)
     answer["events"] = [seen] + list(answer.get("events") or [])
-    return answer
+    return noticed.onto(item, answer, ctx, "review")
 
 
 stages.STAGES["review"] = {

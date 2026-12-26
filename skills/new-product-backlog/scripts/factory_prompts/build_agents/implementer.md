@@ -40,5 +40,6 @@ The build's rules:
 - Only committed work counts. Anything you leave uncommitted is lost.
 - A sub-agent cannot start a sub-agent.
 {instructions}
+{noticed}
 
 Never copy the contents of a file into your report: name the file.

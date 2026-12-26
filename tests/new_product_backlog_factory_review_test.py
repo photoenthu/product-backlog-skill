@@ -2786,6 +2786,27 @@ class NextTest(Project):
                                                         "blockers": 0}]]})
         self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
 
+    def test_what_a_review_noticed_stands_beside_what_the_build_did(self):
+        self.cfg["stages"]["build"]["mode"] = "on"
+        entry = {"kind": "gap", "name": "No test covers it", "problem": "Nothing runs it.",
+                 "where": ["src/thing.py"], "seen": "Searched.", "whyNot": "It was so before."}
+        built_ = dict(entry, name="A", **{"from": "build", "run": "run-0"})
+        item = self.item()
+        item["factory"]["noticed"] = [built_, dict(built_, name="B", skipped="repeat")]
+        data = core.load(self.backlog)
+        given = review.review_input(item, self.cfg, data, self.ctx())
+        self.assertEqual(given["build"]["noticed"], [dict(entry, name="A")])
+        self.assertEqual(given["backlogItems"], [])
+        for result, stage in ((passed(noticed=[entry]), "merge"),
+                              (changes(noticed=[entry]), "build")):
+            self.assertEqual(review.review_validate(result, item, self.ctx()), [])
+            answer = review.review_next(item, result, self.ctx())
+            self.assertEqual(answer["stage"], stage)
+            self.assertEqual([(e["name"], e["from"]) for e in answer["factory"]["noticed"]],
+                             [("A", "build"), ("B", "build"), ("No test covers it", "review")])
+        for odd in ("x", 5, None, {}, [None]):
+            self.assertEqual(review.review_validate(passed(noticed=odd), item, self.ctx()), [])
+
     def test_unfinished_is_recorded_counted_and_leads_the_evidence(self):
         things = ["The new value is shown on no screen.", "The setting cannot be set."]
         got = self.answer(changes(unfinished=things))

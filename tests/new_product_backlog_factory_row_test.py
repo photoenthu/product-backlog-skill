@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 13, "5", None):
+        for version in (0, 14, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -117,7 +117,8 @@ class FrontHalfRecordsTest(unittest.TestCase):
         self.assertEqual(core.FACTORY_RECORD_KEYS,
                          ("selectedAt", "groom", "triage", "review", "sentBack", "concern",
                           "questions", "decisions", "assumptions", "confirmedAt", "tooVague",
-                          "build", "verify", "reviewed", "pr", "rework", "wireframe"))
+                          "build", "verify", "reviewed", "pr", "rework", "wireframe",
+                          "noticed"))
         self.assertEqual(core.GROOM_VERDICTS,
                          ("stands", "revise", "done", "retire", "split", "merge"))
         self.assertEqual(core.ROUTES, ("hands-off", "operator-merges", "needs-decisions"))
@@ -553,7 +554,7 @@ class ExecutionRecordsTest(unittest.TestCase):
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.EXECUTION_RECORD_KEYS,
                          ("build", "verify", "reviewed", "pr", "rework"))
-        self.assertEqual(core.FACTORY_RECORD_KEYS[-6:-1], core.EXECUTION_RECORD_KEYS)
+        self.assertEqual(core.FACTORY_RECORD_KEYS[-7:-2], core.EXECUTION_RECORD_KEYS)
         self.assertEqual(core.EXECUTION_SCHEMA_VERSION, 5)
         for k in core.EXECUTION_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -564,7 +565,7 @@ class ExecutionRecordsTest(unittest.TestCase):
         self.assertEqual(core.PR_STATES, ("local", "open", "merged", "closed"))
         self.assertEqual(core.PR_WHO, ("operator", "factory"))
         self.assertEqual(core.PR_REASONS,
-                         ("mode", "route", "class", "door", "tests-changed", "escalated",
+                         ("mode", "noticed", "route", "class", "door", "tests-changed", "escalated",
                           "tried-to-push", "size", "verify", "review", "tip-moved",
                           "branch-exists", "repo-changed", "base-moved", "checks-failed",
                           "checks-missing", "checks-unknown", "checks-timeout", "taken-over",
@@ -1200,12 +1201,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 13
+        data["schemaVersion"] = 14
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",
@@ -1691,7 +1692,7 @@ class MockRecordTest(unittest.TestCase):
     MADE = {"state": "made", "at": AT, "run": "20261226T100000Z-wireframe-BL-001"}
 
     def test_each_state_moves_the_file_to_version_12(self):
-        self.assertEqual((core.MOCK_SCHEMA_VERSION, core.SCHEMA_VERSIONS),
+        self.assertEqual((core.MOCK_SCHEMA_VERSION, core.SCHEMA_VERSIONS[:12]),
                          (12, tuple(range(1, 13))))
         for mock_ in ({"state": "asked", "at": self.AT}, self.MADE,
                       {"state": "failed", "at": self.AT}):

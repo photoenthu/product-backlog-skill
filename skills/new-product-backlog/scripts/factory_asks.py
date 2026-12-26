@@ -21,14 +21,16 @@ records; this module only says it. It runs no git, opens no file and takes
 no lock, because the tab asks for every pull request on each refresh and
 the review's `next` runs inside the backlog's write lock. A row can arrive
 with a pull, so no function here raises on a row of any shape: what has the
-wrong shape is left out. It imports core and factory_store only, so every
-other factory module may import it."""
+wrong shape is left out. It imports core, factory_store and factory_noticed
+(which imports the first two) only, so every other factory module may import
+it."""
 from __future__ import annotations
 
 import re
 import shlex
 
 import core
+import factory_noticed
 import factory_store as store
 
 # ----------------------------------------------------------- the concerns ----
@@ -517,6 +519,82 @@ AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 """The line after merging for the notes a build left for the project's
 instruction files (build.docNotes)."""
 
+NOTICED = {
+    "after": ("The factory noticed 1 other thing along the way. It goes onto the backlog, as far "
+              "as the factory's limit allows."),
+    "after, several": ("The factory noticed {n} other things along the way. They go onto the "
+                       "backlog, as far as the factory's limit allows."),
+    "own": "The factory proposed this work itself.",
+    "own, text": ("It came up while {item} was being {done}. If you do not want it, close the "
+                  "pull request."),
+    "head": "Noticed along the way",
+    "entry": "{kind}: {name}. {problem} ({where}) {fate}",
+    "added": "It is on the backlog as {item}.",
+    "waits": "It goes onto the backlog once this change is in, if there is room for it.",
+    "off": "It is not added while this is switched off.",
+    "per-item": "Not added: one finished item brings only so many new ones.",
+    "repeat": "Not added: the backlog had it already.",
+    "open-limit": "Not added: too many items the factory proposed were still open.",
+    "refused": "Not added: the backlog refused it.",
+    "open": "{n} open items were proposed by the factory.",
+    "open, one": "1 open item was proposed by the factory.",
+    "full": " It adds no more until some of them are done.",
+    "full, one": " It adds no more until that one is done.",
+}
+"""What is said of work a build or a review came across and did not do
+(factory_noticed): under "After merging", on the pull request of an item that
+came from there, in the detail, and in the status."""
+NOTICED_KIND = {"defect": "Defect", "gap": "Gap"}
+
+
+def noticed_lines(item, cfg) -> list:
+    """One line for each entry on the row, with what became of it or will:
+    for the command line, the tab and nobody else. A pull request on GitHub
+    may be public and an entry can describe a weakness nobody has fixed yet,
+    so its text gets the count alone (_after)."""
+    entries = factory_noticed.on_row(item)
+    waiting = factory_noticed.in_order(entries)
+    room = max(0, store.noticed_limits(cfg)[0] - sum(1 for e in entries if "item" in e))
+    over = waiting[room:]
+    out = []
+    for entry in entries:
+        if "item" in entry:
+            fate = NOTICED["added"].format(item=entry["item"])
+        elif "skipped" in entry:
+            fate = NOTICED[entry["skipped"]]
+        elif not store.noticed_on(cfg):
+            fate = NOTICED["off"]
+        else:
+            fate = NOTICED["per-item" if any(entry is e for e in over) else "waits"]
+        out.append(NOTICED["entry"].format(
+            kind=NOTICED_KIND[entry["kind"]], name=entry["name"].rstrip(". "),
+            problem=_stopped(entry["problem"]), where=", ".join(entry["where"]), fate=fate))
+    return out
+
+
+def noticed_open(data, cfg):
+    """How many open items the factory proposed, in words, and that it adds no
+    more when the limit is reached; None with none."""
+    n = factory_noticed.open_count(data)
+    if not n:
+        return None
+    said = NOTICED["open, one" if n == 1 else "open"].format(n=n)
+    if store.noticed_on(cfg) and n >= store.noticed_limits(cfg)[1]:
+        said += NOTICED["full, one" if n == 1 else "full"]
+    return said
+
+
+def _own(item) -> list:
+    """The point that says the factory proposed the item itself, if it did."""
+    if not factory_noticed.proposed(item):
+        return []
+    found = item["origin"]
+    source = store.one_line(found.get("item"), ORIGIN_SHOWN) or "another item"
+    return [{"about": "noticed", "title": NOTICED["own"], "by": "code",
+             "text": NOTICED["own, text"].format(
+                 item=source, done="reviewed" if found.get("from") == "review" else "built")}]
+
+
 WAITS_MAX = 300                 # a sentence of WAITS, filled
 CARD_LINE_MAX = 300             # a sentence of code's own on a card
 WHEN_MAX = 40                   # a time as a surface shows it
@@ -977,11 +1055,15 @@ def _changed(built, said) -> tuple:
     return NO_SUMMARY, "code"
 
 
-def _after(built, said) -> list:
+def _after(item, cfg, built, said) -> list:
     """What is left to do after merging: one line for the notes the build
     left for the project's instruction files, whatever the review wrote,
-    then the review's lines."""
+    one for what was noticed along the way (how much, never what), then the
+    review's lines."""
     theirs = list(said.get("after", []))
+    waiting = len(factory_noticed.pending(item)) if store.noticed_on(cfg) else 0
+    if waiting:
+        theirs.insert(0, NOTICED["after" if waiting == 1 else "after, several"].format(n=waiting))
     notes = [note for note in _dicts(built.get("docNotes"))
              if store.one_line(note.get("file")) and store.one_line(note.get("text"))
              ][:core.DOC_NOTES_MAX]
@@ -1005,7 +1087,8 @@ def _detail(obj) -> dict:
             "decisions": len(_dicts(obj.get("decisions"))),
             "assumptions": len(_dicts(obj.get("assumptions"))),
             "leftOut": len(left) + len([up for up in ups if isinstance(up, str)]
-                                       if isinstance(ups, list) else [])}
+                                       if isinstance(ups, list) else []),
+            "noticed": len(factory_noticed.on_row({"factory": obj}))}
 
 
 def pull_ask(item, cfg) -> dict:
@@ -1033,7 +1116,7 @@ def pull_ask(item, cfg) -> dict:
     force.update((key, facts_for(key, item, cfg)) for key in outcomes(obj))
     said = kept(reviewed["ask"], list(force))[0] or {} if "ask" in reviewed else {}
     look = [ready(key, facts_for(key, item, cfg), verb) for key in late(pr)]
-    know, covered = [], set()
+    know, covered = _own(item), set()
     for point in said.get("points", []):
         about = point["about"]
         covered.add(about)
@@ -1058,12 +1141,13 @@ def pull_ask(item, cfg) -> dict:
                  "by": p["by"]} for p in points]
 
     return {"verb": verb, "changed": changed, "changedBy": by, "look": shown(look),
-            "know": shown(know), "after": _after(built, said),
+            "know": shown(know), "after": _after(item, cfg, built, said),
             "standing": None if look else standing, "detail": _detail(obj)}
 
 
 DETAIL_WORDS = (("choices", "choice", "choices"), ("decisions", "decision", "decisions"),
-                ("assumptions", "assumption", "assumptions"), ("leftOut", "left out", "left out"))
+                ("assumptions", "assumption", "assumptions"), ("leftOut", "left out", "left out"),
+                ("noticed", "noticed", "noticed"))
 
 
 def _text(value) -> str:

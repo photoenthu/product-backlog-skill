@@ -24,6 +24,7 @@ The build's rules, which hold for every sub-agent:
   backlog file is changed by a build.
 - A build must never weaken or delete an existing test to make it pass.
 - A sub-agent cannot start a sub-agent.
+{noticed}
 
 Your report goes to the run that started you and nowhere else. Never copy the contents
 of a file into it: name the file and the line.

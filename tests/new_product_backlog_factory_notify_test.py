@@ -1697,7 +1697,10 @@ class BoardEntryTest(Sending):
         like = notify.status_like(data, self.cfg, a_state(), "proj")["board"]["parked"][0]
         self.assertEqual(like, shown)
         for k in core.FACTORY_RECORD_KEYS:
-            self.assertEqual(like[k], f"value of {k}")
+            if k in core.NOTICED_RECORD_KEYS:       # the board has no use for it
+                self.assertNotIn(k, like)
+            else:
+                self.assertEqual(like[k], f"value of {k}")
 
 
 class FormatCharacterTest(unittest.TestCase):

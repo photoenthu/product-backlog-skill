@@ -1582,10 +1582,65 @@ function buildDetailRow(it, byId, detailId) {
     descBlock,
     detailArtifacts(it.artifacts),
     detailBlock("Notes", it.notes, "No notes.", "detail-notes", "notes"));
+  const noticed = detailNoticed(noticedView(it), byId);
+  if (noticed) grid.append(noticed);
 
   tr.append(h("td", { class: "detail-cell", colspan: DETAIL_COLSPAN, id: detailId }, grid));
   return tr;
 }
+
+/* Where an item the factory proposed came from, and what the factory noticed
+   while it worked on this one. null when there is neither. */
+function detailNoticed(view, byId) {
+  if (!view.from && !view.found.length) return null;
+  const line = function (part) {
+    const el = h("div", { class: "detail-notes" }, part.text);
+    if (part.item && byId[part.item]) {
+      el.append(" ", h("button", { class: "link-btn", type: "button", "data-action": "open-noticed",
+        onClick: function () { fxOpenInBacklog(part.item); } }, "Open " + part.item));
+    }
+    return el;
+  };
+  const section = h("section", { class: "detail-block notes" },
+    h("div", { class: "detail-label" }, "Noticed by the factory"));
+  if (view.from) section.append(line(view.from));
+  view.found.forEach(function (part) { section.append(line(part)); });
+  return section;
+}
+
+// <noticedView>
+/* What a row's drawer says of work the factory noticed: `from` for an item
+   the factory added itself ({text, item}, or null), `found` for each thing
+   noticed while this item was built or reviewed. The words for one that was
+   not added are the server's own (factory_asks.NOTICED; a test ties them). */
+function noticedView(it) {
+  const o = it && it.origin;
+  const f = it && it.factory;
+  const said = {
+    "per-item": "Not added: one finished item brings only so many new ones.",
+    "repeat": "Not added: the backlog had it already.",
+    "open-limit": "Not added: too many items the factory proposed were still open.",
+    "refused": "Not added: the backlog refused it.",
+  };
+  const list = f && Array.isArray(f.noticed) ? f.noticed : [];
+  return {
+    from: o && o.by === "factory" && typeof o.item === "string"
+      ? { text: "It came up while the factory was " +
+                (o.from === "review" ? "reviewing " : "building ") + o.item + ".", item: o.item }
+      : null,
+    found: list.filter(function (e) {
+      return e && typeof e === "object" && typeof e.name === "string";
+    }).map(function (e) {
+      const has = typeof e.item === "string";
+      const fate = has ? "It is on the backlog as " + e.item + "."
+        : Object.prototype.hasOwnProperty.call(said, e.skipped) ? said[e.skipped]
+        : "It is not on the backlog yet.";
+      return { text: (e.kind === "defect" ? "Defect: " : "Gap: ") + e.name.replace(/[. ]+$/, "") +
+                     ". " + fate, item: has ? e.item : null };
+    }),
+  };
+}
+// </noticedView>
 
 // <backlogPrompt>
 function backlogPrompt(id, mode) {
@@ -2212,7 +2267,8 @@ function fxAskLines(ask) {
   const counts = ask.detail && typeof ask.detail === "object" ? ask.detail : {};
   const said = [];
   [["choices", "choice", "choices"], ["decisions", "decision", "decisions"],
-   ["assumptions", "assumption", "assumptions"], ["leftOut", "left out", "left out"]].forEach(function (c) {
+   ["assumptions", "assumption", "assumptions"], ["leftOut", "left out", "left out"],
+   ["noticed", "noticed", "noticed"]].forEach(function (c) {
     const n = counts[c[0]];
     if (typeof n === "number" && Math.floor(n) === n && n > 0) said.push(n + " " + (n === 1 ? c[1] : c[2]));
   });
@@ -4426,6 +4482,9 @@ function fxHealthPanel(fx) {
   fxPausedDrawings(fx.drawings).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-paused-drawing" }, t));
   });
+  if (fx.noticed && typeof fx.noticed.text === "string") {
+    lines.push(h("div", { class: "fx-detail", id: "fx-noticed" }, fx.noticed.text));
+  }
   if (fx.blackout.next) {
     lines.push(h("div", { class: "fx-detail" },
       "Next blackout window opens " + fxWhen(fx.blackout.next) + "."));
@@ -5110,7 +5169,7 @@ function fxRecordPanel(fx) {
 function fxEventText(e) {
   const shown = ["item", "items", "number", "stage", "from", "outcome", "verdict", "route", "action",
                  "check", "to", "result", "by", "changes", "moved", "held", "count", "round", "screens", "conflicts", "branch", "detail",
-                 "error", "reason", "file", "left", "who", "why", "docNotesDropped", "instructions"];
+                 "error", "reason", "file", "left", "who", "why", "docNotesDropped", "instructions", "source", "kind", "name", "kept", "dropped"];
   const one = function (v) {
     return v !== null && typeof v === "object" ? JSON.stringify(v) : String(v);
   };

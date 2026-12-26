@@ -68,6 +68,9 @@ VERSION = 1
 MODES = ("off", "report", "on")
 DRAWING_MODES = ("off", "on")      # stages.wireframe.mode
 NOTE_MODES = ("off", "on")         # stages.note.mode
+NOTICED_MODES = ("off", "on")      # stages.build.noticed.mode
+NOTICED_PER_ITEM_MAX = 6
+NOTICED_OPEN_MAX = 100
 TELEGRAM_MODES = ("off", "on")
 DETAIL_LEVELS = ("full", "minimal")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -170,7 +173,10 @@ DEFAULT_CONFIG = {
         # The execution stages. A build's method, model and limits follow the item's
         # complexity; verify and review follow the mode of build (stage_mode).
         "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
-                  "maxInstructionLines": 40, "byComplexity": {
+                  "maxInstructionLines": 40,
+                  # What a build or a review came across and did not fix goes onto the
+                  # backlog when its item ships (factory_noticed.py).
+                  "noticed": {"mode": "on", "perItem": 3, "openMax": 15}, "byComplexity": {
             "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
                        "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
             "moderate": {"method": "full", "model": "opus", "maxTurns": 250,
@@ -213,7 +219,7 @@ DEFAULT_CONFIG = {
 # so a later release can add one. A parent comes before its child. The
 # stages are filled one level deep by load_config itself.
 FILLED_BLOCKS = (("decisions",), ("notify",), ("notify", "digest"), ("git",), ("workspace",),
-                 ("merge",), ("stages", "build", "byComplexity"),
+                 ("merge",), ("stages", "build", "noticed"), ("stages", "build", "byComplexity"),
                  ("stages", "build", "byComplexity", "simple"),
                  ("stages", "build", "byComplexity", "moderate"),
                  ("stages", "build", "byComplexity", "complex"))
@@ -711,6 +717,44 @@ def note_on(cfg) -> bool:
     return isinstance(entry, dict) and entry.get("mode") == "on"
 
 
+def noticed_on(cfg) -> bool:
+    """Whether what a build or a review noticed goes onto the backlog:
+    stages.build.noticed.mode is "on" and builds are not off. As drawings_on:
+    False for anything it cannot read. Never raises."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    build = stages.get("build") if isinstance(stages, dict) else None
+    entry = build.get("noticed") if isinstance(build, dict) else None
+    return (isinstance(entry, dict) and entry.get("mode") == "on"
+            and build.get("mode") in ("report", "on"))
+
+
+def noticed_limits(cfg) -> tuple:
+    """(how many items one shipped item may bring, how many of them may be
+    open). The defaults for what it cannot read. Never raises."""
+    defaults = DEFAULT_CONFIG["stages"]["build"]["noticed"]
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    build = stages.get("build") if isinstance(stages, dict) else None
+    entry = build.get("noticed") if isinstance(build, dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    return tuple(entry[key] if _whole(entry.get(key), 1, most) else defaults[key]
+                 for key, most in (("perItem", NOTICED_PER_ITEM_MAX),
+                                   ("openMax", NOTICED_OPEN_MAX)))
+
+
+def _validate_noticed(noticed, p: str) -> list[str]:
+    keys = DEFAULT_CONFIG["stages"]["build"]["noticed"]
+    if not isinstance(noticed, dict) or set(noticed) != set(keys):
+        return [f"{p}: must have exactly " + ", ".join(keys)]
+    problems: list[str] = []
+    if noticed["mode"] not in NOTICED_MODES:
+        problems.append(f"{p}.mode: must be off or on")
+    if not _whole(noticed["perItem"], 1, NOTICED_PER_ITEM_MAX):
+        problems.append(f"{p}.perItem: must be a whole number from 1 to {NOTICED_PER_ITEM_MAX}")
+    if not _whole(noticed["openMax"], 1, NOTICED_OPEN_MAX):
+        problems.append(f"{p}.openMax: must be a whole number from 1 to {NOTICED_OPEN_MAX}")
+    return problems
+
+
 def instruction_mode(cfg) -> str:
     """Whether a build may edit the project's instruction files: "edit" when
     stages.build.instructions says so, else "notes". Also "notes" for a
@@ -791,6 +835,8 @@ def _validate_stages(stages) -> list[str]:
                 stage["maxInstructionLines"], INSTRUCTION_LINES_MIN, INSTRUCTION_LINES_MAX):
             problems.append(f"{p}.maxInstructionLines: must be a whole number from "
                             f"{INSTRUCTION_LINES_MIN} to {INSTRUCTION_LINES_MAX}")
+        if "noticed" in keys:
+            problems.extend(_validate_noticed(stage["noticed"], f"{p}.noticed"))
         if "byComplexity" in keys:
             problems.extend(_validate_levels(stage["byComplexity"], f"{p}.byComplexity",
                                              defaults[name]["byComplexity"]))

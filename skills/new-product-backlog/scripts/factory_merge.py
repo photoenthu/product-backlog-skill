@@ -82,6 +82,7 @@ import factory_build as build
 import factory_doors as doors
 import factory_git as fgit
 import factory_intake as intake
+import factory_noticed as noticed
 import factory_notify as notify
 import factory_review as review
 import factory_windows as windows
@@ -97,7 +98,7 @@ TESTS_CLASS = "tests"
 TEST_NAMES = ("test_*.py", "*_test.*", "*.test.*", "*.spec.*")
 CODE_EXTENSIONS = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb",
                    ".java", ".kt", ".swift", ".c", ".cc", ".cpp", ".cs", ".php", ".sh")
-GATES = core.PR_REASONS[:10]    # mode ... review: what gates() can say
+GATES = core.PR_REASONS[:core.PR_REASONS.index("review") + 1]  # what gates() can say
 # Once said, kept for as long as the pull request is open.
 STICKY = ("checks-missing", "checks-unknown", "checks-timeout", "refused")
 # A local record that carries one of these is the operator's: not pushed again.
@@ -271,6 +272,10 @@ def gates(item, cfg) -> list:
     found = []
     if store.stage_mode(cfg, "merge") != "on":
         found.append("mode")
+    if noticed.proposed(item):
+        # Read from the item itself, so no route, Accept or setting takes it
+        # away: nobody had read its text before it was built.
+        found.append("noticed")
     if triage.get("route") != "hands-off":
         found.append("route")
     classes = built.get("classes")
@@ -508,7 +513,11 @@ def _ask(item, cfg) -> dict:
     pr = _rec(obj, "pr")
     why = pr.get("why") if isinstance(pr.get("why"), list) else []
     pr = dict(pr, state="open", why=[r for r in why if r not in asks.LATE])
-    return asks.pull_ask(dict(item, factory=dict(obj, pr=pr)), cfg)
+    ask = asks.pull_ask(dict(item, factory=dict(obj, pr=pr)), cfg)
+    # What was noticed along the way is not in this text's detail: a weakness
+    # nobody has fixed yet does not belong on a page that may be public.
+    ask["detail"].pop("noticed", None)
+    return ask
 
 
 def _ask_point(point) -> str:
@@ -609,14 +618,17 @@ def _recorded(item, say) -> list:
             f"{say(s['why'], core.SURFACE_WHY_ROW_MAX)}" for s in notes(item)["leftOut"]])]
 
 
-def detail_sections(item) -> list:
+def detail_sections(item, cfg) -> list:
     """[{"head", "lines"}]: what _recorded reads, as plain text for the
-    command line and the tab, a section with nothing in it left out. Each
+    command line and the tab, and last what was noticed along the way
+    (asks.noticed_lines), which GitHub is never told. A section with nothing
+    in it is left out. Each
     text is one bounded line (store.one_line) and not safe's: the zero-width
     spaces safe adds even without Markdown are for GitHub, and would be
     copied out of a terminal unseen. Never raises on a row of any shape."""
     return [{"head": head, "lines": lines}
-            for head, lines in _recorded(item, store.one_line) if lines]
+            for head, lines in _recorded(item, store.one_line)
+            + [(asks.NOTICED["head"], asks.noticed_lines(item, cfg))] if lines]
 
 
 def _detail(item) -> str:
@@ -1282,7 +1294,7 @@ def pulls(data, cfg) -> list:
             "differs from the drawing: " + asks.joined(e["what"].rstrip(". "), e["why"])
             for e in off_drawing(row)]
         entry["ask"] = asks.pull_ask(row, cfg)
-        entry["detailSections"] = detail_sections(row)
+        entry["detailSections"] = detail_sections(row, cfg)
         out.append(entry)
     return out
 
@@ -1316,6 +1328,7 @@ def _factory_branch(item) -> bool:
 # that is gone.
 REASON_WORDS = {
     "mode": "merge mode is not on",
+    "noticed": "the factory proposed this work itself, so you decide whether it goes in",
     "route": "its route is not hands-off",
     "class": "it changes files the factory may not merge alone",
     "door": "it has a one-way door",

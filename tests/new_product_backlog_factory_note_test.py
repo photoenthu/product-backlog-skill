@@ -244,7 +244,7 @@ class SignTest(unittest.TestCase):
                          [("yours", "class", 2), ("yours", "escalated", 2), ("yours", "size", 2)])
 
     def test_the_words_for_a_reason_cover_all_of_them(self):
-        self.assertEqual(set(asks.YOURS), set(core.PR_REASONS) - {"mode"})
+        self.assertEqual(set(asks.YOURS), set(core.PR_REASONS) - {"mode", "noticed"})
         self.assertLessEqual(set(note.RULES), set(core.PR_REASONS))
 
     def test_only_the_period_counts(self):

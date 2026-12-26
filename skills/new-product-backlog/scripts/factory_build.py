@@ -73,6 +73,7 @@ import factory_doors as doors
 import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
+import factory_noticed as noticed
 import factory_governor as governor
 import factory_mock
 import factory_runner
@@ -285,21 +286,22 @@ def method_of(item, cfg) -> str:
     return cfg["stages"]["build"]["byComplexity"][level(item, cfg)]["method"]
 
 
-def role_prompt(name, mode="notes") -> str:
+def role_prompt(name, mode="notes", asked=False) -> str:
     """The text of factory_prompts/build_agents/<name>.md, filled for the
-    instruction files' `mode` (stages.filled). Only the implementer's and the
+    instruction files' `mode` (stages.filled) and, with `asked`, saying that
+    a sub-agent names a defect or gap it came across. Only the implementer's and the
     reviewer's texts hold a mark: the explorer and the architect change
     nothing and judge no finished change, so neither is told of the mode."""
-    return stages.filled(f"{AGENTS_FOLDER}/{name}", mode)
+    return stages.filled(f"{AGENTS_FOLDER}/{name}", mode, asked)
 
 
-def roles(model, mode="notes") -> dict:
+def roles(model, mode="notes", asked=False) -> dict:
     """The roles file of one full build: each of ROLES with its prompt for
     the instruction files' `mode`, its tools, its turn limit and the build's
     own `model`. A new object every time: the engine writes it into the run
-    folder. The default mode gives release 0.18.1's file, which is what the
+    folder. The defaults give release 0.18.1's file, which is what the
     measuring kit asks for."""
-    return {name: {"description": role["description"], "prompt": role_prompt(name, mode),
+    return {name: {"description": role["description"], "prompt": role_prompt(name, mode, asked),
                    "tools": list(role["tools"]), "model": model, "maxTurns": role["maxTurns"]}
             for name, role in ROLES.items()}
 
@@ -1395,11 +1397,12 @@ def _surfaces_problems(value) -> list:
 def _result_problems(result) -> list:
     """The result's shape, limits and plain texts (_plain_problem), and
     blocked going with its outcome. An unknown key is named cut to one short
-    line (store.one_line)."""
+    line (store.one_line). `noticed` is never a problem, whatever it holds
+    and whether or not it was asked for (factory_noticed.kept)."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{store.one_line(key, 40)}: is not a field of the result" for key in result
-                if key not in BUILD_SCHEMA["properties"]]
+                if key not in BUILD_SCHEMA["properties"] and key != noticed.FIELD]
     if result.get("outcome") not in core.BUILD_OUTCOMES:
         problems.append("outcome: must be one of " + ", ".join(core.BUILD_OUTCOMES))
     if not _is_text(result.get("summary"), core.SUMMARY_MAX):
@@ -1497,8 +1500,8 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     method = limits["method"]
     full = method == "full"
     copy_path = os.path.join(repo, *INPUT_COPY)
-    mode = store.instruction_mode(cfg)
-    text = stages.filled("build_full" if full else "build", mode)
+    mode, asked = store.instruction_mode(cfg), store.noticed_on(cfg)
+    text = stages.filled("build_full" if full else "build", mode, asked)
     if mode == "edit":
         text = text.replace(LINES_MARK, str(cfg["stages"]["build"]["maxInstructionLines"]))
     spec = {"prompt": text.replace("{input}", copy_path)}     # last: a path is not text
@@ -1511,10 +1514,10 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
                **factory_runner.git_pins_env())
     if full:
         env.update(FULL_ENV)
-        spec["agentsJson"] = roles(limits["model"], mode)
+        spec["agentsJson"] = roles(limits["model"], mode, asked)
     spec.update(tools=TOOLS_FULL if full else TOOLS, noSkills=True, permissionMode="dontAsk",
                 cwd=repo, settingsJson=settings(repo, cfg, hook_command(), method),
-                extraEnv=env, jsonSchema=BUILD_SCHEMA, inputCopy=copy_path)
+                extraEnv=env, jsonSchema=noticed.schema(BUILD_SCHEMA, cfg), inputCopy=copy_path)
     return spec
 
 
@@ -2430,7 +2433,9 @@ def build_input(item, cfg, data, ctx) -> dict:
     in `conflicts`). `wireframe` is the drawing the operator approved, or
     null: a drawing nobody approved is never given. `mockPage` names its mock
     page in the copy when prepare left one there, or is null: the page itself
-    is never in the input. `operatorNotes` is what
+    is never in the input. `backlogItems` is every other item of the backlog
+    (id, name and status), only while the build is asked for what it noticed
+    (factory_noticed). `operatorNotes` is what
     they wrote after that, when they sent a finished build back, oldest
     first."""
     import factory_decisions as decisions
@@ -2465,6 +2470,8 @@ def build_input(item, cfg, data, ctx) -> dict:
         "profilePath": PROFILE_PATH if fgit.exists_in(root, base, PROFILE_PATH) else None,
         "skillPath": SKILL_PATH if fgit.exists_in(root, base, SKILL_PATH) else None,
     }
+    if store.noticed_on(cfg):
+        payload["backlogItems"] = noticed.others(item, data)
     payload.update(stages.previous_problem(item))
     return payload
 
@@ -3328,8 +3335,11 @@ def build_validate(result, item, ctx) -> list:
         continues = seen.get("continues") is True
     problems = stream_problems(ctx.get("stream"), limits["model"], limits["method"],
                                result["outcome"], continues)
-    if problems or result["outcome"] == "blocked":
+    if problems:
         return problems
+    if result["outcome"] == "blocked":
+        noticed.look(result, item, ctx, _blocked_base(ctx))
+        return []
     backlog, root, cfg = ctx["backlog_path"], ctx["root"], ctx["cfg"]
     if seen is None:
         seen = _run_file(backlog, ctx["run"], "input.json")
@@ -3356,6 +3366,15 @@ def build_validate(result, item, ctx) -> list:
                                     for x in left][:20])
             except OSError:
                 pass
+
+
+def _blocked_base(ctx):
+    """The commit a blocked build started from, from the run's input.json, or
+    None: nothing of the build itself is kept."""
+    try:
+        return _run_file(ctx["backlog_path"], ctx["run"], "input.json").get("base")
+    except core.BacklogError:
+        return None
 
 
 def _branch_problems(item, cfg, backlog, root, branch, base, repo) -> tuple:
@@ -3504,6 +3523,7 @@ def _validate_held(result, item, ctx, branch, base, repo) -> list:
     if dropped:
         facts["docNotesDropped"] = dropped
     store.write_json(store.runs_dir(backlog) / ctx["run"] / FACTS_FILE, facts)
+    noticed.look(result, item, ctx, head)
     return []
 
 
@@ -3538,7 +3558,9 @@ def build_next(item, result, ctx) -> dict:
     The record says the method, and for a full build the sub-agents the
     run's record showed and whether a reviewer came last (from build.json);
     the result's surfaces as the row keeps them (row_surfaces) and the doc
-    notes validate kept (build.json's, never the result's). Any of these
+    notes validate kept (build.json's, never the result's). What the run
+    noticed and did not fix goes onto the row beside it, for a blocked build
+    too (factory_noticed.onto). Any of these
     moves the file to schema version 6 (core). The built event says how many
     notes were dropped (docNotesDropped, only when some were).
 
@@ -3551,13 +3573,14 @@ def build_next(item, result, ctx) -> dict:
     complexity = level(item, cfg)
     model = cfg["stages"]["build"]["byComplexity"][complexity]["model"]
     if result["outcome"] == "blocked":
-        return {"stage": "decide",
-                "factory": {"build": {"at": store.iso(now), "run": run, "outcome": "blocked",
-                                      "model": model,
-                                      "blocked": copy.deepcopy(result["blocked"])},
-                            "review": {"since": store.iso(now), "reasons": ["build-blocked"]},
-                            "verify": None, "reviewed": None},
-                "events": [["build-blocked", {"run": run}]]}
+        return noticed.onto(item, {
+            "stage": "decide",
+            "factory": {"build": {"at": store.iso(now), "run": run, "outcome": "blocked",
+                                  "model": model,
+                                  "blocked": copy.deepcopy(result["blocked"])},
+                        "review": {"since": store.iso(now), "reasons": ["build-blocked"]},
+                        "verify": None, "reviewed": None},
+            "events": [["build-blocked", {"run": run}]]}, ctx, "build")
     facts = _run_file(ctx["backlog_path"], run, FACTS_FILE)
     missing = [key for key in FACT_KEYS if key not in facts]
     if missing:
@@ -3593,10 +3616,11 @@ def build_next(item, result, ctx) -> dict:
     dropped = facts.get("docNotesDropped")
     if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
         said["docNotesDropped"] = dropped
-    return {"stage": "verify",
-            "factory": {"build": record, "verify": None, "reviewed": None,
-                        **_mock_not_used(item, ctx["backlog_path"], run)},
-            "events": [["built", said]]}
+    return noticed.onto(item, {
+        "stage": "verify",
+        "factory": {"build": record, "verify": None, "reviewed": None,
+                    **_mock_not_used(item, ctx["backlog_path"], run)},
+        "events": [["built", said]]}, ctx, "build")
 
 
 # ---------------------------------------------------------- going back ----

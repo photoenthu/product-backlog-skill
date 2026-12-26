@@ -227,7 +227,8 @@ def _decisions_line(status: dict, path) -> list:
 def _drawing_status(status: dict, path) -> list:
     """The `drawings:` lines of `factory status`: how many wait for the
     operator, and each item that waits for a drawing nobody will make, in
-    the sentence the tab shows too."""
+    the sentence the tab shows too. Then the `noticed:` line, how many open
+    items the factory proposed itself, when there are any."""
     shown = status.get("drawings") or {}
     where = shlex.quote(str(path)) if path is not None else "<path>"
     lines = []
@@ -235,6 +236,9 @@ def _drawing_status(status: dict, path) -> list:
         lines.append(f"drawings: {shown['waiting']} waiting for you; see: factory drawing {where}")
     for _, said in zip(shown.get("paused") or [], shown.get("pausedText") or []):
         lines.append("drawings: " + said.replace("<path>", where))
+    said = (status.get("noticed") or {}).get("text")
+    if said:
+        lines.append("noticed: " + _shown(said))
     return lines
 
 

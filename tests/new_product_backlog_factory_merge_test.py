@@ -465,8 +465,9 @@ class GatesTest(unittest.TestCase):
         self.assertIn("verify", self.gates(item(verify=verify_record(C3))))
         self.assertIn("review", self.gates(item(reviewed=reviewed_record(C3))))
         found = self.gates({"id": "BL-001", "factory": {"stage": "merge"}})
-        self.assertEqual(found, [r for r in core.PR_REASONS[:10] if r != "mode"])
-        self.assertEqual(merge.GATES, core.PR_REASONS[:10])
+        self.assertEqual(found, [r for r in core.PR_REASONS[:11]
+                                 if r not in ("mode", "noticed")])
+        self.assertEqual(merge.GATES, core.PR_REASONS[:11])
         self.assertEqual(merge.GATES[-1], "review")
 
     def test_would_merge_takes_the_mode_as_on(self):
@@ -1111,7 +1112,8 @@ class SafeTest(unittest.TestCase):
                       "- Who reads it: Everybody.\n"
                       "- Detail: " + "d" * core.DETAIL_MAX + "\n"
                       "- When? Weekly.\n", body_of(it))
-        self.assertEqual([s for s in merge.detail_sections(it) if s["head"] == "Decisions"],
+        self.assertEqual([s for s in merge.detail_sections(it, config())
+                          if s["head"] == "Decisions"],
                          [{"head": "Decisions", "lines": [
                              "Which one? The first (answered by the operator)",
                              "Detail: `a.py` or `b.py`, see #7?"]}])
@@ -3994,7 +3996,8 @@ class PullsTest(unittest.TestCase):
             "notPlain": [], "drawingWords": [], "ask": {
                 "verb": "push", "changed": "Added the guide.", "changedBy": "build",
                 "look": [], "know": [], "after": [], "standing": asks.STANDING["mode"],
-                "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1}},
+                "detail": {"choices": 1, "decisions": 0, "assumptions": 0, "leftOut": 1,
+                           "noticed": 0}},
             "detailSections": [
                 {"head": "Choices the build made",
                  "lines": ["Where? docs/. Why: The convention."]},
@@ -4035,7 +4038,8 @@ class PullsTest(unittest.TestCase):
                                  and isinstance(r.get("detail"), str) and r["detail"])
                         for key in ("decisions", "assumptions")}
                 self.assertEqual({key: len(sections.get(head, [])) - more.get(key, 0)
-                                  for key, head in heads}, counts)
+                                  for key, head in heads},
+                                 {key: n for key, n in counts.items() if key != "noticed"})
                 self.assertEqual(list(sections), [head for key, head in heads if counts[key]])
                 body = "\n" + merge._detail(row) + "\n"
                 for head, lines in sections.items():
@@ -4245,7 +4249,7 @@ class PullsTest(unittest.TestCase):
         self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
 
     def test_every_reason_is_carried_as_it_is_and_none_would_merge(self):
-        self.assertEqual(len(core.PR_REASONS), 20)
+        self.assertEqual(len(core.PR_REASONS), 21)
         for reason in core.PR_REASONS:
             with self.subTest(reason=reason):
                 it = self.row(pr=open_pr(who="operator", why=[reason]))

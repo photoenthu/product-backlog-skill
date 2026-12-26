@@ -82,6 +82,7 @@ import factory_exec
 import factory_git
 import factory_intake as intake
 import factory_merge
+import factory_noticed
 import factory_governor as governor
 import factory_machine as machine
 import factory_notify as notify
@@ -787,6 +788,13 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
                                        events.append(path, type_, now=now, **fields))
     except factory_git.GitError as e:   # GhError too; tick_step keeps its own
         step = {"events": factory_merge.note_failure(state, e.text, now), "lines": []}
+    for type_, fields in step["events"]:
+        events.append(path, type_, now=now, **fields)
+    if step["lines"]:
+        _commit(path, step["lines"], state, now)
+    # Then, in code: what a build or a review noticed on an item that has
+    # shipped by now, whoever merged or closed it, goes onto the backlog.
+    step = factory_noticed.settle(path, cfg, now)
     for type_, fields in step["events"]:
         events.append(path, type_, now=now, **fields)
     if step["lines"]:
@@ -2951,7 +2959,8 @@ def board_entry(item: dict) -> dict:
     """An item in the factory as status() shows it on the board: its id,
     name, status (a closed item stays on the board until a tick takes it
     off), priority, stage times, attempts, last error, why it was parked,
-    and every record key it carries. factory_notify builds its board with
+    and every record key it carries but `noticed`, which the ask's detail
+    says in words. factory_notify builds its board with
     this too."""
     state = item["factory"]
     entry = {
@@ -2960,7 +2969,8 @@ def board_entry(item: dict) -> dict:
         "stageSince": state.get("stageSince"), "attempts": state.get("attempts", {}),
         "lastError": state.get("lastError"), "parkedFrom": state.get("parkedFrom"),
         "parkedReason": state.get("parkedReason")}
-    entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS if k in state})
+    entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS
+                  if k in state and k not in core.NOTICED_RECORD_KEYS})
     return entry
 
 
@@ -3044,6 +3054,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     `drawings` is {waiting, paused, pausedText}: how many drawings wait for
     the operator, the items that wait for one to be made while drawings are
     switched off, and the sentence on each of those (_drawings).
+    `noticed` is {open, text}: how many open items the factory proposed
+    itself, and that in words, None with none (asks.noticed_open).
     `precedents` is every precedent, newest first, at most 500; when the
     file cannot be read it is [] and `precedentsError` says why.
     `telegram` is telegram_status: Telegram as this project sees it.
@@ -3173,6 +3185,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "overdue": decisions.overdue(data, now, cfg),
             "shares": decisions.shares(found)},
         "drawings": _drawings(board, cfg),
+        "noticed": {"open": factory_noticed.open_count(data),
+                    "text": asks.noticed_open(data, cfg)},
         "note": factory_note.shown(path, cfg, data, state, now,
                                    not not_running(cfg, stopped, state, None)),
         "precedents": shown,

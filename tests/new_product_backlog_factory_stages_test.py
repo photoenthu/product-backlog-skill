@@ -30,6 +30,7 @@ import factory_events as events  # noqa: E402
 import factory_jobs as jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_stages as stages  # noqa: E402
+import factory_noticed as noticed  # noqa: E402
 import factory_store as store  # noqa: E402
 import prioritize  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
@@ -2563,6 +2564,67 @@ class GroomNextTest(GroomRepo):
                         self.assertNotIn("review", answer["factory"])
                     self.apply(answer)          # the core accepts what it wrote
 
+    def proposed(self, **edits):
+        """self.a as an item the factory proposed itself, at groom, with no
+        item that depends on it."""
+        self.at_groom()
+        data = self.data()
+        core.edit_item(data, self.b, dependencies=[])
+        item = core.get_item(data, self.a)
+        item["origin"] = noticed.origin(self.b, "build", item["name"], item["description"], GNOW)
+        data["schemaVersion"] = core.NOTICED_SCHEMA_VERSION
+        if edits:
+            core.edit_item(data, self.a, **edits)
+        core.save(self.path, data)
+
+    RETIRE = {"verdict": "retire", "summary": "Gone.", "evidence": []}
+
+    def test_an_untouched_item_the_factory_proposed_is_dropped_without_a_card(self):
+        same = {"verdict": "merge", "summary": "Same.", "evidence": [], "duplicateOf": self.b}
+        for result, said, line in (
+                (self.RETIRE, {"verdict": "retire"}, "Gone."),
+                (same, {"verdict": "merge", "duplicateOf": self.b},
+                 f"Same. It repeats {self.b}.")):
+            with self.subTest(verdict=result["verdict"]):
+                self.proposed()
+                answer = self.next(result)
+                name = self.item()["name"]
+                self.assertEqual(answer["stage"], "done")
+                self.assertNotIn("review", answer["factory"])
+                self.assertEqual(answer["edits"]["status"], "discarded")
+                self.assertEqual(answer["events"], [["noticed-dropped", dict(said, name=name)]])
+                item = self.apply(answer)
+                self.assertEqual(item["status"], "discarded")
+                self.assertTrue(item["notes"].endswith(line + stages.DROPPED_NOTE), item["notes"])
+                # The operator wants it after all: from now on it is asked about.
+                data = self.data()
+                core.edit_item(data, self.a, status="new")
+                obj = dict(core.get_item(data, self.a)["factory"], stage="groom")
+                core.set_factory(data, self.a, obj)
+                core.save(self.path, data)
+                self.assertTrue(noticed.untouched(self.item()))
+                again = self.next(result)
+                self.assertEqual(again["stage"], "decide")
+                self.assertNotIn("status", again.get("edits", {}))
+
+    def test_it_asks_as_ever_for_any_other_item(self):
+        def asks_(mode="on", result=self.RETIRE):
+            answer = self.next(result, mode=mode)
+            self.assertEqual((answer["stage"], answer["factory"]["review"]["reasons"]),
+                             ("decide", [f"groom-{result['verdict']}"]))
+            self.assertNotIn("status", answer.get("edits", {}))
+        self.proposed()
+        asks_(mode="report")
+        parts = [{"name": "One", "description": "1."}, {"name": "Two", "description": "2."}]
+        asks_(result={"verdict": "split", "summary": "Two.", "evidence": [], "parts": parts})
+        self.proposed(description="The operator wrote this.")
+        asks_()
+        self.proposed()
+        data = self.data()
+        core.edit_item(data, self.b, dependencies=[self.a])
+        core.save(self.path, data)
+        asks_()
+
     def test_a_regroom_clears_the_decision_records_and_keeps_too_vague(self):
         new = self.commit("src/report.py", "x\n", "export the report")
         parts = [{"name": "One", "description": "1."}, {"name": "Two", "description": "2."}]
@@ -3296,7 +3358,7 @@ class InstructionTextsTest(unittest.TestCase):
                     common.append([])
                 elif line == VOICE:
                     common[-1].extend(stages.prompt("voice").rstrip("\n").split("\n"))
-                else:
+                elif line != stages.NOTICED_MARK:       # the switch is off here
                     common[-1].append(line)
             parts = {mode: stages.instruction_parts(mode)[name]
                      for mode in store.INSTRUCTION_MODES}
@@ -3335,14 +3397,17 @@ class InstructionTextsTest(unittest.TestCase):
         others = [name for name in sorted(
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
-            if name not in FILLED and not name.startswith("instructions_")]
+            if name not in FILLED and name != "noticed"
+            and not name.startswith("instructions_")]
         for name in ("groom", "triage", "build_agents/explorer", "build_agents/architect"):
             self.assertIn(name, others)
         for name in others:
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):
                     self.assertNotIn(MARK, stages.prompt(name))
-                    self.assertEqual(stages.filled(name, mode), stages.voiced(name))
+                    left = [line for line in stages.voiced(name).split("\n")
+                            if line != stages.NOTICED_MARK]
+                    self.assertEqual(stages.filled(name, mode), "\n".join(left))
                     if VOICE not in stages.prompt(name).split("\n"):
                         self.assertEqual(stages.voiced(name), stages.prompt(name))
 

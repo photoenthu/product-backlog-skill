@@ -2047,12 +2047,9 @@ class RolesTest(unittest.TestCase):
                 self.assertNotIn("Agent", role["tools"])        # no agent inside an agent
                 self.assertEqual(role["prompt"], build.role_prompt(name))
                 # Without a mode the file is release 0.18.1's: the kit asks for it so.
-                self.assertEqual(role["prompt"],
-                                 (PROMPTS_0_18_1 / "build_agents" / f"{name}.md").read_text(
-                                     encoding="utf-8")
-                                 if name in ("implementer", "reviewer") else
-                                 (stages.PROMPTS_DIR / "build_agents"
-                                  / f"{name}.md").read_text(encoding="utf-8"))
+                self.assertNotIn(stages.NOTICED_MARK, role["prompt"])
+                if name in ("implementer", "reviewer"):
+                    self.assertEqual(role["prompt"], prompt_0_18_1(f"build_agents/{name}"))
                 self.assertTrue(role["description"].strip())
                 self.assertIsNone(stages.plain_line_problem(role["description"]))
         self.assertEqual(build.roles("fable")["reviewer"]["model"], "fable")
@@ -3779,6 +3776,18 @@ class InputTest(Project):
         self.assertIsNone(payload["skillPath"])
         self.assertNotIn("previousProblem", payload)
 
+    def test_the_other_items_are_given_only_while_it_is_asked_what_it_noticed(self):
+        data = core.load(self.backlog)
+        other = core.add_item(data, name="Another")["id"]
+        item = row(item_id="BL-900", triage=triage_record("moderate"))
+        self.made(item)
+        off = build.build_input(item, self.cfg, data, self.ctx())
+        self.assertNotIn("backlogItems", off)
+        self.cfg["stages"]["build"]["mode"] = "on"
+        on = build.build_input(item, self.cfg, data, self.ctx())
+        self.assertIn({"id": other, "name": "Another", "status": "new"}, on.pop("backlogItems"))
+        self.assertEqual(on, off)
+
     def test_evidence_a_profile_a_skill_and_a_retry(self):
         self.publish({".claude/backlog-helpers.yml": "project: x\n",
                       ".claude/skills/pr-from-backlog/SKILL.md": "# notes\n"})
@@ -3945,6 +3954,45 @@ class ValidateTest(Validated):
             "method": "direct"})
         self.assertEqual(fgit.head_of(self.root, "refs/heads/" + self.branch), head)
         self.assertEqual(self.tree(head), self.tree(built_head))
+
+    NOTICED = {"kind": "defect", "name": "The README is empty", "problem": "It says nothing.",
+               "where": ["src/a.py"], "seen": "Read.", "whyNot": "Another matter."}
+
+    def noticed_file(self):
+        path = store.runs_dir(self.backlog) / "run-1" / "noticed.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_what_a_build_noticed_reaches_the_row_and_never_fails_it(self):
+        self.cfg["stages"]["build"]["mode"] = "on"
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        for n, odd in enumerate(("x", 5, None, {}, [None], [dict(self.NOTICED, kind="wish")])):
+            self.assertEqual(self.validate(built(noticed=odd), again=n > 0), [], repr(odd))
+        # The file counts in the finished commit, where the build added it.
+        self.assertEqual(self.validate(built(noticed=[self.NOTICED, 5]), again=True), [])
+        self.assertEqual(self.noticed_file(), {"entries": [self.NOTICED], "dropped": 1})
+        answer = build.build_next(self.item, built(), self.ctx())
+        self.assertEqual(answer["factory"]["noticed"],
+                         [dict(self.NOTICED, **{"from": "build", "run": "run-1"})])
+        self.assertEqual(answer["events"][-1], ["noticed", {"run": "run-1", "from": "build",
+                                                            "kept": 1, "dropped": 1}])
+
+    def test_a_blocked_build_hands_over_what_it_noticed_at_the_base(self):
+        self.cfg["stages"]["build"]["mode"] = "on"
+        self.publish({"src/old.py": "x\n"})
+        self.made()
+        there, gone = dict(self.NOTICED, where=["src/old.py"]), dict(self.NOTICED, name="b")
+        result = blocked(noticed=[there, gone])
+        self.assertEqual(self.validate(result), [])
+        self.assertEqual(self.noticed_file(), {"entries": [there], "dropped": 1})
+        answer = build.build_next(self.item, result, self.ctx())
+        self.assertEqual((answer["stage"], len(answer["factory"]["noticed"])), ("decide", 1))
+
+    def test_switched_off_the_field_is_let_through_and_not_kept(self):
+        self.made()
+        self.build_commit(files={"src/a.py": "a\n"})
+        self.assertEqual(self.validate(built(noticed=[self.NOTICED])), [])
+        self.assertIsNone(self.noticed_file())
 
     def test_binary_files_and_classes_are_counted(self):
         self.made()
@@ -6005,8 +6053,11 @@ class RolePromptTest(unittest.TestCase):
     def test_in_notes_each_text_is_release_0_18_1(self):
         for role in ("implementer", "reviewer"):
             self.assertEqual(self.raw(role), prompt_0_18_1(f"build_agents/{role}"), role)
-        for role in ("explorer", "architect"):          # these two hold no mark
-            self.assertEqual(self.raw(role), stages.prompt(f"build_agents/{role}"), role)
+        for role in ("explorer", "architect"):          # no instruction mark
+            raw = stages.prompt(f"build_agents/{role}").split("\n")
+            self.assertEqual(raw.count(stages.NOTICED_MARK), 1)
+            raw.remove(stages.NOTICED_MARK)
+            self.assertEqual(self.raw(role), "\n".join(raw), role)
             self.assertEqual(self.raw(role, "edit"), self.raw(role), role)
 
     def test_in_edit_the_implementer_may_edit_only_when_its_task_says_so(self):
@@ -6561,7 +6612,8 @@ class TickTest(Project):
         spec = self.specs[0]
         run_dir = Path(spec["resultPath"]).parent
         self.assertEqual(Path(spec["agentsFile"]), run_dir / "agents.json")
-        self.assertEqual(json.loads(Path(spec["agentsFile"]).read_text()), build.roles("opus"))
+        self.assertEqual(json.loads(Path(spec["agentsFile"]).read_text()),
+                         build.roles("opus", asked=True))
         self.assertNotIn("agentsJson", spec)
         self.assertEqual((spec["tools"], spec["model"]), (build.TOOLS_FULL, "opus"))
         deny = json.loads(Path(spec["settings"]).read_text())["permissions"]["deny"]

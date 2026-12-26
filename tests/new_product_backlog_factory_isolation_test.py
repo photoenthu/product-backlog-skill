@@ -134,7 +134,16 @@ REVIEW = {"verdict": "pass",
           "acceptance": [{"criterion": "It works.", "status": "met", "where": "src/chart.py"}],
           "findings": [], "reason": "The change does what the item asks and nothing else."}
 RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUESTIONS,
-           id(questions.SCREEN_SCHEMA): SCREEN, id(review.REVIEW_SCHEMA): REVIEW}
+           id(questions.SCREEN_SCHEMA): SCREEN}
+
+
+def is_review(schema) -> bool:
+    """Whether a run with this result schema is a review's. Its schema is a
+    new object while a run is asked what it noticed."""
+    return isinstance(schema, dict) and dict(review.REVIEW_SCHEMA["properties"], noticed=0) == dict(
+        schema.get("properties", {}), noticed=0)
+
+
 BUILT = {"outcome": "built", "summary": "Added the chart's colours.",
          "choices": [{"question": "Where?", "choice": "src/chart.py", "why": "The convention."}],
          "checks": [{"command": "test -f src/chart.py", "passed": True}], "followUps": []}
@@ -236,6 +245,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.runs = []
         self.fenced = None      # a number: every run's texts hold a code fence, and how many did
         self.edit_instructions = False      # the third walk: the build edits CLAUDE.md too
+        self.noticed = {}                   # what a build and a review run noticed, by who
         self.review_saw = None              # what that walk's review run found in its checkout
         self.build_saw = None               # the last build run's input
         self.chart = "COLOURS = ('red', 'blue')\n"      # what a build run writes
@@ -314,7 +324,7 @@ class FullDayIsolationTest(unittest.TestCase):
             return self.build_run(spec)
         if spec.get("tools") == build.TOOLS_FULL:
             return self.full_build_run(spec)
-        if self.edit_instructions and spec.get("jsonSchema") is review.REVIEW_SCHEMA:
+        if self.edit_instructions and is_review(spec.get("jsonSchema")):
             return self.review_run(spec)
         schema = spec.get("jsonSchema")
         if schema is wireframe.WIREFRAME_SCHEMA:
@@ -328,9 +338,11 @@ class FullDayIsolationTest(unittest.TestCase):
             self.mocks.append(self.given(spec))
             self.assertEqual(spec["tools"], "Read,Grep,Glob")
             return good({"page": self.mock_page})
-        if self.review_adds is not None and schema is review.REVIEW_SCHEMA:
+        if self.review_adds is not None and is_review(schema):
             self.review_saw = {"input": self.given(spec)}
             return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
+        if is_review(schema):
+            return good(dict(copy.deepcopy(REVIEW), **self.noticed.get("review", {})))
         return good(copy.deepcopy(RESULTS.get(id(schema), self.triage)))
 
     def suggested(self, signs):
@@ -371,7 +383,7 @@ class FullDayIsolationTest(unittest.TestCase):
             done = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
                                   text=True, env=env, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
-        return good(copy.deepcopy(BUILT))
+        return good(dict(copy.deepcopy(BUILT), **self.noticed.get("build", {})))
 
     def full_build_run(self, spec):
         """A full build as its run leaves it: the same commit, the roles the
@@ -757,6 +769,16 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(cfg["stages"]["verify"]["sandbox"], "on")
         store.save_config(self.path, cfg)
 
+        # The build comes across a defect in a file it does not change, and the
+        # review across a gap. Each also hands over one that is not usable.
+        def entry(kind, name):
+            return {"kind": kind, "name": name, "problem": "SECRETPROBLEM of the app.",
+                    "where": ["src/app.py"], "seen": "Read.", "whyNot": "Another matter."}
+        self.noticed = {
+            "build": {"noticed": [entry("defect", "The app prints nothing useful"),
+                                  dict(entry("defect", "b"), where=["src/none.py"])]},
+            "review": {"noticed": [entry("gap", "No test runs the app"), None]}}
+
         # Build: the fake run commits in its copy; the launcher collects one
         # commit on the base into the main repository's factory/ branch.
         now += timedelta(minutes=10)
@@ -823,6 +845,23 @@ class FullDayIsolationTest(unittest.TestCase):
         item = core.get_item(core.load(self.path), "BL-002")
         self.assertEqual((item["status"], item["factory"]["stage"]), ("shipped", "done"))
         self.assertIn(URL, [a.get("url") for a in item["artifacts"]])
+        # What was noticed is on the backlog in the same tick, in a commit of
+        # its own files, and GitHub was told only how much there was.
+        added = [i for i in core.load(self.path)["items"] if "origin" in i]
+        self.assertEqual([(i["name"], i["priority"], i["status"]) for i in added],
+                         [("The app prints nothing useful", "medium", "new"),
+                          ("No test runs the app", "low", "new")])
+        self.assertEqual([i["origin"]["from"] for i in added], ["build", "review"])
+        self.assertEqual([e["item"] for e in item["factory"]["noticed"]],
+                         [i["id"] for i in added])
+        self.assertIn(f"{added[0]['id']}, {added[1]['id']} added, noticed in BL-002",
+                      self.git("log", "--format=%B", f"{day_start}..HEAD"))
+        [created] = [c["args"] for c in gh_calls(log) if c["key"] == "pr create"]
+        text = " ".join(created) + "".join(c.get("stdin") or "" for c in gh_calls(log))
+        self.assertIn("The factory noticed 2 other things along the way", text)
+        for word in ("SECRETPROBLEM", "prints nothing useful", "No test runs"):
+            self.assertNotIn(word, text)
+        self.assertNotIn("SECRETPROBLEM", self.git("show", record["head"]))
         self.assertEqual(self.git("branch", "--list", branch), "")
         self.assertFalse(store.item_work_dir(self.path, "BL-002").exists())
         self.assertEqual(self.git("rev-parse", "origin/main").strip(), squash)
@@ -937,7 +976,7 @@ class FullDayIsolationTest(unittest.TestCase):
         run_dir = Path(spec["resultPath"]).parent
         self.assertEqual(spec["tools"], build.TOOLS_FULL)
         self.assertEqual(Path(spec["agentsFile"]), run_dir / "agents.json")
-        self.assertEqual(self.roles_given, build.roles("sonnet"))
+        self.assertEqual(self.roles_given, build.roles("sonnet", asked=True))
         self.assertEqual(sorted(self.roles_given), sorted(core.BUILD_ROLES))
         for key, value in build.FULL_ENV.items():
             self.assertEqual(spec["extraEnv"][key], value)

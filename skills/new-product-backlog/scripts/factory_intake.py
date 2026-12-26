@@ -43,6 +43,7 @@ import factory_doors as doors
 import factory_events as events
 import factory_git as fgit
 import factory_jobs
+import factory_noticed as noticed
 import factory_stages as stages
 import factory_store as store
 import factory_triage as triage_stage
@@ -53,7 +54,9 @@ MEMORY_RECORDS = ("groom", "triage")
 
 
 def _order(item) -> tuple:
-    return (core.PRIORITIES.index(item["priority"]),
+    """By priority, then the operator's items before those the factory
+    proposed itself, then by id."""
+    return (core.PRIORITIES.index(item["priority"]), noticed.proposed(item),
             int(core.ID_RE.match(item["id"]).group(1)))
 
 
@@ -61,7 +64,7 @@ def _order(item) -> tuple:
 
 def candidates(data: dict, cfg: dict, today) -> list:
     """Open items that may enter the factory, highest priority first, then
-    lowest id. An item qualifies when it has no factory object, is not in
+    those the factory did not propose itself, then lowest id. An item qualifies when it has no factory object, is not in
     stages.select.exclude, has every dependency shipped, and has no
     do-not-build-before date after `today` (a datetime.date, the computer's
     local date)."""
@@ -1036,8 +1039,8 @@ def _carried(item_id: str, verdict: str, write) -> None:
 
 def _split(data, item, record, now, plan) -> dict:
     """Carry out a split in `data`: one new item per part, through core's own
-    add (ids from its counter), with the original's priority, dependencies
-    and do-not-build-before date and a notes line; the original's dependents
+    add (ids from its counter), with the original's priority, dependencies,
+    do-not-build-before date and origin, when it has one, and a notes line; the original's dependents
     depend on every part; the original is discarded with its notes line and
     leaves the factory, as a retire does. Every one-way door the item
     carries (`plan`, one_click_plan) is carried to every part by a sentence
@@ -1073,9 +1076,9 @@ def _split(data, item, record, now, plan) -> dict:
         for part in parts:
             # A model's description: marker lines planted in it are dropped,
             # as for a revise, so no part starts with a factory brief.
+            name, text = part["name"].strip(), stages.without_brief(part["description"])
             ids.append(core.add_item(
-                data, name=part["name"].strip(),
-                description=stages.without_brief(part["description"]),
+                data, name=name, description=text, origin=noticed.inherited(item, name, text),
                 priority=item["priority"], dependencies=list(item.get("dependencies") or []),
                 do_not_build_before=item.get("doNotBuildBefore"),
                 notes=f"Split from {item_id} by the factory's groom on {day}.{carries}")["id"])

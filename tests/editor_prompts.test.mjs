@@ -2270,4 +2270,31 @@ for (const quiet of [["merge", { pr: { state: "open", number: 5 } }], ["build", 
   assert.equal(fxAwayPullText(quiet[0], quiet[1]), "", JSON.stringify(quiet));
 }
 
+/* ---------- noticedView: where an item came from, and what was noticed on it ---------- */
+const noticedView = extract("noticedView");
+for (const plain of [{}, { origin: null, factory: null }, { origin: { by: "me", item: "BL-001" } },
+                     { factory: { noticed: "x" } }, { factory: { noticed: [null, 3, {}] } }]) {
+  assert.deepEqual(noticedView(plain), { from: null, found: [] }, JSON.stringify(plain));
+}
+assert.deepEqual(noticedView({ origin: { by: "factory", item: "BL-027", from: "build" } }).from,
+  { text: "It came up while the factory was building BL-027.", item: "BL-027" });
+assert.equal(noticedView({ origin: { by: "factory", item: "BL-027", from: "review" } }).from.text,
+  "It came up while the factory was reviewing BL-027.");
+assert.deepEqual(noticedView({ factory: { noticed: [
+  { kind: "defect", name: "The export drops the last row.", item: "BL-041" },
+  { kind: "gap", name: "No test covers the import", skipped: "repeat" },
+  { kind: "gap", name: "The page has no title" },
+  { kind: "gap", name: "Odd", skipped: "toString" }] } }).found, [
+  { text: "Defect: The export drops the last row. It is on the backlog as BL-041.", item: "BL-041" },
+  { text: "Gap: No test covers the import. Not added: the backlog had it already.", item: null },
+  { text: "Gap: The page has no title. It is not on the backlog yet.", item: null },
+  { text: "Gap: Odd. It is not on the backlog yet.", item: null }]);
+
+/* ---------- fxEventText: an item the factory added, and what a run noticed ---------- */
+assert.equal(fxEventText({ type: "noticed-added", item: "BL-041", source: "BL-027", from: "build",
+                           kind: "defect", name: "The export drops the last row" }),
+  "noticed-added · item BL-041 · from build · source BL-027 · kind defect · name The export drops the last row");
+assert.equal(fxEventText({ type: "noticed", item: "BL-027", from: "review", kept: 2, dropped: 1 }),
+  "noticed · item BL-027 · from review · kept 2 · dropped 1");
+
 console.log("editor_prompts.test.mjs: all assertions passed");

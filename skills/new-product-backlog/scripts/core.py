@@ -43,11 +43,13 @@ WIREFRAME_SCHEMA_VERSION = 11  # required once an item is at the stage wireframe
                                # a drawing, triage's `screens` or what a review said of either,
                                # keys 0.21.0 does not know
 MOCK_SCHEMA_VERSION = 12       # required once a drawing carries `mock`, a key 0.22.0 does not know
+NOTICED_SCHEMA_VERSION = 13    # required once an item carries `origin` or a factory object
+                               # `noticed`, keys 0.24.0 does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
                    ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
-                   WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION)
+                   WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION, NOTICED_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -61,9 +63,10 @@ ITEM_KEYS = (
     "doNotBuildBefore", "artifacts", "notes", "createdAt", "updatedAt",
 )
 
-# Present only on items the backlog factory is working on. Written after the
-# ITEM_KEYS, in this order.
-OPTIONAL_ITEM_KEYS = ("factory",)
+# Written after the ITEM_KEYS, in this order. `origin` is on an item that the
+# factory proposed itself, from something a build or a review noticed, and
+# stays for good; `factory` only while the backlog factory works on the item.
+OPTIONAL_ITEM_KEYS = ("origin", "factory")
 FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "wireframe",
                   "build", "verify",
                   "review", "merge", "docs", "done", "parked")
@@ -78,8 +81,11 @@ EXECUTION_RECORD_KEYS = ("build", "verify", "reviewed", "pr", "rework")
 # The drawing the operator approves before a build (0.22.0). A tuple of its
 # own: the two above decide versions 4 and 5, and this one needs 11.
 DRAWING_RECORD_KEYS = ("wireframe",)
+# What a build or a review came across and did not fix (0.25.0). Its own
+# tuple for the same reason: it needs version 13.
+NOTICED_RECORD_KEYS = ("noticed",)
 FACTORY_RECORD_KEYS = (FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS + EXECUTION_RECORD_KEYS
-                       + DRAWING_RECORD_KEYS)
+                       + DRAWING_RECORD_KEYS + NOTICED_RECORD_KEYS)
 FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
 GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
 ROUTES = ("hands-off", "operator-merges", "needs-decisions")
@@ -127,7 +133,9 @@ PR_WHO = ("operator", "factory")
 # The gates first (factory_merge.GATES: what the row alone says), then what
 # the push found, then what GitHub showed, then who took it over or said no.
 # checks-failed (0.18.1) makes the file version 7 (_needs_version_7).
-PR_REASONS = ("mode", "route", "class", "door", "tests-changed", "escalated",
+# noticed (0.25.0) is on an item the factory proposed itself, whose `origin`
+# already makes the file version 13.
+PR_REASONS = ("mode", "noticed", "route", "class", "door", "tests-changed", "escalated",
               "tried-to-push", "size", "verify", "review", "tip-moved", "branch-exists",
               "repo-changed", "base-moved", "checks-failed", "checks-missing",
               "checks-unknown", "checks-timeout", "taken-over", "refused")
@@ -267,6 +275,26 @@ DRAWING_REVIEWED_KEYS = ("screens", "offDrawing", "undrawn")
 DRAWING_AT_MAX = 40            # wireframe.approved.at and wireframe.mock.at
 MOCK_STATES = ("asked", "made", "failed")   # wireframe.mock.state
 MOCK_RUN_MAX = 80              # wireframe.mock.run, there exactly when it was made
+
+
+# noticed: a list of what a build or a review came across. An entry with `item`
+# became that backlog item; one with `skipped` was passed over, with the reason.
+NOTICED_KINDS = ("defect", "gap")
+NOTICED_FROM = ("build", "review")
+NOTICED_SKIPPED = ("repeat", "per-item", "open-limit", "refused")
+NOTICED_RUN_MAX = 3            # entries kept from one run
+NOTICED_MAX = 6                # entries on one row
+NOTICED_NAME_MAX = 120
+NOTICED_PROBLEM_MAX = 400
+NOTICED_SEEN_MAX = 300
+NOTICED_WHY_NOT_MAX = 300
+NOTICED_WHERE_MAX = 3
+NOTICED_REQUIRED = ("kind", "name", "problem", "where", "seen", "whyNot", "from", "run")
+# origin: who proposed an item, from which item, and a hash of its text then.
+ORIGIN_BY = ("factory",)
+ORIGIN_KEYS = ("by", "item", "from", "at", "text")
+ORIGIN_TEXT_MAX = 64
+ORIGIN_AT_MAX = 40
 
 
 class BacklogError(Exception):
@@ -423,9 +451,60 @@ def _validate_item(item: object, index: int) -> list[str]:
         if not ok:
             problems.append(f"{prefix}.artifacts: must be a list of {{label, url}} non-empty strings")
 
+    if "origin" in item:
+        problems.extend(_validate_origin(item["origin"], f"{prefix}.origin"))
     if "factory" in item:
         problems.extend(_validate_factory(item["factory"], prefix))
 
+    return problems
+
+
+def _validate_origin(origin: object, p: str) -> list[str]:
+    problems = _object_problems(origin, p, ORIGIN_KEYS, ())
+    if problems:
+        return problems
+    if origin["by"] not in ORIGIN_BY:
+        problems.append(f"{p}.by: must be {' or '.join(ORIGIN_BY)}")
+    if not (_is_str(origin["item"]) and ID_RE.match(origin["item"])):
+        problems.append(f"{p}.item: must match BL-NNN (>=3 digits)")
+    if origin["from"] not in NOTICED_FROM:
+        problems.append(f"{p}.from: must be one of {', '.join(NOTICED_FROM)}")
+    problems.extend(_filled(origin, p, {"at": ORIGIN_AT_MAX, "text": ORIGIN_TEXT_MAX}))
+    return problems
+
+
+def _validate_noticed(noticed: object, p: str) -> list[str]:
+    """What builds and reviews of the item came across and did not fix.
+    factory_noticed.kept leaves out what is refused here."""
+    if not (isinstance(noticed, list) and 1 <= len(noticed) <= NOTICED_MAX):
+        return [f"{p}: must be a list of 1 to {NOTICED_MAX}"]
+    problems: list[str] = []
+    for n, entry in enumerate(noticed):
+        q = f"{p}[{n}]"
+        found = _object_problems(entry, q, NOTICED_REQUIRED, ("item", "skipped"))
+        problems.extend(found)
+        if found:
+            continue
+        if entry["kind"] not in NOTICED_KINDS:
+            problems.append(f"{q}.kind: must be one of {', '.join(NOTICED_KINDS)}")
+        if entry["from"] not in NOTICED_FROM:
+            problems.append(f"{q}.from: must be one of {', '.join(NOTICED_FROM)}")
+        if not _is_str(entry["run"]):
+            problems.append(f"{q}.run: must be a string")
+        problems.extend(_line_problems(entry, q, {
+            "name": NOTICED_NAME_MAX, "problem": NOTICED_PROBLEM_MAX,
+            "seen": NOTICED_SEEN_MAX, "whyNot": NOTICED_WHY_NOT_MAX}))
+        where = entry["where"]
+        if not (isinstance(where, list) and 1 <= len(where) <= NOTICED_WHERE_MAX
+                and all(is_plain_line(path, PATH_MAX) for path in where)):
+            problems.append(f"{q}.where: must be a list of 1 to {NOTICED_WHERE_MAX} plain "
+                            f"lines of at most {PATH_MAX} characters")
+        if "item" in entry and "skipped" in entry:
+            problems.append(f"{q}: must not have both item and skipped")
+        if "item" in entry and not (_is_str(entry["item"]) and ID_RE.match(entry["item"])):
+            problems.append(f"{q}.item: must match BL-NNN (>=3 digits)")
+        if "skipped" in entry and entry["skipped"] not in NOTICED_SKIPPED:
+            problems.append(f"{q}.skipped: must be one of {', '.join(NOTICED_SKIPPED)}")
     return problems
 
 
@@ -534,7 +613,8 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
         problems.extend(_validate_assumptions(factory["assumptions"], f"{p}.assumptions"))
     for key, check in (("build", _validate_build), ("verify", _validate_verify),
                        ("reviewed", _validate_reviewed), ("pr", _validate_pr),
-                       ("rework", _validate_rework), ("wireframe", _validate_wireframe)):
+                       ("rework", _validate_rework), ("wireframe", _validate_wireframe),
+                       ("noticed", _validate_noticed)):
         if key in factory:
             problems.extend(check(factory[key], f"{p}.{key}"))
     if not problems:
@@ -1515,6 +1595,16 @@ def _needs_version_12(factory) -> bool:
     return isinstance(drawing, dict) and "mock" in drawing
 
 
+def _needs_version_13(item) -> bool:
+    """An item that only schema version 13 can hold: one with `origin`, or
+    whose factory object has `noticed`. Asked of the item, unlike the others,
+    and in any shape."""
+    if not isinstance(item, dict):
+        return False
+    factory = item.get("factory")
+    return "origin" in item or (isinstance(factory, dict) and "noticed" in factory)
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1526,7 +1616,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1579,6 +1669,10 @@ def validate(data: object) -> list[str]:
     if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(MOCK_SCHEMA_VERSION)] and any(
             isinstance(it, dict) and _needs_version_12(it.get("factory")) for it in items):
         problems.append("schemaVersion: must be 12 when a drawing has mock")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(NOTICED_SCHEMA_VERSION)] and any(
+            _needs_version_13(it) for it in items):
+        problems.append("schemaVersion: must be 13 when an item has origin or a factory "
+                        "object has noticed")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1670,10 +1764,13 @@ def add_item(
     do_not_build_before: str | None = None,
     notes: str = "",
     artifacts: list | None = None,
+    origin: dict | None = None,
     _now: str | None = None,
 ) -> dict:
-    """Build, validate, and append a new item. Raises BacklogError (leaving
-    `data` untouched) if the result would be invalid. Returns the new item."""
+    """Build, validate, and append a new item. `origin` is for an item the
+    factory proposed itself, and makes the file schema version 13. Raises
+    BacklogError (leaving `data` untouched) if the result would be invalid.
+    Returns the new item."""
     stamp = _now or now_iso()
     item = {
         "id": next_id(data),
@@ -1688,11 +1785,18 @@ def add_item(
         "createdAt": stamp,
         "updatedAt": stamp,
     }
-    candidate = {"schemaVersion": data.get("schemaVersion", SCHEMA_VERSION),
+    version = data.get("schemaVersion", SCHEMA_VERSION)
+    if origin is not None:
+        item["origin"] = dict(origin)
+        if not isinstance(version, int) or version < NOTICED_SCHEMA_VERSION:
+            version = NOTICED_SCHEMA_VERSION
+    candidate = {"schemaVersion": version,
                  "items": list(data.get("items", [])) + [item]}
     problems = validate(candidate)
     if problems:
         raise BacklogError("cannot add item:\n  - " + "\n  - ".join(problems))
+    if origin is not None:
+        data["schemaVersion"] = version
     data["items"].append(_ordered(item))
     return data["items"][-1]
 
@@ -1759,7 +1863,8 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     a decision or an assumption carries `detail`, `says` or `notice` or its
     groom record `ask`, 11 if the item is at the stage wireframe, or it
     carries a drawing, a triage `screens`, or a reviewed `screens`,
-    `offDrawing` or `undrawn`, or 12 if its drawing carries `mock`. A version
+    `offDrawing` or `undrawn`, 12 if its drawing carries `mock`, or 13 if it
+    carries `noticed`. A version
     is never lowered. Raises (leaving `data` untouched) if the result would
     be invalid. Returns the item."""
     idx = _find_index(data, item_id)
@@ -1769,7 +1874,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_12(factory):
+        if _needs_version_13(current):
+            wanted = NOTICED_SCHEMA_VERSION
+        elif _needs_version_12(factory):
             wanted = MOCK_SCHEMA_VERSION
         elif _needs_version_11(factory):
             wanted = WIREFRAME_SCHEMA_VERSION

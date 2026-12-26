@@ -936,7 +936,10 @@ def digest_text(project, like: dict, found, detail) -> str:
     or a branch on GitHub. An item the factory merged whose build edited
     instruction files gets a second line that names them, "BL-012 changed
     CLAUDE.md" (_instructed; in minimal the count alone, "N changed an
-    instruction file", and nothing when there is none). Then what was
+    instruction file", and nothing when there is none). Then each item the
+    factory added to the backlog because a build or a review noticed it, and
+    each of those a groom dropped again (in minimal the two counts, when there
+    are any). Then what was
     assumed or defaulted in place of asking.
     `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
     ending MORE when cut. Minimal: counts and fixed sentences only; an open
@@ -982,6 +985,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     failed_check = [p for p in to["merge"] if _check_failed(p, "merge")]
     closed = [e for e in found if e.get("type") == "pr-closed"]
     left = [e for e in found if e.get("type") == "pr-left"]
+    added = [e for e in found if e.get("type") == "noticed-added"]
+    gone = [e for e in found if e.get("type") == "noticed-dropped"]
     if detail == "minimal":
         return "\n".join(["Daily digest."] + [short for short, _ in faults] + [
             "Needs you: " + ", ".join([
@@ -995,7 +1000,10 @@ def digest_text(project, like: dict, found, detail) -> str:
                 f"{len(to['push'])} to push", f"{len(to['look'])} to look at"]) + ".",
             f"Last 24 hours: {_plural(len(runs), 'run')}, {len(advanced)} advanced, "
             f"{len(shipped)} shipped ({by_factory} merged by the factory, {by_you} by you), "
-            + (f"{len(changed)} changed an instruction file, " if changed else "") +
+            + (f"{len(changed)} changed an instruction file, " if changed else "")
+            + (f"{_plural(len(added), 'item')} added to the backlog by the factory, "
+               if added else "")
+            + (f"{len(gone)} it had added dropped again, " if gone else "") +
             f"{len(back)} sent back to build, {_plural(len(closed), 'pull request')} closed, "
             f"{len(left)} left with a pull request or branch.",
             f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
@@ -1034,6 +1042,13 @@ def digest_text(project, like: dict, found, detail) -> str:
         lines.append(f"- {_id(item_id)}: shipped{who}.")
         if item_id in changed:
             lines.append(f"- {_id(item_id)} changed {instructed[item_id]}.")
+    for e in added:
+        lines.append(f"- {_id(e.get('item'))} added: {plain(e.get('name'), NAME_MAX)} "
+                     f"(noticed in {_id(e.get('source'))}).")
+    for e in gone:
+        why = f"It repeats {_id(e.get('duplicateOf'))}." if e.get("verdict") == "merge" \
+            else "It was not worth doing."
+        lines.append(f"- {_id(e.get('item'))} dropped: {plain(e.get('name'), NAME_MAX)}. {why}")
     for e in back:
         if e.get("type") == "pr-sent-back":
             lines.append(f"- {_id(e.get('item'))}: sent back to build by you.")
