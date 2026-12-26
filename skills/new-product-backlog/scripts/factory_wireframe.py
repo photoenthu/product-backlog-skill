@@ -113,19 +113,21 @@ def item_state(item) -> str:
     return "closed" if found and item.get("status") in decisions.CLOSED else found
 
 
-def mock_shown(item, cfg, backlog_path) -> tuple:
+def mock_shown(item, cfg, backlog_path, idle=False) -> tuple:
     """(what there is to say of the drawing's mock page, whether one can be
     asked for now), for asks.drawing_card: "offer" while none was asked for,
     "ready" while there is a page to open, "gone" when there is not (its run's
     folder was cleaned up, another computer made it, or the file no longer
     passes the check), "failed", "paused" while one is awaited and drawings
-    are switched off, or "". One can be asked for while the drawing waits and
-    drawings are on. An approved drawing has nothing to say of one: the page
-    was there to help decide, and the build has it. Never raises."""
+    are switched off, "idle" while one is awaited and the factory does not run
+    until somebody resumes it (`idle`: factory.waits_for_resume), or "". One
+    can be asked for while the drawing waits and drawings are on. An approved
+    drawing has nothing to say of one: the page was there to help decide, and
+    the build has it. Never raises."""
     found, facts = item_state(item), mock_of(item.get("factory") if isinstance(item, dict) else 0)
     can_ask = found == "waits" and store.drawings_on(cfg)
     if found == "mock":
-        return ("" if store.drawings_on(cfg) else "paused"), False
+        return ("paused" if not store.drawings_on(cfg) else "idle" if idle else ""), False
     if found in ("waits", "open", "review") and facts.get("state") == "made":
         if factory_mock.read(backlog_path, item) is not None:
             return "ready", False

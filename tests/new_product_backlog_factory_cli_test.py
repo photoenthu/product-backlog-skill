@@ -1216,6 +1216,10 @@ class FactoryDrawingCliTest(_Decisions):
         a = self.put([], wireframe=WIREFRAME)
         r = self.factory("drawing", "--approve")
         self.assertIn("name the item", r.stderr)
+        for flag, *text in (("--approve",), ("--change", "x"), ("--mock",)):
+            r = self.factory("drawing", flag, *text)
+            self.assertEqual((r.returncode, r.stderr), (
+                1, f"error: name the item: factory drawing <path> <id> {flag}\n"))
         self.assertNotEqual(self.factory("drawing", a, "--approve", "--change", "x").returncode, 0)
         for args in (("--since", SINCE), (a, "--since", SINCE)):
             self.assertIn("--since goes only with --approve, --change or --mock",
@@ -1257,6 +1261,27 @@ class FactoryDrawingCliTest(_Decisions):
             "  You asked for a mock page of this drawing. The drawing comes back to you when it "
             "is made, or when it could not be made.",
             f"  Back without one: factory set-stage {self.path} {a} decide"])
+
+    def test_a_page_awaited_while_the_factory_does_not_run(self):
+        self.drawings("on")
+        a = self.put([], wireframe=WIREFRAME)
+        self.ok("drawing", a, "--mock")
+        said = ("  You asked for a mock page of this drawing. The factory is not running now, so "
+                "nobody is making it. To have the drawing back without one: factory set-stage "
+                f"{self.path} {a} decide")
+        state = factory_store.load_state(self.path)
+        state["hold"] = {"kind": "overage", "since": SINCE, "detail": "x"}
+        factory_store.save_state(self.path, state)
+        self.assertEqual(self.ok("drawing", a).splitlines()[-1], said)
+        factory_store.save_state(self.path, dict(state, hold=None))
+        self.assertNotIn("not running", self.ok("drawing", a))
+        self.ok("stop")
+        text = self.ok("drawing", a)
+        self.assertEqual((text.splitlines()[-1], text.count("set-stage")), (said, 1))
+        # The command line and the tab read one answer.
+        [entry] = json.loads(self.ok("drawing", a, "--json"))
+        self.assertEqual(entry["drawing"],
+                         factory.status(self.path)["board"]["wireframe"][0]["drawingAsk"])
 
     def test_the_command_line_never_prints_a_page_or_its_file(self):
         self.drawings("on")

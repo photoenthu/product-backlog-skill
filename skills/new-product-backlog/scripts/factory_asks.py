@@ -1345,6 +1345,11 @@ MOCK_REFUSED = {
 MOCK_PAUSED = ("{item} waits for a mock page, but drawings are switched off "
                "(stages.wireframe.mode); switch them on, or go back to its drawing: factory "
                "set-stage {path} {typed} decide")
+MOCK_IDLE = ("You asked for a mock page of this drawing. The factory is not running now, so "
+             "nobody is making it. To have the drawing back without one: factory set-stage {path} "
+             "{typed} decide")
+"""What the card says in place of DRAWING_NOTES["mock"] while the factory is
+stopped, or held until somebody resumes it."""
 DRAWING_HEADS = {
     "actions": "What happens", "cases": "When it is empty or something goes wrong",
     "why": "Why it looks like this", "considered": "What else was considered",
@@ -1425,6 +1430,13 @@ def mock_paused(item_id, path="<path>") -> str:
     return MOCK_PAUSED.format(item=shown, path=path, typed=shlex.quote(shown))
 
 
+def mock_idle(item_id, path="<path>") -> str:
+    """The sentence on an item that waits for a mock page while the factory
+    does not run until somebody resumes it. `path` as in mock_paused."""
+    shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
+    return MOCK_IDLE.format(path=path, typed=shlex.quote(shown))
+
+
 def drawing_card(item, state, mock="", can_ask=False) -> dict:
     """The drawing on an item's row as it is shown, or None without one. All
     of it is cleaned here again (one line, no control character, within its
@@ -1434,8 +1446,8 @@ def drawing_card(item, state, mock="", can_ask=False) -> dict:
     sentence stands in their place (`note`). `mock` and `can_ask` are what
     factory_wireframe.mock_shown says of its mock page: `mock` on the card is
     the sentence on it, `mockAsk` whether one can be asked for now, `mockOpen`
-    whether there is one to open. "paused" (one is awaited and nobody makes
-    it) is said in the note, with the way back. Never raises."""
+    whether there is one to open. "paused" and "idle" (one is awaited and
+    nobody makes it) are said in the note, with the way back. Never raises."""
     record = _obj(item).get("wireframe")
     if not isinstance(record, dict):
         return None
@@ -1449,6 +1461,8 @@ def drawing_card(item, state, mock="", can_ask=False) -> dict:
     note = DRAWING_NOTES.get(state, "") if isinstance(state, str) else ""
     if state == "mock" and mock == "paused":
         note = mock_paused(item.get("id"))
+    elif state == "mock" and mock == "idle":
+        note = mock_idle(item.get("id"))
     return {"mock": f"{said} {MOCK_AGAIN}" if can_ask and mock != "offer" else said,
             "mockAsk": can_ask, "mockOpen": bool(said) and mock == "ready",
             "state": state if isinstance(state, str) else "",
@@ -1842,6 +1856,16 @@ def stage_name(stage) -> str:
     holds can arrive with a pull, so it is made one plain line. Never
     raises."""
     return store.one_line(STAGE_NAMES.get(stage, stage) if isinstance(stage, str) else str(stage))
+
+
+def run_name(stage, obj) -> str:
+    """What a run of the stage makes for the item with this factory object, in
+    the line that says it failed ("drawing failed"): the stage's name, but
+    "mock page" for a drawing that waits for one. Never raises."""
+    record = obj.get("wireframe") if stage == "wireframe" and isinstance(obj, dict) else None
+    facts = record.get("mock") if isinstance(record, dict) else None
+    asked = isinstance(facts, dict) and facts.get("state") == "asked"
+    return "mock page" if asked else stage_name(stage)
 
 
 def stage_since(obj) -> str:

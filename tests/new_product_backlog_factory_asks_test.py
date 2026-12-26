@@ -2506,6 +2506,16 @@ class DrawingCardTest(unittest.TestCase):
             "", False))
         self.assertNotIn("switched off", asks.drawing_card(self.item(), "waits", "paused")["note"])
 
+    def test_a_page_nobody_makes_while_the_factory_does_not_run(self):
+        idle = asks.drawing_card(self.item(), "mock", "idle")
+        self.assertEqual((idle["note"], idle["mock"], idle["mockAsk"], idle["approve"]), (
+            "You asked for a mock page of this drawing. The factory is not running now, so nobody "
+            "is making it. To have the drawing back without one: factory set-stage <path> BL-012 "
+            "decide", "", False, ""))
+        self.assertNotIn("not running", asks.drawing_card(self.item(), "waits", "idle")["note"])
+        self.assertIn("factory set-stage <path> 'BL-1; rm x' decide", asks.drawing_card(
+            dict(self.item(), id="BL-1; rm x"), "mock", "idle")["note"])
+
     def test_about_a_week_is_how_long_a_page_is_kept(self):
         import factory
         self.assertEqual(factory.RUN_DIR_DAYS, 7)
@@ -2519,7 +2529,8 @@ class DrawingCardTest(unittest.TestCase):
     def test_no_sentence_about_a_mock_page_holds_a_factory_word(self):
         for text in (*asks.MOCK_TEXTS.values(), asks.MOCK_AGAIN, asks.MOCK_OPEN,
                      asks.MOCK_NOT_SERVED, *asks.MOCK_NEWS.values(),
-                     *asks.MOCK_NEWS_SHORT.values(), asks.DRAWING_NOTES["mock"]):
+                     *asks.MOCK_NEWS_SHORT.values(), asks.DRAWING_NOTES["mock"],
+                     asks.MOCK_IDLE.replace("factory set-stage", "")):
             self.assertEqual(factory_words(text), [], text)
 
     def test_the_notes_are_shown_newest_last(self):

@@ -873,6 +873,20 @@ class MockTest(Project):
         self.ask()
         self.assertEqual(self.obj()["attempts"]["wireframe"], 0)
 
+    def test_the_commit_lines_of_a_failed_page_do_not_blame_the_drawing(self):
+        self.put()
+        self.ask()
+        lines, bad = [], {"page": ""}
+        with mock.patch.object(factory, "_commit",
+                               side_effect=lambda path, new, *rest: lines.extend(new)):
+            self.tick(bad)
+            self.tick(bad, minutes=20)
+            self.change()
+            self.tick({}, minutes=30)       # a drawing: its own word
+        self.assertEqual(lines, [f"factory: {self.a} mock page failed, will retry",
+                                 f"factory: {self.a} mock page failed, back at decide",
+                                 f"factory: {self.a} drawing failed, will retry"])
+
     def test_a_run_whose_tick_died_is_brought_back_too(self):
         """_recover, and a suspect, settle a run without its handler."""
         self.put()
@@ -1129,6 +1143,34 @@ class StatusTest(Project):
                 self.assertEqual((entry["drawingAsk"]["state"], entry["drawingAsk"]["note"]),
                                  ("mock", words))
                 self.assertEqual(status["drawings"]["pausedText"], [words] if mode == "off" else [])
+
+    def test_a_page_that_is_awaited_while_the_factory_does_not_run(self):
+        cfg = store.load_config(self.path)
+        self.put(stage="wireframe", wireframe=with_mock(WIREFRAME, **ASKED))
+        idle = asks.mock_idle(self.a)
+
+        def note(mode="on", hold=None):
+            cfg["stages"]["wireframe"]["mode"] = mode
+            store.save_config(self.path, cfg)
+            store.save_state(self.path, dict(store.load_state(self.path), hold=hold))
+            return self.board("wireframe")[1]["drawingAsk"]["note"]
+
+        self.assertEqual(note(), asks.DRAWING_NOTES["mock"])
+        # A hold only the operator ends, one of a kind nobody knows with it; a
+        # hold a probe ends promises nothing either way.
+        for kind, words in (("overage", idle), ("model", idle), ("odd", idle),
+                            ("limit", asks.DRAWING_NOTES["mock"]),
+                            ("login", asks.DRAWING_NOTES["mock"])):
+            with self.subTest(hold=kind):
+                hold = {"kind": kind, "since": "2026-12-25T10:00:00Z", "detail": "x"}
+                self.assertEqual(note(hold=hold), words)
+                self.assertEqual(note("off", hold), asks.mock_paused(self.a))
+        store.set_stop(self.path, "test", ActionTest.AT)
+        self.assertEqual(note(), idle)
+        self.assertEqual(note("off"), asks.mock_paused(self.a))     # drawings off come first
+        # Only a card that waits for its page says it.
+        self.put(wireframe=copy.deepcopy(WIREFRAME))
+        self.assertEqual(self.board()[1]["drawingAsk"]["note"], "")
 
     def test_a_mock_of_a_wrong_shape_leaves_every_reader_standing(self):
         cfg = store.load_config(self.path)

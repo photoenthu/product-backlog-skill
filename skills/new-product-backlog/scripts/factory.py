@@ -1868,6 +1868,12 @@ def _operator_held(state) -> bool:
     return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
 
 
+def waits_for_resume(stopped, state) -> bool:
+    """Whether nothing runs until somebody resumes the factory: it is stopped
+    (`stopped` is store.stopped's answer), or held by a hold no probe ends."""
+    return stopped is not None or _operator_held(state)
+
+
 def _settle_stale_suspect(path, cfg, state, now) -> None:
     """A failure that waited SUSPECT_MAX_HOURS for the probe, or that waits
     while the probe is switched off, is counted now. Called after a tick that
@@ -2144,6 +2150,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             attempts[stage] = attempts.get(stage, 0) + 1
             state["attempts"] = attempts
             state["lastError"] = why
+            made = asks.run_name(stage, state)      # what failed, before the row moves on
             back = None
             if attempts[stage] >= cfg["maxAttempts"]:
                 back = _gave_up(work, data, item, state, now)
@@ -2156,7 +2163,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 target, found = back
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
                 also = [("stage-advanced", {"stage": stage, "to": target})] + found
-                line = f"factory: {item_id} {named} failed, back at {asks.stage_name(target)}"
+                line = f"factory: {item_id} {made} failed, back at {asks.stage_name(target)}"
             elif written["stage"] == "parked":
                 kind, extra = "item-parked", {"reason": written["parkedReason"]}
                 if written is not state:    # the row's text was replaced: the event keeps it
@@ -2164,7 +2171,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 line = f"factory: {item_id} parked at {named}"
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
-                line = f"factory: {item_id} {named} failed, will retry"
+                line = f"factory: {item_id} {made} failed, will retry"
         core.save(path, data)
     return outcome, error, (kind, extra, line, also)
 
@@ -3040,14 +3047,16 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     else:
         everywhere = store.machine_stopped() if stopped is not None else None
     halted = not cfg["enabled"] or stopped is not None
+    state = store.load_state(path)
+    idle = waits_for_resume(stopped, state)
     for item in data["items"]:
-        state = item.get("factory")
-        if not state:
+        obj = item.get("factory")
+        if not obj:
             continue
         entry = _shown_entry(board_entry(item), root)
-        if state["stage"] in intake.WAITING_STAGES:
+        if obj["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
-        if state["stage"] == "decide":
+        if obj["stage"] == "decide":
             # The door a split or merge would carry, for its card (no triage record
             # there), and whether its Accept can carry every door: the accept's own plan.
             try:
@@ -3065,10 +3074,10 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card
-        drawn = _drawing_ask(item, root, cfg, path)
+        drawn = _drawing_ask(item, root, cfg, path, idle)
         if drawn:
             entry["drawingAsk"] = drawn
-        board.setdefault(state["stage"], []).append(entry)
+        board.setdefault(obj["stage"], []).append(entry)
     try:
         found = events.span(path, STATUS_LOG_START, STATUS_LOG_END)
     except OSError:
@@ -3078,7 +3087,6 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         figures = governor.budget(path, cfg["governor"], machine.read_meter(), now)
     except (OSError, core.BacklogError):
         figures = None              # the status is for looking: it must still be returned
-    state = store.load_state(path)
     shown_state = dict(state)
     if isinstance(state.get("run"), dict):
         # The run's working folder stays in state.json (_recover needs it)
@@ -3170,17 +3178,17 @@ def _questions_ask(item: dict, cfg: dict, now, halted: bool):
         return None
 
 
-def _drawing_ask(item: dict, root, cfg: dict, path):
+def _drawing_ask(item: dict, root, cfg: dict, path, idle=False):
     """The card of an item's drawing (asks.drawing_card, with what there is to
     say of its mock page: factory_wireframe.mock_shown) with the paths on
     this computer cut from its texts, as from the entry's record, or None
-    without a drawing. The board's `drawingAsk`, and what `factory drawing`
-    prints. As with _questions_ask, a row of any shape leaves the status
-    standing."""
+    without a drawing. `idle` is what waits_for_resume answers. The board's
+    `drawingAsk`, and what `factory drawing` prints. As with _questions_ask, a
+    row of any shape leaves the status standing."""
     try:
         return _no_local_paths(asks.drawing_card(
             item, factory_wireframe.item_state(item),
-            *factory_wireframe.mock_shown(item, cfg, path)), root)
+            *factory_wireframe.mock_shown(item, cfg, path, idle)), root)
     except (TypeError, ValueError, AttributeError, KeyError):
         return None
 
