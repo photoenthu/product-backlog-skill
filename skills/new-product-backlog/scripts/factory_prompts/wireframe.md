@@ -64,7 +64,8 @@ The operator reads every text but `file`. This is how to write to them:
 ## What to return
 
 Return one JSON object, and nothing else. Every text is one plain line: no line break, no
-control character. The whole object is at most 12,288 bytes.
+control or formatting character (no directional mark) and never three backquotes in a row. The
+whole object is at most 12,288 bytes.
 
 - `headline`: what is drawn, 80 characters at most: "Password reset: one new screen, one
   changed".
@@ -74,7 +75,7 @@ control character. The whole object is at most 12,288 bytes.
   - `state`: `new` for one that is not there today, `changed` for one that is.
   - `reach`: how the user gets there, 160 characters at most.
   - `file`: optional: the project's file that draws this screen today, relative to the
-    repository root, the path only. Only for a file that exists.
+    repository root, the path only. Only for a file that exists, 300 characters at most.
   - `areas`: 1 to 6 parts of the page. Each has:
     - `place`: `top`, `left`, `main`, `right`, `bottom`, or `over` for what opens on top of
       the page. Each place at most once in a screen.

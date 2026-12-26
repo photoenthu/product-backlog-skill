@@ -1045,7 +1045,8 @@ def record_pushed(backlog_path, item_id, facts, now, since=None) -> dict:
     core.save(path, data)
     stage = obj.get("stage")
     return {"item": item_id,
-            "line": f"factory: {item_id} pull request #{facts['number']} recorded at {stage}",
+            "line": f"factory: {item_id} pull request #{facts['number']} recorded at "
+                    f"{asks.stage_name(stage)}",
             "events": [["pr-opened", {"item": item_id, "number": facts["number"],
                                       "stage": stage}]],
             "moved": store.one_line(
@@ -1099,8 +1100,8 @@ def open_pr(backlog_path, item_id, cfg, since=None) -> dict:
     path = Path(backlog_path).resolve()
     row, obj = _operators_row(core.load(path), item_id, since, "push it")
     if obj.get("stage") != "merge":
-        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}, not at merge: "
-                                "nothing is pushed")
+        raise core.BacklogError(f"{item_id} is at {asks.stage_name(obj.get('stage'))}, not at "
+                                "merge: nothing is pushed")
     pr = _rec(obj, "pr")
     state = pr.get("state", "local")
     if state != "local":
@@ -1151,8 +1152,8 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
     data = core.load(path)
     row, obj = _operators_row(data, item_id, since, "send it back")
     if obj.get("stage") != "merge":
-        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: only an item at merge is "
-                                "sent back to build")
+        raise core.BacklogError(f"{item_id} is at {asks.stage_name(obj.get('stage'))}: only an "
+                                "item at merge is sent back to build")
     rework = {"count": 0, "from": "operator", "at": store.iso(now), "evidence": note}
     core.set_factory(data, item_id, _entered(obj, "build", {"rework": rework,
                                                             "pr": _sent_back(obj)}, now))

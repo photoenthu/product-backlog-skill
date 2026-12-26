@@ -19,6 +19,7 @@ import math
 import statistics
 from datetime import datetime, timedelta, timezone
 
+import factory_asks as asks
 import factory_events as events
 import factory_store as store
 
@@ -250,11 +251,11 @@ def _limit_found(readings: list, result: dict):
 
 def _model_detail(model, stage) -> str:
     """What a `model` hold says: the model, and the stage that uses it (an
-    item's or a job's run), else the probe's."""
+    item's or a job's run) as a person reads it, else the probe's."""
     if model and stage:
-        which = "the model %s that the %s stage uses" % (model, stage)
+        which = "the model %s that the %s stage uses" % (model, asks.stage_name(stage))
     elif stage:
-        which = "the model the %s stage uses" % stage
+        which = "the model the %s stage uses" % asks.stage_name(stage)
     elif model:
         which = "the probe's model %s" % model
     else:

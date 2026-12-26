@@ -940,16 +940,16 @@ def _path_problem(root, path, label: str, must_exist: bool, must_be_file: bool =
     if Path(path).is_absolute():
         return f"{label}: {path!r} is absolute; give it relative to the repository"
     base = Path(root).resolve()
-    try:
+    try:                # the existence checks too: a name too long for the disk can raise
         full = (base / path).resolve()
+        if full != base and base not in full.parents:
+            return f"{label}: {path!r} leaves the repository"
+        if must_exist and not full.exists():
+            return f"{label}: {path!r} does not exist"
+        if must_be_file and full.exists() and not full.is_file():
+            return f"{label}: {path!r} is not a file"
     except (OSError, RuntimeError, ValueError):
         return f"{label}: {path!r} cannot be resolved"
-    if full != base and base not in full.parents:
-        return f"{label}: {path!r} leaves the repository"
-    if must_exist and not full.exists():
-        return f"{label}: {path!r} does not exist"
-    if must_be_file and full.exists() and not full.is_file():
-        return f"{label}: {path!r} is not a file"
     return None
 
 

@@ -1960,6 +1960,15 @@ class StepOpenTest(Project):
         self.assertEqual((row["stage"], row["stageSince"], row["pr"]["state"]),
                          ("merge", at(NOW), "open"))
 
+    def test_one_recorded_at_the_drawing_stage_says_drawing(self):
+        self.set_row(stage="wireframe")
+        facts = {"number": 5, "url": URL, "head": self.head, "base": "main", "repo": "o/r"}
+        with core.write_lock(self.backlog):
+            done = merge.record_pushed(self.backlog, "BL-001", facts, NOW)
+        self.assertEqual(done["line"], "factory: BL-001 pull request #5 recorded at drawing")
+        self.assertIn("(it is now at drawing since ", done["moved"])
+        self.assertEqual(done["events"][0][1]["stage"], "wireframe")        # the raw event
+
     def test_the_remote_not_on_github_is_a_merge_error(self):
         self.slug.stop()
         self.set_row()
@@ -3377,6 +3386,8 @@ class OpenPrTest(Project):
         self.set_row(stage="review")
         self.fake(self.opening())
         self.refused("BL-001 is at review, not at merge: nothing is pushed")
+        self.set_row(stage="wireframe")         # the word the operator reads
+        self.refused("BL-001 is at drawing, not at merge: nothing is pushed")
         self.assertEqual(self.calls(), [])
 
     def test_a_gh_that_fails_is_a_backlog_error_and_the_row_is_unchanged(self):
@@ -3622,6 +3633,8 @@ class SendBackTest(Rows):
     def test_only_an_item_at_merge(self):
         self.put(stage="review")
         self.refused("BL-001 is at review: only an item at merge is sent back to build")
+        self.put(stage="wireframe")             # the word the operator reads
+        self.refused("BL-001 is at drawing: only an item at merge is sent back to build")
         data = core.load(self.backlog)
         core.edit_item(data, "BL-001", status="shipped")
         core.set_factory(data, "BL-001", dict(self.row()["factory"], stage="merge"))

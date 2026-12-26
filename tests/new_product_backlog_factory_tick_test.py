@@ -4517,10 +4517,9 @@ class OrderTest(Engine):
                                    now=NOW + timedelta(minutes=10))["item"], c)
 
 
-class ParkTest(Engine):
-    """A handler's or a shortcut's answer may park its item."""
-
+class _Commits(Engine):
     def commits(self):
+        """Every line the engine commits from here on."""
         lines = []
         real = factory._commit
 
@@ -4532,6 +4531,53 @@ class ParkTest(Engine):
         patcher.start()
         self.addCleanup(patcher.stop)
         return lines
+
+
+class CommitLineTest(_Commits):
+    """The line of a stage change names the drawing stage as the operator
+    reads it ("drawing"), and every other stage as it is in code."""
+
+    def settled(self, stage, to, h=None, done=None, attempts=None):
+        self.set_modes(wireframe="on")
+        data = core.load(self.path)
+        core.set_factory(data, self.a, {"stage": stage, "stageSince": "x",
+                                        "attempts": attempts or {}})
+        core.save(self.path, data)
+        lines = self.commits()
+        self.tick(self.writes(**({"done": done} if done else {})),
+                  stages={stage: h or handler(to)})
+        return lines
+
+    def test_to_the_drawing(self):
+        self.assertEqual(self.settled("triage", "wireframe"),
+                         [f"factory: {self.a} triage -> drawing"])
+        self.assertEqual(self.of_type("stage-advanced")[-1]["to"], "wireframe")    # the raw log
+
+    def test_from_the_drawing(self):
+        self.assertEqual(self.settled("wireframe", "decide"),
+                         [f"factory: {self.a} drawing -> decide"])
+
+    def test_a_failed_drawing(self):
+        self.assertEqual(self.settled("wireframe", "decide", done=bad()),
+                         [f"factory: {self.a} drawing failed, will retry"])
+
+    def test_parked_by_its_last_attempt(self):
+        most = store.load_config(self.path)["maxAttempts"]
+        self.assertEqual(self.settled("wireframe", "decide", done=bad(),
+                                      attempts={"wireframe": most - 1}),
+                         [f"factory: {self.a} parked at drawing"])
+        # The row keeps the code name: the alert's words are found by it.
+        reason = self.factory_of(self.a)["parkedReason"]
+        self.assertTrue(reason.startswith(f"wireframe failed {most} times: "), reason)
+
+    def test_parked_by_an_answer(self):
+        h = dict(handler(), next=lambda item, result: {"park": "no more"})
+        self.assertEqual(self.settled("wireframe", None, h=h),
+                         [f"factory: {self.a} parked at drawing"])
+
+
+class ParkTest(_Commits):
+    """A handler's or a shortcut's answer may park its item."""
 
     def test_an_answer_with_park_parks_the_item(self):
         lines = self.commits()

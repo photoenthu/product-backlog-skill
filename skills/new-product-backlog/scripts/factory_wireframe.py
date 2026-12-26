@@ -10,8 +10,8 @@ waits at decide. Only the operator approves it.
 
 Registered as factory_stages.STAGES["wireframe"] when this module is
 loaded, which factory_stages does at its end. factory.py and factory_intake
-are imported inside the functions that need them: both import modules that
-import this one's callers.
+are imported inside the functions that need them: factory.py imports this
+module, and factory_intake imports factory_stages, which loads it.
 """
 from __future__ import annotations
 
@@ -73,7 +73,8 @@ def state(obj) -> str:
         return "elsewhere"
     if obj.get("review"):
         return "review"
-    return "open" if decisions.open_ones(obj) else "waits"
+    asked = isinstance(obj.get("decisions"), list) and decisions.open_ones(obj)
+    return "open" if asked else "waits"
 
 
 def target(obj, cfg) -> str:
@@ -116,7 +117,7 @@ def kept_note(obj, text, now):
     if approved(obj) is None:
         return None
     record = obj["wireframe"]
-    return dict(record, later=(list(record.get("later") or [])
+    return dict(record, later=(_notes(record, "later")
                                + [{"at": store.iso(now), "text": text}])[-core.DRAWING_LATER_MAX:])
 
 

@@ -2083,6 +2083,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
     if outcome in ENDED_OUTCOMES:
         return outcome, error, None
     stage, item_id = work["stage"], work["item"]
+    named = asks.stage_name(stage)      # in the commit lines; the events keep the code name
     with core.write_lock(path):
         data = core.load(path)
         try:
@@ -2126,10 +2127,10 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 data = trial
                 if park is None:
                     kind, extra, also = "stage-advanced", {"to": target}, found
-                    line = f"factory: {item_id} {stage} -> {target}"
+                    line = f"factory: {item_id} {named} -> {asks.stage_name(target)}"
                 else:
                     kind, extra, also = "item-parked", {"reason": after["parkedReason"]}, found
-                    line = f"factory: {item_id} parked at {stage}"
+                    line = f"factory: {item_id} parked at {named}"
         if outcome != "ok":
             why, also = _cap(error or outcome), []
             attempts[stage] = attempts.get(stage, 0) + 1
@@ -2143,10 +2144,10 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 kind, extra = "item-parked", {"reason": written["parkedReason"]}
                 if written is not state:    # the row's text was replaced: the event keeps it
                     extra["error"] = store.one_line(why, EVENT_ERROR_MAX)
-                line = f"factory: {item_id} parked at {stage}"
+                line = f"factory: {item_id} parked at {named}"
             else:
                 kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
-                line = f"factory: {item_id} {stage} failed, will retry"
+                line = f"factory: {item_id} {named} failed, will retry"
         core.save(path, data)
     return outcome, error, (kind, extra, line, also)
 

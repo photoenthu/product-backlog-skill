@@ -4,6 +4,7 @@ input, validator and next. No real run is started: the ticks use a fake
 runner."""
 import ast
 import copy
+import errno
 import os
 import sys
 import tempfile
@@ -121,6 +122,10 @@ class TargetTest(unittest.TestCase):
                 self.assertEqual(wireframe.state(factory_object(**over)), state)
         for odd in (None, [], 5):
             self.assertEqual(wireframe.state(odd), "")
+        for odd in (5, "x", True, {"id": "Q1"}, [5, None]):     # no list, or no decision in it
+            with self.subTest(decisions=odd):
+                self.assertEqual(wireframe.state(factory_object(wireframe=WIREFRAME,
+                                                                decisions=odd)), "waits")
 
     def test_the_small_ones(self):
         self.assertNotIn("approved", wireframe.unapproved(APPROVED))
@@ -145,6 +150,12 @@ class TargetTest(unittest.TestCase):
         self.assertEqual(wireframe.kept_note(obj, "No heading.", now), dict(APPROVED, later=[
             {"at": "2026-12-25T12:00:00Z", "text": "No heading."}]))
         self.assertNotIn("later", obj["wireframe"])                 # the row is not touched
+        for odd in (5, "x", True, {"at": "t"}, [None, 5, {"text": 5}]):
+            with self.subTest(later=odd):
+                kept = wireframe.kept_note(factory_object(wireframe=dict(APPROVED, later=odd)),
+                                           "No heading.", now)
+                self.assertEqual(kept["later"],
+                                 [{"at": "2026-12-25T12:00:00Z", "text": "No heading."}])
 
     def test_the_sixth_note_drops_the_oldest(self):
         obj = factory_object(wireframe=APPROVED)
@@ -263,6 +274,17 @@ class HandlerTest(Project):
                 self.assertTrue(problem.startswith("result.screens[0].file: "), problem)
                 self.assertIn(words, problem)
 
+    def test_a_file_the_disk_cannot_be_asked_about_is_refused_and_never_raises(self):
+        """A name longer than the disk takes: Path.exists raised OSError for
+        it before Python 3.12."""
+        result = dict(DRAWING, screens=[dict(DRAWING["screens"][0], file="n" * 290)])
+        [problem] = self.problems(result)
+        self.assertTrue(problem.startswith("result.screens[0].file: "), problem)
+        too_long = OSError(errno.ENAMETOOLONG, "File name too long")
+        with mock.patch.object(Path, "exists", side_effect=too_long):
+            self.assertEqual(wireframe.wireframe_validate(result, {}, self.root),
+                             [f"result.screens[0].file: {'n' * 290!r} cannot be resolved"])
+
     def test_next_keeps_the_notes_counts_the_round_and_approves_nothing(self):
         asked = [{"at": "t", "text": "Bigger button.", "via": "tab"}]
         later = [{"at": "t", "text": "No heading."}]
@@ -337,6 +359,34 @@ class PromptTest(unittest.TestCase):
                 "item", "decisions", "assumptions", "triage", "previous", "notes", "profilePath",
                 "goalsPath", "previousProblem"}):
             self.assertIn(f"`{word}`", text)
+        # `new` is a field of a part and a value of a screen's state: each has its own words.
+        self.assertIn("- `new`: on a changed screen", text)
+        self.assertIn("- `state`: `new` for one that is not there today", text)
+
+    def test_it_says_every_limit_as_core_has_it(self):
+        text = " ".join(stages.prompt("wireframe").split())
+        most = "characters at most"
+        for words in (
+                f"`headline`: what is drawn, {core.DRAWING_HEADLINE_MAX} {most}",
+                f"different for the user, {core.DRAWING_CHANGES_MAX} {most}",
+                f"`screens`: 1 to {core.DRAWING_SCREENS_MAX} screens",
+                f"would call it, {core.SCREEN_NAME_MAX} {most}",
+                f"how the user gets there, {core.SCREEN_REACH_MAX} {most}",
+                f"Only for a file that exists, {core.PATH_MAX} {most}",
+                f"`areas`: 1 to {core.AREAS_MAX} parts of the page",
+                f"`parts`: 1 to {core.PARTS_MAX}, from top to bottom",
+                f"the words on the page, {core.PART_LABEL_MAX} {most}",
+                f"when the user uses it, {core.PART_DOES_MAX} {most}",
+                f"`states`: up to {core.SCREEN_CASES_MAX} cases",
+                f"`when` ({core.CASE_WHEN_MAX} {most}",
+                f"`shows` ({core.CASE_SHOWS_MAX} {most}",
+                f"look like this, {core.DRAWING_WHY_MAX} {most}",
+                f"`considered`: optional, {core.DRAWING_CONSIDERED_MAX} {most}",
+                f"at most {core.WIREFRAME_MAX_BYTES:,} bytes",
+                "no control or formatting character (no directional mark)",
+                "never three backquotes in a row"):
+            with self.subTest(words=words):
+                self.assertIn(words, text)
 
     def test_the_schemas_limits_are_cores(self):
         p = wireframe.WIREFRAME_SCHEMA["properties"]
@@ -349,7 +399,7 @@ class PromptTest(unittest.TestCase):
     def test_it_carries_the_two_sentences_and_what_matters(self):
         text = " ".join(stages.prompt("wireframe").split())
         for words in (DATA_SENTENCE, STORED_SENTENCE, "never draw the look", "newest last",
-                      "keep it where the notes do not", "empty", "loading", "12,288 bytes",
+                      "keep it where the notes do not", "empty", "loading",
                       "on a new screen leave it false"):
             self.assertIn(words, text)
 

@@ -556,6 +556,11 @@ class MeasuredClassifyTest(unittest.TestCase):
         self.assertEqual(job["detail"], "the model opus-9 that the prioritize stage uses does "
                                         "not exist, or this account cannot use it")
 
+    def test_the_drawing_stage_is_called_what_the_reader_calls_it(self):
+        found = gov.classify(unknown_model(), False, model="opus-9", stage="wireframe")
+        self.assertEqual(found["detail"], "the model opus-9 that the drawing stage uses does not "
+                                          "exist, or this account cannot use it")
+
     def test_a_probe_on_a_model_that_does_not_exist_names_the_probes_model(self):
         found = gov.classify(unknown_model("haiku-0"), True, model="haiku-0")
         self.assertEqual(found, {"kind": "model", "until": None,
