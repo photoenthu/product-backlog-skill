@@ -367,8 +367,10 @@ sentence above says which. Entry 51 lists the limits that came with them.
     it is".
 46. **An old note is not read as the last word.** The fallback of entry 42 skips a send-back that is
     older than the drawing's approval: the approval answered it.
-47. **On a drawing only the paths of this computer are cut:** home folders, temporary roots and the
-    repository's root. An address inside the product and a file of the repository are shown whole,
+47. **On a drawing only the paths of this computer are cut:** home folders (also behind a volume's
+    name, as in `/System/Volumes/Data/Users/` or `/Volumes/<name>/Users/`), this account's own home
+    folder wherever it is, temporary roots and the repository's root. A home folder that stands alone
+    leaves no account name. An address inside the product and a file of the repository are shown whole,
     because they are part of what the operator approves. This corrects the rule the other texts of
     the board follow, where every absolute path is cut. Section 4 says only that the card cleans what
     is stored.

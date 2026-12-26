@@ -1686,6 +1686,35 @@ class CutLocalPathsTest(unittest.TestCase):
                          "/srv/shop/a.py \u2026/c.py")
         self.assertEqual(fgit.cut_local_paths("/settings/account", "/"), "/settings/account")
 
+    def test_the_accounts_own_home_folder_is_cut_wherever_it_is(self):
+        # "/home/tiles" may be an address of the product; the folder this
+        # account lives in is not, alone or with something in it.
+        for home in ("/home/somebody", "/srv/people/somebody", "/Users/somebody"):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {"HOME": home}):
+                for text, shown in ((home, "\u2026"), (home + "/", "\u2026"),
+                                    (f"In {home} now", "In \u2026 now"),
+                                    (f"In {home}/a/plan.md now", "In \u2026/plan.md now"),
+                                    ("/home/tiles", "/home/tiles"),
+                                    ("/srv/people", "/srv/people")):
+                    self.assertEqual(fgit.cut_local_paths(text, "/srv/work/shop"), shown, text)
+                self.assertEqual(fgit.cut_local_paths(home, home), "\u2026")
+        with mock.patch.dict(os.environ, {"HOME": "/srv/people/somebody"}):
+            for text in ("/srv/people/somebody-else/x", "/srv/people/other"):
+                self.assertEqual(fgit.cut_local_paths(text), text)
+        for home in ("/", ""):
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(fgit.cut_local_paths("/settings/account"), "/settings/account")
+
+    def test_a_home_folder_behind_a_volume_is_cut(self):
+        for volume in ("/System/Volumes/Data", "/Volumes/Backup", "/Volumes/Macintosh HD"):
+            for path, shown in (("/Users/somebody", "\u2026"), ("/Users/somebody/", "\u2026"),
+                                ("/Users/somebody/x/plan.md", "\u2026/plan.md")):
+                with self.subTest(volume=volume, path=path):
+                    self.assertEqual(fgit.cut_local_paths(f"See {volume}{path} today."),
+                                     f"See {shown} today.")
+        for text in ("/Volumes/7/chapters", "/system/volumes/data", "/shop/Users/7/edit"):
+            self.assertEqual(fgit.cut_local_paths(text), text)
+
 
 if __name__ == "__main__":
     unittest.main()

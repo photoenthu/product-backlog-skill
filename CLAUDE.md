@@ -1954,7 +1954,8 @@ and oversight (the auditor).
   lists no action of a part that is not drawn. A screen with the main area alone is drawn
   without the area's label and frame.
 - **On a drawing only this computer's paths are cut** (`factory_git.cut_local_paths`: home
-  folders, temporary roots, the repository's root). An address inside the product
+  folders, also behind a volume's name; this account's own home wherever it is, from
+  `Path.home()`; temporary roots; the repository's root). An address inside the product
   ("/settings/account") and a file of the repository are shown whole: they are part of what the
   operator approves. Everything else on the board goes through `cut_paths` as before.
 - **The page holds no words of a drawing** but its buttons, the field's label and the marks: the

@@ -129,11 +129,14 @@ _AUTH = re.compile(r"not logged in|gh auth login|authentication (failed|required
 # (a slash after ":/" is the second slash of "https://").
 _PATH = re.compile(r"(?<![\w.~-])(?<!:/)(?:/[^\s/'\"`<>(),;]+){2,}/?")
 _HOMES = ("Users", "home")
-# The folders of this computer: a home folder, root's, the temporary roots.
+# The folders of this computer: a home folder (also behind the name of the
+# volume it is on), root's, the temporary roots.
 # Each but /Users/<name> only with something in it: "/home" and "/tmp" alone
 # can be addresses of a product.
 _SEGMENT = r"[^\s/'\"`<>(),;]+"
-_LOCAL_FOLDERS = (rf"/Users/{_SEGMENT}|/(?:home/{_SEGMENT}|root|tmp|private/tmp|var/folders|"
+_VOLUME = rf"/System/Volumes/Data|/Volumes/{_SEGMENT}(?: {_SEGMENT})*"
+_USERS = rf"(?:{_VOLUME})?/Users/{_SEGMENT}"
+_LOCAL_FOLDERS = (rf"{_USERS}|/(?:home/{_SEGMENT}|root|tmp|private/tmp|var/folders|"
                   rf"private/var)(?=/{_SEGMENT})")
 ELLIPSIS = "…"
 _SLUG_PART = r"[A-Za-z0-9_.-]+"
@@ -157,15 +160,34 @@ def cut_paths(text: str) -> str:
     return _PATH.sub(_short, text)
 
 
+def _own_home() -> str:
+    """This account's home folder without a slash at its end, or "" when it
+    has none that could be told from the root of the disk."""
+    try:
+        return str(Path.home()).rstrip("/")
+    except RuntimeError:
+        return ""
+
+
 def cut_local_paths(text: str, root=None) -> str:
     """`text` with only the paths on this computer cut, as cut_paths cuts
-    them: those under a home folder, a temporary root or `root` (the
-    repository's own). For a drawing, where "/settings/account" is an address
-    of the product and part of what the operator approves."""
-    folders = _LOCAL_FOLDERS
+    them: those under a home folder (also behind a volume's name), this
+    account's own home wherever it is, a temporary root or `root` (the
+    repository's own). A home folder alone leaves the ellipsis and no account
+    name. For a drawing, where "/settings/account" is an address of the
+    product and part of what the operator approves."""
+    folders, homes, home = _LOCAL_FOLDERS, _USERS, _own_home()
     if root is not None and str(root).strip("/"):
         folders = re.escape(str(root).rstrip("/")) + r"(?![\w-])|" + folders
-    return re.sub(rf"(?<![\w.~-])(?<!:/)(?:{folders})(?:/{_SEGMENT})*/?", _short, text)
+    if home:
+        folders += "|" + re.escape(home) + r"(?![\w-])"
+        homes += "|" + re.escape(home)
+
+    def short(match) -> str:
+        alone = re.fullmatch(homes, match.group(0).rstrip("/"))
+        return ELLIPSIS if alone else _short(match)
+
+    return re.sub(rf"(?<![\w.~-])(?<!:/)(?:{folders})(?:/{_SEGMENT})*/?", short, text)
 
 
 def clean(text, limit: int = TEXT_MAX) -> str:
