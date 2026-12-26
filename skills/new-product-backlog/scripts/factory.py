@@ -1868,10 +1868,13 @@ def _operator_held(state) -> bool:
     return isinstance(hold, dict) and hold.get("kind") not in governor.PROBE_HOLDS
 
 
-def waits_for_resume(stopped, state) -> bool:
-    """Whether nothing runs until somebody resumes the factory: it is stopped
-    (`stopped` is store.stopped's answer), or held by a hold no probe ends."""
-    return stopped is not None or _operator_held(state)
+def not_running(cfg, stopped, state) -> bool:
+    """Whether nothing runs until somebody starts the factory again: it is
+    stopped (`stopped` is store.stopped's answer), held by a hold no probe
+    ends, or switched off. Switching it off ends no run, so not while one is
+    going: that run's result is still used."""
+    return (stopped is not None or _operator_held(state)
+            or (not cfg["enabled"] and state.get("run") is None))
 
 
 def _settle_stale_suspect(path, cfg, state, now) -> None:
@@ -3048,7 +3051,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         everywhere = store.machine_stopped() if stopped is not None else None
     halted = not cfg["enabled"] or stopped is not None
     state = store.load_state(path)
-    idle = waits_for_resume(stopped, state)
+    idle = not_running(cfg, stopped, state)
     for item in data["items"]:
         obj = item.get("factory")
         if not obj:
@@ -3182,7 +3185,7 @@ def _drawing_ask(item: dict, root, cfg: dict, path, idle=False):
     """The card of an item's drawing (asks.drawing_card, with what there is to
     say of its mock page: factory_wireframe.mock_shown) with the paths on
     this computer cut from its texts, as from the entry's record, or None
-    without a drawing. `idle` is what waits_for_resume answers. The board's
+    without a drawing. `idle` is what not_running answers. The board's
     `drawingAsk`, and what `factory drawing` prints. As with _questions_ask, a
     row of any shape leaves the status standing."""
     try:

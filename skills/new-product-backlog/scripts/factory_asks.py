@@ -1349,7 +1349,7 @@ MOCK_IDLE = ("You asked for a mock page of this drawing. The factory is not runn
              "nobody is making it. To have the drawing back without one: factory set-stage {path} "
              "{typed} decide")
 """What the card says in place of DRAWING_NOTES["mock"] while the factory is
-stopped, or held until somebody resumes it."""
+stopped, switched off, or held until somebody resumes it."""
 DRAWING_HEADS = {
     "actions": "What happens", "cases": "When it is empty or something goes wrong",
     "why": "Why it looks like this", "considered": "What else was considered",
@@ -1432,7 +1432,7 @@ def mock_paused(item_id, path="<path>") -> str:
 
 def mock_idle(item_id, path="<path>") -> str:
     """The sentence on an item that waits for a mock page while the factory
-    does not run until somebody resumes it. `path` as in mock_paused."""
+    does not run until somebody starts it again. `path` as in mock_paused."""
     shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
     return MOCK_IDLE.format(path=path, typed=shlex.quote(shown))
 

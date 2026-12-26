@@ -1241,6 +1241,7 @@ class FactoryDrawingCliTest(_Decisions):
 
     def drawings(self, mode):
         cfg = factory_store.load_config(self.path)
+        cfg["enabled"] = True           # nothing here ticks
         cfg["stages"]["wireframe"]["mode"] = mode
         factory_store.save_config(self.path, cfg)
 
@@ -1274,6 +1275,10 @@ class FactoryDrawingCliTest(_Decisions):
         factory_store.save_state(self.path, state)
         self.assertEqual(self.ok("drawing", a).splitlines()[-1], said)
         factory_store.save_state(self.path, dict(state, hold=None))
+        self.assertNotIn("not running", self.ok("drawing", a))
+        self.ok("disable")
+        self.assertEqual(self.ok("drawing", a).splitlines()[-1], said)
+        self.ok("enable")
         self.assertNotIn("not running", self.ok("drawing", a))
         self.ok("stop")
         text = self.ok("drawing", a)

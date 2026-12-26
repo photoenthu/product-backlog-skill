@@ -2054,10 +2054,11 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
 - **What the card says** (`mock_shown`). It says "paused" for an item that waits for its mock page
   while drawings are off: the card then gives the way back (`asks.mock_paused`, which status and
   the health area say too), and not "it comes back when it is made". It says "idle" while the
-  factory is stopped or under a hold only the operator ends (`factory.waits_for_resume`, from the
-  status' one reading of the stop and of the state): the card says that nobody is making the page,
-  with the same way back (`asks.mock_idle`). "Paused" comes first. Under a hold a probe ends, and
-  while the factory is switched off (`factory disable`), the ordinary sentence stays. The server
+  factory is stopped, switched off (`factory disable`) or under a hold only the operator ends
+  (`factory.not_running`, from the status' one reading of the stop and of the state): the card says
+  that nobody is making the page, with the same way back (`asks.mock_idle`). "Paused" comes first.
+  The ordinary sentence stays under a hold a probe ends, and while a run is still going after the
+  factory was switched off, because that ends no run and its result is used. The server
   picks the sentence and the page holds no copy; `factory drawing` asks the same function. An
   approved drawing says nothing of a mock page. In the tab a drawing whose page is being made
   stands under "Waiting for a mock page" and is not counted. A change typed there stays in its box

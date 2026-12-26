@@ -1133,6 +1133,7 @@ class StatusTest(Project):
 
     def test_a_page_that_is_awaited_with_drawings_off_says_so_on_the_card(self):
         cfg = store.load_config(self.path)
+        cfg["enabled"] = True
         self.put(stage="wireframe", wireframe=with_mock(WIREFRAME, **ASKED))
         for mode, words in (("on", asks.DRAWING_NOTES["mock"]),
                             ("off", wireframe.paused_text(self.a, mock=True))):
@@ -1149,10 +1150,11 @@ class StatusTest(Project):
         self.put(stage="wireframe", wireframe=with_mock(WIREFRAME, **ASKED))
         idle = asks.mock_idle(self.a)
 
-        def note(mode="on", hold=None):
+        def note(mode="on", hold=None, enabled=True, run=None):
+            cfg["enabled"] = enabled
             cfg["stages"]["wireframe"]["mode"] = mode
             store.save_config(self.path, cfg)
-            store.save_state(self.path, dict(store.load_state(self.path), hold=hold))
+            store.save_state(self.path, dict(store.load_state(self.path), hold=hold, run=run))
             return self.board("wireframe")[1]["drawingAsk"]["note"]
 
         self.assertEqual(note(), asks.DRAWING_NOTES["mock"])
@@ -1165,8 +1167,14 @@ class StatusTest(Project):
                 hold = {"kind": kind, "since": "2026-12-25T10:00:00Z", "detail": "x"}
                 self.assertEqual(note(hold=hold), words)
                 self.assertEqual(note("off", hold), asks.mock_paused(self.a))
+        self.assertEqual(note(enabled=False), idle)                 # factory disable
+        self.assertEqual(note("off", enabled=False), asks.mock_paused(self.a))
+        # Switching it off ends no run: one that is going may still bring the page.
+        going = {"id": "r", "stage": "wireframe", "item": self.a}
+        self.assertEqual(note(enabled=False, run=going), asks.DRAWING_NOTES["mock"])
         store.set_stop(self.path, "test", ActionTest.AT)
         self.assertEqual(note(), idle)
+        self.assertEqual(note(run=going), idle)                     # a stop does end it
         self.assertEqual(note("off"), asks.mock_paused(self.a))     # drawings off come first
         # Only a card that waits for its page says it.
         self.put(wireframe=copy.deepcopy(WIREFRAME))

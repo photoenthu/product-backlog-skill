@@ -729,7 +729,7 @@ def _drawing_lines(item: dict, card: dict, path) -> list:
     for, the one that asks for a mock page (`path` as it was typed). While a
     mock page is awaited, the command that takes the drawing back without it
     (in the note already when nobody makes the page: drawings are switched
-    off, or the factory does not run until it is resumed).
+    off, or the factory is not running).
     Each names the drawing it was printed for (--since), so one pasted after
     the item was drawn again is refused. Every text of the backlog through
     _shown."""
@@ -970,8 +970,8 @@ def _factory(args, path: Path) -> int:
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
         root = factory_stages.project_root(path.resolve())
         cfg = factory_store.load_config(path)
-        idle = factory.waits_for_resume(factory_store.stopped(path),
-                                        factory_store.load_state(path))
+        idle = factory.not_running(cfg, factory_store.stopped(path),
+                                   factory_store.load_state(path))
         found = [(item, card)
                  for item, card in ((item, factory._drawing_ask(item, root, cfg, path.resolve(),
                                                                 idle))

@@ -507,7 +507,7 @@ While a question or a suggestion on the item is still open, the card says to set
 
 **Show me a mock page.** A mock page is one page that shows how the drawn screens could look, in the project's own style. It is made only when you ask, with the button on the card or with `factory drawing "$F" BL-012 --mock`.
 
-- While it is made, the drawing leaves "Waiting on you" and stands under "Waiting for a mock page", where you can read it but not answer it. It comes back as it was, with the page, or with a sentence that the page could not be made. Then you can ask again. While the factory is stopped, or held until somebody resumes it, nobody makes the page: the card then says so, with the command that gives you the drawing back without one.
+- While it is made, the drawing leaves "Waiting on you" and stands under "Waiting for a mock page", where you can read it but not answer it. It comes back as it was, with the page, or with a sentence that the page could not be made. Then you can ask again. While the factory is stopped, switched off, or held until somebody resumes it, nobody makes the page: the card then says so, with the command that gives you the drawing back without one.
 - **Open the mock page** opens it in a tab of its own. It is a picture of a screen: no button on it does anything, nothing you type is sent, and a link leads only to another place on the page.
 - You still approve the drawing, not the page. The build takes the look from the page, and where the two differ the drawing wins. The review compares with the drawing only.
 - A new drawing has no mock page until you ask again.

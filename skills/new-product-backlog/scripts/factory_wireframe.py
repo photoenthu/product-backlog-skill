@@ -120,7 +120,7 @@ def mock_shown(item, cfg, backlog_path, idle=False) -> tuple:
     folder was cleaned up, another computer made it, or the file no longer
     passes the check), "failed", "paused" while one is awaited and drawings
     are switched off, "idle" while one is awaited and the factory does not run
-    until somebody resumes it (`idle`: factory.waits_for_resume), or "". One
+    until somebody starts it again (`idle`: factory.not_running), or "". One
     can be asked for while the drawing waits and drawings are on. An approved
     drawing has nothing to say of one: the page was there to help decide, and
     the build has it. Never raises."""

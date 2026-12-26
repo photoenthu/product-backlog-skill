@@ -588,9 +588,10 @@ For Part 2:
     said before. At first nothing was said there, so a drawing that came with a pull, or whose page
     was gone before the first message, waited in silence. Entry 94 stays true: "ready" is still said
     only from a computer that has the page.
-100. **The card while the factory does not run.** While the factory is stopped, or held until somebody
-    resumes it, the card of an item that waits for its mock page says that nobody is making it, with
+100. **The card while the factory does not run.** While the factory is stopped, switched off
+    (`factory disable`), or held until somebody resumes it, the card of an item that waits for its mock page says that nobody is making it, with
     the command that gives the drawing back. The tab named no way back before. The server picks the
     sentence, and the command line says the same. Drawings switched off (entry 91) comes first. A hold
-    that ends by itself keeps the ordinary sentence, because the page may be made soon. So does a
-    factory that is switched off with `factory disable`: a limit. This adds to planning entry 62.
+    that ends by itself keeps the ordinary sentence, because the page may be made soon. So does a run
+    that is still going when the factory is switched off: that ends no run, and its page is used. This
+    adds to planning entry 62.
