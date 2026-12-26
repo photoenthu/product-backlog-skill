@@ -658,7 +658,7 @@ class StatusTest(Project):
         self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "config", "counts",
                                           "daily", "days", "decisions", "drawings", "main",
                                           "mergeError",
-                                          "notNow", "now", "precedents", "prs", "recent",
+                                          "notNow", "note", "now", "precedents", "prs", "recent",
                                           "review", "state", "stopped", "stoppedEverywhere",
                                           "telegram"])
         self.assertIsNone(status["stoppedEverywhere"])

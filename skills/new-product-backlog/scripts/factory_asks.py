@@ -2196,6 +2196,50 @@ COST_WORDS = {
 """What a part of the work's cost was for. Anything else is "other work"."""
 
 
+NOTE = {
+    "title": "What keeps going wrong",
+    "purpose": "Once a week the factory looks at what went wrong more than once in its work here, "
+               "and writes down what could be changed. It changes nothing itself.",
+    "first": "The first note can come on {day}. Nothing is written in a week in which nothing "
+             "went wrong twice.",
+    "first, now": "The first note is written the next time the factory runs. Nothing is written "
+                  "when nothing went wrong twice.",
+    "off": "The weekly note is switched off. To switch it on, set stages.note.mode to \"on\" in "
+           "the factory's settings.",
+    "asked": "A new note is written the next time the factory runs.",
+    "asked, not running": "You asked for a new note. It is written once the factory is running "
+                          "again.",
+    "asked for": "A new note is asked for.",
+    "gave-up": "The note could not be written today. The factory tries again tomorrow.",
+    "damaged": "The note's file cannot be read. The next note starts it again, without what you "
+               "added or turned down before.",
+    "looked": "The factory looked on {day}. Nothing new went wrong twice, so there was nothing "
+              "to write.",
+    "written": "Written on {day}, about the work from {start} to {end}.",
+    "quiet": "Nothing new went wrong twice, so there is nothing to suggest.",
+    "none usable": "Something went wrong more than once, but no usable suggestion came of it.",
+    "project": "About this project",
+    "factory": "About the factory and its settings",
+    "as item": "As a backlog item: {name}",
+    "added": "This is {item} in the backlog now.",
+    "dismissed": "You said this is not worth it. It comes back only when it happens at least {n} "
+                 "times.",
+    "origin": "From the factory's weekly note of {day}. {line}",
+    "copy": "{keeps}\n{do}\n{line}\nFrom the factory's weekly note of {day}.",
+    "changed": "there is another note since you looked: look at it again",
+    "no such": "the note holds no such suggestion",
+    "not addable": "only a suggestion about this project can be added to its backlog",
+    "is an item": "this is {item} in the backlog now: to turn it down, discard that item",
+    "ready": "the factory's weekly note is ready, in the Factory tab.",
+}
+"""What is said about the weekly note itself."""
+
+
+def long_day(day) -> str:
+    """A date as a sentence writes it: "28 December 2026"."""
+    return f"{day.day} {day:%B %Y}"
+
+
 def sign_words(kind, cause, example="") -> str:
     """What the sign (`kind`, `cause`) says happened, as one sentence.
     `example` is one recorded problem, for a kind whose cause has no words.

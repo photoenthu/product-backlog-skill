@@ -86,6 +86,7 @@ import factory_governor as governor
 import factory_machine as machine
 import factory_notify as notify
 import factory_jobs
+import factory_note
 import factory_runner
 import factory_stages
 import factory_store as store
@@ -3034,6 +3035,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     `decisions` is {mode, open, overdue, shares}: the questions mode, the
     open decisions and those past their deadline on items at decide, and
     the two shares of the operator's answers (decisions.shares).
+    `note` is the weekly note in ready-made words (factory_note.shown).
     `drawings` is {waiting, paused, pausedText}: how many drawings wait for
     the operator, the items that wait for one to be made while drawings are
     switched off, and the sentence on each of those (_drawings).
@@ -3166,6 +3168,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
             "overdue": decisions.overdue(data, now, cfg),
             "shares": decisions.shares(found)},
         "drawings": _drawings(board, cfg),
+        "note": factory_note.shown(path, cfg, data, state, now,
+                                   not not_running(cfg, stopped, state, None)),
         "precedents": shown,
         "telegram": telegram_status(cfg, state, now),
         "recent": events.recent(path, 50),
@@ -3193,7 +3197,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 # config (the operator's own), the board (done per entry, _shown_entry, so
 # the decision texts the tab sends back stay as they are) and the figures.
 SHOWN_WITHOUT_PATHS = ("state", "daily", "notNow", "recent", "telegram", "precedentsError",
-                       "prs", "main", "mergeError")
+                       "prs", "main", "mergeError", "note")
 SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
 UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
 

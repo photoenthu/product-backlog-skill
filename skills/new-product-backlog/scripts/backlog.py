@@ -42,6 +42,9 @@ Subcommands:
   factory drawing <path> [<id>] [--approve | --change TEXT | --mock] [--since TIME] [--json]
                                        (the drawing of a new screen: look, approve, ask for changes
                                        or for a mock page)
+  factory note <path> [--write | --add N | --dismiss N] [--note TIME] [--json]
+                                       (the weekly note on what keeps going wrong: look, have one
+                                       written now, take a suggestion or turn it down)
   factory precedents <path> [--retire D-NNN] [--json]
   factory prs <path> [--full] [--json] (the pull requests at merge, who merges each and what to
                                        look at; --full adds the whole detail)
@@ -69,7 +72,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.9"
+__version__ = "1.10"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -495,13 +498,75 @@ def _stage_since(path: Path, item_id: str):
     return obj.get("stageSince") if isinstance(obj, dict) else None
 
 
+def _note_lines(shown: dict, path) -> list:
+    """`factory note` for a person: how the note stands, then the note, with
+    the commands for each suggestion that can still be settled."""
+    where = shlex.quote(str(path))
+    lines = [shown["title"], *(_shown(said) for said in shown["says"])]
+    found = shown["note"]
+    if shown["canAsk"]:
+        lines.append(f"  Have one written now: factory note {where} --write")
+    if found is None:
+        return lines
+    lines += ["", _shown(found["written"]), *(_shown(said) for said in found["lines"])]
+    for group in found["groups"]:
+        lines += ["", group["title"]]
+        for one in group["suggestions"]:
+            lines += [f"{one['n']}. {_shown(one['keeps'])}", f"   {_shown(one['do'])}",
+                      f"   {_shown(one['line'])}"]
+            if one["asItem"] is not None and one["settled"] is None:
+                lines += [f"   {_shown(one['asItem'])}",
+                          f"     {_shown(one['description'])}"]
+            if one["settled"] is not None:
+                lines.append(f"   {_shown(one['settled'])}")
+            for can, flag, said in (("canAdd", "--add", "Add to backlog"),
+                                    ("canDismiss", "--dismiss", "Not worth it")):
+                if one[can]:
+                    lines.append(f"   {said}: factory note {where} {flag} {one['n']} "
+                                 f"--note {found['at']}")
+    return lines
+
+
+def _note(args, path: Path) -> int:
+    """`factory note`: print it, or settle one suggestion of it."""
+    import factory
+    import factory_note
+    import factory_store
+    number = args.add if args.add is not None else args.dismiss
+    acts = args.write or number is not None
+    if acts and args.json:
+        raise core.BacklogError("--json goes only with looking, not with --write, --add or "
+                                "--dismiss")
+    if (number is not None) != (args.note is not None):
+        raise core.BacklogError("--add and --dismiss need --note, and nothing else takes it: "
+                                "factory note <path> prints the commands")
+    now, cfg = factory_store.now_utc(), factory_store.load_config(path)
+    state = factory_store.load_state(path)
+    if acts:
+        with core.write_lock(path):             # taken once: the functions take none
+            if args.write:
+                result = factory_note.ask(path, cfg, state, now)
+            else:
+                key = factory_note.numbered(path, number, args.note)
+                act = factory_note.add if args.add is not None else factory_note.dismiss
+                result = act(path, cfg, key, args.note, now)
+        _settled(path, result, now)
+        print(_shown(result["summary"]))
+        return 0
+    runs = not factory.not_running(cfg, factory_store.stopped(path), state, None)
+    shown = factory_note.shown(path, cfg, core.load(path), state, now, runs)
+    print(json.dumps(shown, indent=2) if args.json else "\n".join(_note_lines(shown, path)))
+    return 0
+
+
 def _settled(path: Path, result: dict, now) -> None:
     """After the write lock: commit the action's line, then write its
     events (by the command line). The log is not worth failing a saved row
     for: a failure to write it is one line on stderr."""
     import factory
     import factory_events
-    factory._commit(path.resolve(), [result["line"]])
+    if result["line"] is not None:
+        factory._commit(path.resolve(), [result["line"]])
     try:
         for kind, fields in result.get("events") or []:
             factory_events.append(path, kind, now=now, by="cli", **fields)
@@ -994,6 +1059,9 @@ def _factory(args, path: Path) -> int:
                 print(f"  See it: factory drawing {shlex.quote(str(path))} {_id_typed(item)}")
         return 0
 
+    if action == "note":
+        return _note(args, path)
+
     if action == "precedents":
         import factory_decisions
         import factory_precedents
@@ -1272,6 +1340,24 @@ def build_parser() -> argparse.ArgumentParser:
                          "refused if the item has moved since. Without it the action applies to "
                          "the drawing as it is now")
     fp.add_argument("--json", action="store_true", help="print the drawings as JSON")
+    fp = fsub.add_parser(
+        "note", help="read the weekly note on what keeps going wrong",
+        description="Print the last weekly note: what keeps going wrong, and what could be "
+                    "changed. Nothing changes because of it before you say so.")
+    fp.add_argument("path")
+    act = fp.add_mutually_exclusive_group()
+    act.add_argument("--write", action="store_true",
+                     help="have one written the next time the factory runs, without waiting for "
+                          "Monday")
+    act.add_argument("--add", type=int, metavar="N",
+                     help="add suggestion N, as numbered in the note, to the backlog as a new item")
+    act.add_argument("--dismiss", type=int, metavar="N",
+                     help="say that suggestion N is not worth it: it comes back only when it "
+                          "happens at least twice as often")
+    fp.add_argument("--note", metavar="TIME",
+                    help="the note you read, as the printed commands name it: with --add and "
+                         "--dismiss, which are refused if another note has come since")
+    fp.add_argument("--json", action="store_true", help="print the note as JSON")
     fp = fsub.add_parser("precedents"); fp.add_argument("path")
     fp.add_argument("--retire", metavar="D-NNN", help="retire this precedent")
     fp.add_argument("--json", action="store_true", help="print the precedents as JSON")

@@ -1046,6 +1046,80 @@ class DamagedRowCliTest(_Decisions):
                       self.refused(a, "review", "--accept"))
 
 
+class FactoryNoteCliTest(_Cli):
+    """`factory note`: the note as the tab shows it, and the same acts."""
+    AT = "2026-12-28T08:00:00Z"
+
+    def setUp(self):
+        super().setUp()
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["note"]["mode"] = "on"
+        factory_store.save_config(self.path, cfg)
+        one = {"kind": "failed", "count": 2, "items": ["BL-009"], "costUsd": 2.01}
+        factory_store.write_json(factory_store.note_path(self.path), {
+            "version": 1, "week": "2026-12-28", "looked": self.AT, "note": {
+                "at": self.AT, "from": "2026-12-21T08:00:00Z", "to": self.AT, "run": "r",
+                "signs": 2, "dropped": 0, "figures": {}, "suggestions": [
+                    dict(one, key="failed-1", about="factory", keeps="It keeps failing.",
+                         do="Mend\x1b[2J it."),
+                    dict(one, key="failed-2", about="project", keeps="The build stops.",
+                         do="Pin x.", name="Pin x", description="In the build file.")]}})
+
+    def test_it_prints_the_note_with_its_commands(self):
+        out = self.ok("note")
+        where = shlex.quote(str(self.path))
+        for line in ("What keeps going wrong", "About this project", "1. The build stops.",
+                     "   Pin x.", "   This happened twice, on BL-009. It cost $2.01.",
+                     "   As a backlog item: Pin x", "     In the build file.",
+                     f"   Add to backlog: factory note {where} --add 1 --note {self.AT}",
+                     f"   Not worth it: factory note {where} --dismiss 1 --note {self.AT}",
+                     "About the factory and its settings", "2. It keeps failing.",
+                     f"   Not worth it: factory note {where} --dismiss 2 --note {self.AT}",
+                     f"  Have one written now: factory note {where} --write"):
+            self.assertIn("\n" + line + "\n", "\n" + out)
+        self.assertNotIn("--add 2", out)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(json.loads(self.ok("note", "--json")), self.status()["note"])
+
+    def test_the_acts(self):
+        self.assertIn("BL-001 in the backlog now", self.ok("note", "--add", "1", "--note", self.AT))
+        self.ok("note", "--add", "1", "--note", self.AT)
+        [item] = core.load(self.path)["items"]
+        self.assertEqual(item["name"], "Pin x")
+        self.assertIn("not worth it", self.ok("note", "--dismiss", "2", "--note", self.AT))
+        self.assertEqual(self.ok("note", "--write"), "A new note is asked for.\n")
+        said = [(e["type"], e["by"]) for e in reversed(factory_events.recent(self.path, 50))
+                if e["type"].startswith("note-")]
+        self.assertEqual(said, [("note-added", "cli"), ("note-dismissed", "cli"),
+                                ("note-asked", "cli")])
+        out = self.ok("note")
+        self.assertIn("   This is BL-001 in the backlog now.\n", out)
+        self.assertNotIn("--add", out)
+
+    def test_what_is_refused(self):
+        for args, words in ((("--add", "1"), "need --note"),
+                            (("--note", self.AT), "need --note"),
+                            (("--write", "--json"), "--json goes only"),
+                            (("--add", "3", "--note", self.AT), "no such suggestion"),
+                            (("--add", "0", "--note", self.AT), "no such suggestion"),
+                            (("--add", "2", "--note", self.AT), "about this project"),
+                            (("--add", "1", "--note", "2026-12-21T08:00:00Z"), "another note")):
+            r = self.factory("note", *args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn(words, r.stderr, args)
+        self.assertEqual(core.load(self.path)["items"], [])
+
+    def test_off_it_says_how_to_switch_it_on(self):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["note"]["mode"] = "off"
+        factory_store.save_config(self.path, cfg)
+        out = self.ok("note")
+        self.assertIn("stages.note.mode", out)
+        self.assertIn("The build stops.", out)
+        for flag in ("--add", "--dismiss", "--write"):
+            self.assertNotIn(flag, out)
+
+
 class FactoryDrawingCliTest(_Decisions):
     def test_the_list_and_nothing_waiting(self):
         self.assertEqual(self.ok("drawing").strip(), "no drawing waits for you")

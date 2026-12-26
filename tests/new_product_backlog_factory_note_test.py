@@ -883,5 +883,268 @@ class PromptTest(unittest.TestCase):
             self.assertNotIn(word, inside)
 
 
+class Written(Project):
+    """A note of three suggestions, written by the job on NOW's Monday: the
+    first about the factory, the second about the project, the third about
+    the project with nothing to add."""
+
+    def setUp(self):
+        super().setUp()
+        self.trouble(3)
+        self.happened(*(event("stage-failed", 1, item="BL-002", stage="build", error=error)
+                        for error in ("x breaks", "x breaks", "y breaks", "y breaks")))
+        self.answer = {"suggestions": [
+            {"sign": "S1", "about": "factory", "keeps": "The reviewer misses long lines.",
+             "do": "Show it long lines whole."},
+            {"sign": "S2", "about": "project", "keeps": "The build stops at x.",
+             "do": "Pin x.", "name": "Pin x", "description": "Pin x in the build file."},
+            {"sign": "S3", "about": "project", "keeps": "The build stops at y.", "do": "Pin y."}]}
+        self.assertEqual(self.tick()["result"], "ok")
+        self.at = self.stored()["note"]["at"]
+        self.keys = [s["key"] for s in self.stored()["note"]["suggestions"]]
+
+    def shown(self, now=NOW, runs=True):
+        return note.shown(self.path, self.cfg, core.load(self.path),
+                          store.load_state(self.path), now, runs)
+
+    def suggestions(self, **more):
+        return [s for group in self.shown(**more)["note"]["groups"] for s in group["suggestions"]]
+
+    def add(self, key=None, at=None, now=NOW):
+        with core.write_lock(self.path):
+            return note.add(self.path, self.cfg, key or self.keys[1], at or self.at, now)
+
+    def dismiss(self, key=None, at=None, now=NOW):
+        with core.write_lock(self.path):
+            return note.dismiss(self.path, self.cfg, key or self.keys[1], at or self.at, now)
+
+    def items(self):
+        return core.load(self.path)["items"]
+
+
+class ShownTest(Written):
+    def test_the_note_in_ready_made_words(self):
+        shown = self.shown()
+        self.assertEqual((shown["title"], shown["says"], shown["canAsk"], shown["note"]["at"]),
+                         ("What keeps going wrong", [], True, self.at))
+        self.assertEqual(shown["note"]["written"], "Written on 28 December 2026, about the work "
+                         "from 21 December 2026 to 28 December 2026.")
+        self.assertEqual(len(shown["note"]["lines"]), 2)
+        self.assertEqual([(g["title"], [s["n"] for s in g["suggestions"]])
+                          for g in shown["note"]["groups"]],
+                         [("About this project", [1, 2]),
+                          ("About the factory and its settings", [3])])
+        first, second, third = self.suggestions()
+        self.assertEqual((first["asItem"], first["description"], first["canAdd"],
+                          first["canDismiss"], first["copy"]),
+                         ("As a backlog item: Pin x", "Pin x in the build file.", True, True,
+                          None))
+        self.assertEqual((second["canAdd"], second["canDismiss"]), (False, True))
+        self.assertEqual(third["copy"], "The reviewer misses long lines.\n"
+                         "Show it long lines whole.\nThis happened 3 times, on BL-001.\n"
+                         "From the factory's weekly note of 28 December 2026.")
+        self.assertEqual(third["line"], "This happened 3 times, on BL-001.")
+
+    def test_how_it_stands_when_there_is_none(self):
+        N, words = asks.NOTE, lambda **more: self.shown(**more)["says"]
+        os.remove(store.note_path(self.path))
+        self.assertEqual(words(), [N["purpose"], N["first, now"]])
+        thursday = local(2026, 12, 24, 9)
+        first = N["first"].format(day="28 December 2026")
+        self.assertEqual(words(now=thursday), [N["purpose"], first])
+        self.store_record(week="2026-12-21")
+        self.assertEqual(words(now=thursday), [N["purpose"], first])
+        self.assertIsNone(self.shown()["note"])
+        self.store_record(week="2026-12-28", looked=store.iso(NOW))
+        self.assertEqual(words(), [N["looked"].format(day="28 December 2026")])
+        self.store_record(asked=store.iso(NOW))
+        self.assertEqual(words(), [N["asked"]])
+        self.assertEqual(words(runs=False), [N["asked, not running"]])
+        self.assertFalse(self.shown()["canAsk"])
+        store.note_path(self.path).write_text("[]")
+        self.assertEqual(words()[0], N["damaged"])
+
+    def test_a_later_quiet_look_is_said_above_the_note(self):
+        later = NOW + timedelta(days=35)
+        self.tick(later)
+        shown = self.shown(now=later)
+        self.assertEqual(shown["says"], [asks.NOTE["looked"].format(day="1 February 2027")])
+        self.assertEqual(shown["note"]["at"], self.at)
+
+    def test_given_up_for_today(self):
+        state = store.load_state(self.path)
+        state["daily"] = {"day": store.iso(NOW)[:10], "selected": True,
+                          "note": {"outcome": "gave-up", "attempts": 3, "error": "x"}}
+        store.save_state(self.path, state)
+        self.assertEqual(self.shown()["says"], [asks.NOTE["gave-up"]])
+        self.assertFalse(self.shown()["canAsk"])
+        self.assertEqual(self.shown(now=NOW + timedelta(days=1))["says"], [])
+
+    def test_a_note_with_nothing_in_it_says_why(self):
+        record = self.stored()
+        for how_many, words in ((0, "quiet"), (2, "none usable")):
+            record["note"].update(signs=how_many, suggestions=[])
+            store.write_json(store.note_path(self.path), record)
+            self.assertEqual(self.shown()["note"]["lines"][2:], [asks.NOTE[words]])
+            self.assertEqual(self.shown()["note"]["groups"], [])
+
+    def test_off_one_line_says_how_and_the_note_can_still_be_read(self):
+        self.configure(note={"mode": "off"})
+        shown = self.shown()
+        self.assertEqual((shown["on"], shown["says"], shown["canAsk"]),
+                         (False, [asks.NOTE["off"]], False))
+        self.assertIn("stages.note.mode", shown["says"][0])
+        for one in self.suggestions():
+            self.assertFalse(one["canAdd"] or one["canDismiss"])
+        os.remove(store.note_path(self.path))
+        self.assertEqual((self.shown()["says"], self.shown()["note"]), ([asks.NOTE["off"]], None))
+
+    def test_the_status_carries_it(self):
+        status = factory.status(self.path, now=NOW)
+        self.assertEqual(status["note"], self.shown())
+        store.set_stop(self.path, "test", NOW)
+        self.store_record(asked=store.iso(NOW))
+        self.assertEqual(factory.status(self.path, now=NOW)["note"]["says"],
+                         [asks.NOTE["asked, not running"]])
+
+    def test_a_note_file_of_any_shape_is_shown_without_failing(self):
+        record = self.stored()
+        for spoil in ({"note": 5}, {"acts": []}, {"acts": {self.keys[0]: {"act": "added"}}},
+                      {"note": dict(record["note"], figures=[], suggestions=[None, {}, 5])},
+                      {"note": dict(record["note"], at="soon")},
+                      {"acts": {self.keys[1]: {"act": "added", "at": self.at, "count": 2}}}):
+            store.write_json(store.note_path(self.path), dict(record, **spoil))
+            self.shown()
+            factory.status(self.path, now=NOW)
+
+    def test_every_sentence_is_plain(self):
+        for key, said in asks.NOTE.items():
+            for word in asks.FACTORY_WORDS:
+                self.assertIsNone(re.search(rf"(?<!\w){re.escape(word.strip())}(?!\w)", said,
+                                            re.I), (key, word))
+            self.assertNotIn("\u2014", said)
+
+
+class ActTest(Written):
+    def test_added_once_whatever_is_pressed(self):
+        result = self.add()
+        [item] = self.items()
+        self.assertEqual((item["id"], item["name"], item["status"], item["priority"]),
+                         ("BL-001", "Pin x", core.DEFAULT_STATUS, core.DEFAULT_PRIORITY))
+        self.assertEqual(item["description"], "Pin x in the build file.\n\nFrom the factory's "
+                         "weekly note of 28 December 2026. This happened twice, on BL-002.")
+        self.assertNotIn("factory", item)
+        self.assertEqual((result["item"], result["line"], result["events"]),
+                         ("BL-001", "BL-001: added from the weekly note",
+                          [["note-added", {"item": "BL-001", "sign": "failed", "count": 2}]]))
+        again = self.add()
+        self.assertEqual((again["item"], again["line"], again["events"], again["summary"]),
+                         ("BL-001", None, [], result["summary"]))
+        self.assertEqual(len(self.items()), 1)
+        first = self.suggestions()[0]
+        self.assertEqual((first["settled"], first["item"], first["canAdd"], first["canDismiss"]),
+                         ("This is BL-001 in the backlog now.", "BL-001", False, False))
+
+    def test_a_crash_between_the_two_writes_adds_one_item_in_the_end(self):
+        with mock.patch.object(core, "save", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.add()
+        self.assertEqual(self.stored()["acts"][self.keys[1]]["item"], "BL-001")
+        self.assertEqual(self.items(), [])
+        self.assertTrue(self.suggestions()[0]["canAdd"])        # the act means nothing yet
+        self.add(now=NOW + timedelta(seconds=5))
+        self.assertEqual(len(self.items()), 1)
+        self.add(now=NOW + timedelta(seconds=9))
+        self.assertEqual(len(self.items()), 1)
+
+    def test_a_backlog_that_cannot_be_saved_leaves_no_act(self):
+        self.dismiss()
+        before = self.stored()
+        with mock.patch.object(core, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.add()
+        self.assertEqual(self.stored(), before)
+
+    def test_an_item_that_was_deleted_can_be_added_again(self):
+        self.add()
+        data = core.load(self.path)
+        data["items"].clear()
+        core.save(self.path, data)
+        self.assertTrue(self.suggestions()[0]["canAdd"])
+        self.add(now=NOW + timedelta(minutes=1))
+        self.assertEqual(len(self.items()), 1)
+
+    def test_turned_down(self):
+        result = self.dismiss()
+        self.assertEqual((result["line"], result["events"]),
+                         (None, [["note-dismissed", {"sign": "failed", "count": 2}]]))
+        self.assertIn("at least 4 times", result["summary"])
+        first = self.suggestions()[0]
+        self.assertEqual((first["settled"], first["item"], first["canAdd"], first["canDismiss"]),
+                         (result["summary"], None, False, False))
+        self.assertEqual(self.dismiss()["events"], [])
+        self.assertEqual(self.items(), [])
+
+    def test_an_item_is_not_turned_down_here(self):
+        self.add()
+        with self.assertRaisesRegex(core.BacklogError, "BL-001"):
+            self.dismiss()
+
+    def test_a_press_on_an_older_note_is_refused(self):
+        import factory_intake
+        for act in (self.add, self.dismiss):
+            with self.assertRaises(factory_intake.Changed):
+                act(at="2026-12-21T05:00:00Z")
+        self.assertEqual((self.items(), self.stored()["acts"]), ([], {}))
+
+    def test_what_cannot_be_added_or_is_not_there(self):
+        for key, words in ((self.keys[0], "only a suggestion about this project"),
+                           (self.keys[2], "only a suggestion about this project"),
+                           ("failed-0", "no such suggestion")):
+            with self.assertRaisesRegex(core.BacklogError, words):
+                self.add(key)
+        self.configure(note={"mode": "off"})
+        for act in (self.add, self.dismiss):
+            with self.assertRaisesRegex(core.BacklogError, "switched off"):
+                act()
+        with self.assertRaisesRegex(core.BacklogError, "switched off"):
+            note.ask(self.path, self.cfg, {}, NOW)
+
+    def test_a_damaged_file_refuses_the_press_and_is_set_aside(self):
+        store.note_path(self.path).write_text("{")
+        with self.assertRaises(core.BacklogError):
+            self.add()
+        self.assertEqual(self.items(), [])
+
+    def test_asking_for_a_note(self):
+        later = NOW + timedelta(days=1)
+        with core.write_lock(self.path):
+            result = note.ask(self.path, self.cfg, store.load_state(self.path), later)
+            again = note.ask(self.path, self.cfg, store.load_state(self.path),
+                             later + timedelta(minutes=1))
+        self.assertEqual((result["events"], again["events"], result["summary"]),
+                         ([["note-asked", {}]], [], asks.NOTE["asked for"]))
+        self.assertEqual(self.stored()["asked"], store.iso(later))
+        self.assertEqual(self.tick(later + timedelta(minutes=5))["stage"], "note")
+        self.assertIsNone(self.stored()["asked"])
+
+    def test_a_settled_sign_stays_away_and_an_open_item_is_named_in_a_later_note(self):
+        self.add()
+        self.dismiss(self.keys[0])
+        later = NOW + timedelta(days=1)
+        with core.write_lock(self.path):
+            note.ask(self.path, self.cfg, {}, later)
+        self.answer = {"suggestions": [dict(self.answer["suggestions"][2], sign="S1")]}
+        self.tick(later)
+        self.assertEqual([s["key"] for s in self.stored()["note"]["suggestions"]], [self.keys[2]])
+        # Raised again after a dismissal, it can be answered again.
+        self.dismiss(self.keys[2], at=self.stored()["note"]["at"], now=later)
+        self.assertFalse(self.suggestions(now=later)[0]["canDismiss"])
+        record = self.stored()
+        record["note"]["at"] = store.iso(later + timedelta(days=7))
+        store.write_json(store.note_path(self.path), record)
+        self.assertTrue(self.suggestions(now=later)[0]["canDismiss"])
+
+
 if __name__ == "__main__":
     unittest.main()

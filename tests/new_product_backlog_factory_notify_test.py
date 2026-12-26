@@ -811,6 +811,44 @@ DRAWING = {
 WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
 
 
+class NoteMessageTest(unittest.TestCase):
+    AT = "2026-12-28T08:00:00Z"
+    READY = "proj: the factory's weekly note is ready, in the Factory tab."
+
+    def plan(self, alerts=None, mode="on", at=AT, seen=(), **more):
+        cfg = config(**more)
+        cfg["stages"]["note"]["mode"] = mode
+        said = {"decisions": {}, "alerts": alerts or {}, "quietSeen": list(seen)}
+        return notify.plan({"items": []}, cfg, a_state(said), NOW, project="proj", key=KEY,
+                           note_at=at)
+
+    def test_each_note_is_said_once_the_same_at_either_detail(self):
+        for detail in ("full", "minimal"):
+            [sent] = [a for a in self.plan(detail=detail) if a["kind"] == "alert"]
+            self.assertEqual((sent["do"], sent["key"], sent["text"], sent["buttons"],
+                              sent["item"]),
+                             ("send", f"note:{self.AT}", self.READY, None, None))
+        self.assertEqual(self.said(self.plan({f"note:{self.AT}": SINCE})), [])
+        self.assertEqual(self.said(self.plan({"note:2026-12-21T08:00:00Z": SINCE})),
+                         [("send", f"note:{self.AT}"), ("forget", "note:2026-12-21T08:00:00Z")])
+
+    def said(self, actions):
+        return sorted(((a["do"], a["key"]) for a in actions if a["kind"] == "alert"),
+                      reverse=True)
+
+    def test_nothing_while_it_is_off_or_there_is_none(self):
+        self.assertEqual(self.said(self.plan(mode="off")), [])
+        self.assertEqual(self.said(self.plan(at=None)), [])
+        # Said before it was switched off: not said again when it is on again.
+        self.assertEqual(self.said(self.plan({f"note:{self.AT}": SINCE}, mode="off")), [])
+
+    def test_in_quiet_hours_it_waits_until_they_end(self):
+        key = f"note:{self.AT}"
+        with mock.patch.object(notify, "quiet", return_value="until"):
+            self.assertEqual([(a["do"], a["key"]) for a in self.plan()], [("hold-back", key)])
+        self.assertEqual(self.said(self.plan(seen=[key])), [("send", key)])
+
+
 class DrawingMessageTest(unittest.TestCase):
     KEY = f"drawing:BL-012:{WIREFRAME['at']}"
 

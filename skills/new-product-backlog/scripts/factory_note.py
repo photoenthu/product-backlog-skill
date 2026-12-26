@@ -18,7 +18,8 @@ What is where:
   note, the week that was looked at, a request for a note, and what the
   operator did with each sign (load, _open);
 - the job is registered as factory_stages.JOBS["note"], a job "apart"
-  (factory_jobs): the day's work never waits for it.
+  (factory_jobs): the day's work never waits for it;
+- the operator's acts (ask, add, dismiss) and what is shown (shown).
 
 The words are factory_asks', as every ready-made sentence is. This module
 must not import factory.py or factory_jobs.py: both import factory_stages,
@@ -781,3 +782,220 @@ stages.JOBS["note"] = {
     "validate": _validate,
     "finish": _finish,
 }
+
+
+# --------------------------------------------------------- what is shown ----
+
+def _in_view(note) -> list:
+    """The note's suggestions in the order they are shown and numbered: those
+    about the project first, else as the run gave them."""
+    return sorted(note["suggestions"], key=lambda s: s["about"] != "project")
+
+
+def _standing(suggestion, record, data):
+    """What the operator did with the suggestion, as long as it stands: the
+    act named this note, or it became an item that is still open. None when
+    the act is gone (its item was never saved, or was deleted since), or was
+    about an earlier note."""
+    act = record["acts"].get(suggestion["key"])
+    if act is None:
+        return None
+    row = added_item(act, data)
+    if act["act"] == "added" and row is None:
+        return None
+    if act.get("note") == record["note"]["at"]:
+        return act
+    return act if row is not None and row.get("status") in asks.OPEN_STATUSES else None
+
+
+def _local_day(at) -> str:
+    return asks.long_day(_day(at))
+
+
+def _next_look(record, now):
+    """The day of the next look by itself, None when it is this day's or was
+    due and is still to be done."""
+    monday, _ = _monday(now)
+    if record["week"] is None and now.astimezone().weekday() != 0 \
+            or record["week"] == monday.isoformat():
+        return monday + timedelta(days=7)
+    return None
+
+
+def _gave_up(state, now) -> bool:
+    daily = state.get("daily") if isinstance(state, dict) else None
+    entry = daily.get("note") if isinstance(daily, dict) else None
+    return isinstance(entry, dict) and entry.get("outcome") == "gave-up" \
+        and daily.get("day") == store.iso(now)[:10]
+
+
+def shown(backlog_path, cfg, data, state, now, runs=True) -> dict:
+    """The note for the Factory tab and `factory note`, in ready-made words:
+    {"on", "title", "says" (lines about the note's state), "canAsk", "note"
+    (None or {"at", "written", "lines", "groups": [{"title", "suggestions":
+    [{"n", "sign", "keeps", "do", "line", "asItem", "description", "settled",
+    "item", "canAdd", "canDismiss", "copy"}]}]})}. `runs`: whether the factory
+    starts anything now. With the note switched off a note that is there is
+    still shown, with nothing to press but Copy. Never raises for the file."""
+    on = store.note_on(cfg)
+    record, damaged = load(backlog_path)
+    says = []
+    if damaged:
+        says.append(asks.NOTE["damaged"])
+    if not on:
+        says.append(asks.NOTE["off"])
+    elif _gave_up(state, now):
+        says.append(asks.NOTE["gave-up"])
+    elif record["asked"]:
+        says.append(asks.NOTE["asked" if runs else "asked, not running"])
+    else:
+        looked = record["looked"]
+        after = _next_look(record, now)
+        if record["note"] is None and looked is None:
+            says.append(asks.NOTE["purpose"])
+            says.append(asks.NOTE["first"].format(day=asks.long_day(after)) if after
+                        else asks.NOTE["first, now"])
+        elif looked and (record["note"] is None or looked > record["note"]["at"]):
+            says.append(asks.NOTE["looked"].format(day=_local_day(looked)))
+    return {"on": on, "title": asks.NOTE["title"], "says": says,
+            "canAsk": on and not record["asked"] and not _gave_up(state, now),
+            "note": _shown_note(record, data, on) if record["note"] else None}
+
+
+def _shown_note(record, data, on) -> dict:
+    note = record["note"]
+    lines = asks.week_lines(note["figures"])
+    if not note["suggestions"]:
+        lines.append(asks.NOTE["none usable" if note["signs"] else "quiet"])
+    groups: dict = {}
+    for n, one in enumerate(_in_view(note), 1):
+        act = _standing(one, record, data)
+        line = asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"])
+        project = one["about"] == "project"
+        settled = None
+        if act is not None:
+            settled = (asks.NOTE["added"].format(item=act["item"]) if act["act"] == "added"
+                       else asks.NOTE["dismissed"].format(n=2 * max(1, act["count"])))
+        groups.setdefault(asks.NOTE["project" if project else "factory"], []).append({
+            "n": n, "sign": one["key"], "keeps": one["keeps"], "do": one["do"],
+            "line": line, "settled": settled,
+            "asItem": asks.NOTE["as item"].format(name=one["name"]) if "name" in one else None,
+            "description": one.get("description"),
+            "item": act["item"] if act is not None and act["act"] == "added" else None,
+            "canAdd": on and act is None and "name" in one,
+            "canDismiss": on and act is None,
+            "copy": None if "name" in one else asks.NOTE["copy"].format(
+                keeps=one["keeps"], do=one["do"], line=line, day=_local_day(note["at"]))})
+    return {"at": note["at"], "lines": lines,
+            "written": asks.NOTE["written"].format(
+                day=_local_day(note["at"]), start=_local_day(note["from"]),
+                end=_local_day(note["to"])),
+            "groups": [{"title": title, "suggestions": found} for title, found in groups.items()]}
+
+
+# ----------------------------------------------------- what the operator does ----
+#
+# Each is called inside core.write_lock, which the caller takes once, and
+# returns {"summary", "line" (of the backlog's commit, or None), "events"}.
+
+def _acting(backlog_path, cfg) -> dict:
+    if not store.note_on(cfg):
+        raise core.BacklogError(asks.NOTE["off"])
+    return _open(backlog_path)
+
+
+def ask(backlog_path, cfg, state, now) -> dict:
+    """"Write one now": the next tick that may run a model writes it. Asking
+    twice is asking once."""
+    record = _acting(backlog_path, cfg)
+    found = []
+    if not record["asked"]:
+        record["asked"] = store.iso(now)
+        _save(backlog_path, record)
+        found = [["note-asked", {}]]
+    return {"summary": asks.NOTE["gave-up" if _gave_up(state, now) else "asked for"],
+            "line": None, "events": found}
+
+
+def _chosen(record, key, note_at):
+    """The suggestion about the sign `key` in the note the operator saw."""
+    note = record["note"]
+    if note is None or note["at"] != note_at:
+        raise _changed()
+    for one in note["suggestions"]:
+        if one["key"] == key:
+            return one
+    raise core.BacklogError(asks.NOTE["no such"])
+
+
+def numbered(backlog_path, number, note_at) -> str:
+    """The sign of suggestion `number` as `factory note` printed the note
+    written at `note_at`."""
+    record, _ = load(backlog_path)
+    if record["note"] is None or record["note"]["at"] != note_at:
+        raise _changed()
+    found = _in_view(record["note"])
+    if not 1 <= number <= len(found):
+        raise core.BacklogError(asks.NOTE["no such"])
+    return found[number - 1]["key"]
+
+
+def _changed():
+    import factory_intake as intake         # here: it imports factory_stages
+    return intake.Changed(asks.NOTE["changed"])
+
+
+def add(backlog_path, cfg, key, note_at, now) -> dict:
+    """"Add to backlog": the suggestion as a new item, once. The act is
+    written before the backlog, with the item's id and createdAt, and counts
+    only while the backlog holds that very item: a crash between the two
+    leaves an act that means nothing, and a second press, whatever the first
+    one got to, never adds a second item."""
+    record = _acting(backlog_path, cfg)
+    one = _chosen(record, key, note_at)
+    data = core.load(backlog_path)
+    act = _standing(one, record, data)
+    if act is not None and act["act"] == "added":
+        return {"summary": asks.NOTE["added"].format(item=act["item"]), "item": act["item"],
+                "line": None, "events": []}
+    if "name" not in one:
+        raise core.BacklogError(asks.NOTE["not addable"])
+    line = asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"])
+    origin = asks.NOTE["origin"].format(day=_local_day(note_at), line=line)
+    item = core.add_item(data, name=one["name"], _now=store.iso(now),
+                         description=f"{one['description']}\n\n{origin}")
+    before = record["acts"].get(key)
+    record["acts"][key] = {"act": "added", "at": store.iso(now), "note": note_at,
+                           "count": one["count"], "item": item["id"],
+                           "createdAt": item["createdAt"]}
+    _save(backlog_path, record)
+    try:
+        core.save(backlog_path, data)
+    except Exception:
+        record["acts"].pop(key)
+        if before is not None:
+            record["acts"][key] = before
+        _save(backlog_path, record)
+        raise
+    return {"summary": asks.NOTE["added"].format(item=item["id"]), "item": item["id"],
+            "line": f"{item['id']}: added from the weekly note",
+            "events": [["note-added", {"item": item["id"], "sign": one["kind"],
+                                       "count": one["count"]}]]}
+
+
+def dismiss(backlog_path, cfg, key, note_at, now) -> dict:
+    """"Not worth it": the sign is not raised again until a period holds at
+    least twice as many cases."""
+    record = _acting(backlog_path, cfg)
+    one = _chosen(record, key, note_at)
+    act = _standing(one, record, core.load(backlog_path))
+    if act is not None and act["act"] == "added":
+        raise core.BacklogError(asks.NOTE["is an item"].format(item=act["item"]))
+    found = []
+    if act is None:
+        record["acts"][key] = {"act": "dismissed", "at": store.iso(now), "note": note_at,
+                               "count": one["count"]}
+        _save(backlog_path, record)
+        found = [["note-dismissed", {"sign": one["kind"], "count": one["count"]}]]
+    return {"summary": asks.NOTE["dismissed"].format(n=2 * max(1, one["count"])),
+            "line": None, "events": found}

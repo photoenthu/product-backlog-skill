@@ -56,6 +56,7 @@ import factory_asks as asks
 import factory_decisions as decisions
 import factory_events as events
 import factory_mock
+import factory_note
 import factory_stages as stages
 import factory_store as store
 import factory_windows as windows
@@ -1112,13 +1113,14 @@ def _decision_key(item_id, decision_id) -> str:
 
 
 def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=None,
-         has_page=None) -> list:
+         has_page=None, note_at=None) -> list:
     """The actions that make what was said (state["notified"]) match what
     should have been said. Pure: no clock but `now`, no disk but what
     `has_page` reads, no network.
     `project` is the folder name, `key` the project key (for the buttons),
     `events` the last 24 hours of events (for the digest), `has_page` whether
-    an item's mock page is on this computer (alerts).
+    an item's mock page is on this computer (alerts), `note_at` when the
+    weekly note that is there was written, or None (factory_note).
 
     Every action has "do", "key" and "kind". "send" carries "text" and
     "buttons" (with "digest" for a decision, "day" for the digest); "edit"
@@ -1139,14 +1141,16 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     has an answer of another time (changed) is edited again. A send
     Telegram refused (notified["refused"]) is tried last. An alert is sent once and
     forgotten when its condition ends (a drawing's when the drawing is gone:
-    _drawings_there); the digest once per local day. In a
+    _drawings_there); the digest once per local day. That a weekly note is
+    ready is an alert too, "note:<at>": once for each note, the same sentence
+    at either detail and nothing of the note, and only while it is on. In a
     quiet window nothing is sent or edited, and each key first seen there is
     held back (not a key already pending before it, notified["pending"]);
-    when it ends, each decision still open, each drawing that still waits
-    and each operator hold still in force is sent, while a parked item, a
-    failed commit, a pull request that is yours or a failing merge step held
-    back is marked as said: the next digest names each of them while it
-    stands. Order: what changes only the record, then edits and forgets,
+    when it ends, each decision still open, each drawing that still waits,
+    the weekly note and each operator hold still in force is sent, while a
+    parked item, a failed commit, a pull request that is yours or a failing
+    merge step held back is marked as said: the next digest names each of
+    them while it stands. Order: what changes only the record, then edits and forgets,
     decisions, alerts, the digest."""
     notified = clean_notified((state or {}).get("notified"))
     notify = cfg.get("notify") or {}
@@ -1221,6 +1225,11 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
     like = status_like(data, cfg, state, project)
     current_alerts = alerts(like, notified["alerts"], has_page)
     standing = {*current_alerts, *_drawings_there(like)}
+    if note_at is not None:
+        standing.add(f"note:{note_at}")         # said once, also when switched off and on again
+        if store.note_on(cfg):
+            current_alerts[f"note:{note_at}"] = _prefixed(plain(project, PROJECT_MAX),
+                                                          asks.NOTE["ready"])
     for name in sorted(notified["alerts"]):
         if name not in standing:
             book.append({"do": "forget", "key": name, "kind": "alert", "text": None})
@@ -1445,7 +1454,8 @@ def send_step(backlog_path, cfg: dict, state: dict, now, client=None, sleep=None
             found = []
     actions = plan(data, cfg, state, now, project=project, key=store.project_key(path),
                    events=found,
-                   has_page=lambda item: factory_mock.read(path, item) is not None)
+                   has_page=lambda item: factory_mock.read(path, item) is not None,
+                   note_at=(factory_note.load(path)[0]["note"] or {}).get("at"))
     if quiet(cfg, now) is None:
         # What is waiting to go out, so quiet hours that begin before it does
         # do not take it for something new.
