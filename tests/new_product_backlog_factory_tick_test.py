@@ -1064,6 +1064,58 @@ class HandlerFailureTest(Project):
         self.assertEqual(self.factory_of(self.a)["lastError"],
                          "the drawing is too large. A smaller one would fit.")
 
+    def test_a_handler_may_take_its_item_back_in_place_of_parking_it(self):
+        def back(item, now):
+            return {"stage": "decide", "factory": {"concern": "could not"},
+                    "event": ["went-back", {"round": 1}]}
+
+        stages = {"groom": dict(raising(next="bad field"), gaveUp=back)}
+        self.tick(self.writes(), stages=stages)
+        self.assertEqual(self.factory_of(self.a)["stage"], "groom")     # one attempt is left
+        self.tick(self.writes(), stages=stages, now=NOW + timedelta(minutes=10))
+        state = self.factory_of(self.a)
+        self.assertEqual((state["stage"], state["concern"], state["attempts"]),
+                         ("decide", "could not", {"groom": 2}))
+        self.assertNotIn("lastError", state)
+        self.assertNotIn("parkedReason", state)
+        found = [e for e in reversed(events.recent(self.path, 5))
+                 if e["type"] in ("stage-failed", "stage-advanced", "went-back", "item-parked")]
+        self.assertEqual([(e["type"], e["item"], e.get("to")) for e in found[-3:]],
+                         [("stage-failed", self.a, None), ("stage-advanced", self.a, "decide"),
+                          ("went-back", self.a, None)])
+        self.assertEqual((found[-3]["attempts"], found[-2]["stage"]), (2, "groom"))
+
+    def test_an_answer_that_cannot_be_applied_parks_the_item_as_ever(self):
+        def raises(item, now):
+            raise ValueError("no")
+
+        for words, answer in (
+                ("none", lambda item, now: None), ("raises", raises),
+                ("its own stage", lambda item, now: "groom"),
+                ("an unknown stage", lambda item, now: "nowhere"),
+                ("a park", lambda item, now: {"park": "why"}),
+                ("an edit", lambda item, now: {"stage": "decide", "edits": {"name": "x"}}),
+                ("a row core refuses", lambda item, now: {
+                    "stage": "decide", "factory": {"concern": "x" * 5000}})):
+            with self.subTest(words=words):
+                data = core.load(self.path)
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "t",
+                                                "attempts": {"groom": 1}})
+                core.save(self.path, data)
+                factory._item_failed(self.path, store.load_config(self.path), "groom", self.a,
+                                     "broken", NOW)       # no handler is given: a tick that died
+                self.assertEqual(self.factory_of(self.a)["stage"], "parked")
+                core.set_factory(data, self.a, {"stage": "groom", "stageSince": "t",
+                                                "attempts": {"groom": 1}})
+                core.save(self.path, data)
+                with mock.patch.dict(factory.STAGES, {"groom": {"gaveUp": answer}}):
+                    factory._item_failed(self.path, store.load_config(self.path), "groom", self.a,
+                                         "broken", NOW)
+                state = self.factory_of(self.a)
+                self.assertEqual((state["stage"], state["parkedReason"]),
+                                 ("parked", "groom failed 2 times: broken"))
+                self.assertEqual(core.get_item(core.load(self.path), self.a)["name"], "A")
+
     def test_attempts_of_a_wrong_shape_count_as_none(self):
         now = NOW
         for odd in (3.5, 5, "x", None, [1], {"groom": "2", "build": True}):

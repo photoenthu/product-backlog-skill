@@ -27,6 +27,7 @@ import factory_stages as stages     # first: it loads this module at its end
 import core
 import factory_asks as asks
 import factory_decisions as decisions
+import factory_mock
 import factory_store as store
 import factory_triage as triage
 import prioritize
@@ -63,16 +64,30 @@ def drawing_waits(obj) -> bool:
     return drawing(obj) is not None and approved(obj) is None
 
 
+def mock_of(obj) -> dict:
+    """The facts of the drawing's mock page (wireframe.mock), or {}."""
+    found = (drawing(obj) or {}).get("mock")
+    return found if isinstance(found, dict) else {}
+
+
+def mock_asked(obj) -> bool:
+    """Whether the row's drawing waits for a mock page: the stage's next run
+    then makes that page and not a drawing."""
+    return mock_of(obj).get("state") == "asked"
+
+
 def state(obj) -> str:
     """What the operator can do with the row's drawing: "" without one;
-    "approved"; "elsewhere" when nobody approved it and the item is not at
-    decide; at decide "review" or "open" while a suggestion or a question
-    comes first, else "waits": it can be approved or sent back. Never
-    raises."""
+    "approved"; "mock" while the item waits for a mock page of it; "elsewhere"
+    when nobody approved it and the item is not at decide; at decide "review"
+    or "open" while a suggestion or a question comes first, else "waits": it
+    can be approved or sent back. Never raises."""
     if drawing(obj) is None:
         return ""
     if approved(obj) is not None:
         return "approved"
+    if obj.get("stage") == "wireframe" and mock_asked(obj):
+        return "mock"
     if obj.get("stage") != "decide":
         return "elsewhere"
     if obj.get("review"):
@@ -107,6 +122,20 @@ def unapproved(record: dict) -> dict:
     """The record without its approval: the drawing and every note (`asked`
     and `later`) stay, for the next run."""
     return {key: value for key, value in record.items() if key != "approved"}
+
+
+def redrawn(record: dict) -> dict:
+    """The record of a drawing that is to be made again: no approval, and no
+    mock page, which belongs to this drawing and not to the next."""
+    return {key: value for key, value in unapproved(record).items() if key != "mock"}
+
+
+def unasked(record: dict) -> dict:
+    """The record without a mock page that was not made: a request, or the
+    news that it failed. One that was made stays with its drawing."""
+    if mock_of({"wireframe": record}).get("state") == "made":
+        return record
+    return {key: value for key, value in record.items() if key != "mock"}
 
 
 def _notes(record, key) -> list:
@@ -176,11 +205,14 @@ def where(stage, cfg) -> str:
     return "it waits for a drawing, and drawings are switched off (stages.wireframe.mode)"
 
 
-def paused_text(item_id, path="<path>") -> str:
-    """The sentence on an item that waits for a drawing nobody makes, because
-    drawings are switched off, with the way on. `path` is the backlog's as it
-    is typed: the command line gives its own, the tab shows "<path>"."""
+def paused_text(item_id, path="<path>", mock=False) -> str:
+    """The sentence on an item that waits for a drawing, or with `mock` for a
+    mock page, that nobody makes because drawings are switched off, with the
+    way on. `path` is the backlog's as it is typed: the command line gives
+    its own, the tab shows "<path>"."""
     shown = store.one_line(item_id if isinstance(item_id, str) else str(item_id), 1000)
+    if mock:
+        return asks.MOCK_PAUSED.format(item=shown, path=path, typed=shlex.quote(shown))
     return (f"{shown} waits for a drawing, but drawings are switched off "
             "(stages.wireframe.mode); switch them on, or go on without one: "
             f"factory set-stage {path} {shlex.quote(shown)} build")
@@ -222,6 +254,10 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
         raise core.BacklogError(f"{item_id} has no drawing")
     if found == "approved":
         raise core.BacklogError(f"the drawing of {item_id} was approved already")
+    if found == "mock":
+        shown = store.one_line(str(item_id), 1000)
+        raise core.BacklogError(asks.MOCK_REFUSED["waits"].format(item=shown,
+                                                                  typed=shlex.quote(shown)))
     if found == "elsewhere":
         raise core.BacklogError(f"{item_id} is at {at}: a drawing is approved or changed only "
                                 "while the item waits for you")
@@ -260,7 +296,7 @@ def approve(backlog_path, item_id, now, via, since=None) -> dict:
     Returns {item, stage, summary, line, events}."""
     from factory import _entered            # here: factory.py imports this module
     path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
-    record = {key: value for key, value in obj["wireframe"].items() if key != "later"}
+    record = {key: value for key, value in unasked(obj["wireframe"]).items() if key != "later"}
     record["approved"] = {"at": store.iso(now), "via": via}
     obj = _entered(obj, "build", {"wireframe": record}, now)
     return _saved(path, data, item, obj, now, "the drawing is approved, now at build",
@@ -275,7 +311,7 @@ def ask_change(backlog_path, item_id, text, now, via, since=None) -> dict:
     from factory import _entered            # here: factory.py imports this module
     text = stages.operator_line("note", text, core.DRAWING_NOTE_MAX)
     path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
-    record = unapproved(obj["wireframe"])
+    record = redrawn(obj["wireframe"])
     record["asked"] = (_notes(record, "asked")
                        + [{"at": store.iso(now), "text": text, "via": via}]
                        )[-core.DRAWING_NOTES_MAX:]
@@ -284,6 +320,26 @@ def ask_change(backlog_path, item_id, text, now, via, since=None) -> dict:
              else where("wireframe", cfg))
     return _saved(path, data, item, obj, now, f"changes asked for, {after}",
                   "wireframe-change-asked")
+
+
+def ask_mock(backlog_path, item_id, now, via, since=None) -> dict:
+    """The operator asks to see a mock page of the drawing that waits. The
+    item goes to `wireframe` with the drawing as it is, and comes back to
+    decide when the page is made or could not be made: nothing is approved
+    and nothing about the drawing changes. Refused, with nothing moved, while
+    drawings are switched off (nobody would make it) and while there is a
+    page to open. Returns as approve does."""
+    from factory import _entered            # here: factory.py imports this module
+    path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
+    if not store.drawings_on(cfg):
+        raise core.BacklogError(asks.MOCK_REFUSED["off"])
+    if factory_mock.kept(path, item):
+        raise core.BacklogError(asks.MOCK_REFUSED["there"].format(item=item_id))
+    record = dict(obj["wireframe"], mock={"state": "asked", "at": store.iso(now)})
+    obj = _entered(obj, "wireframe", {"wireframe": record}, now)
+    return _saved(path, data, item, obj, now,
+                  "a mock page is asked for, the drawing comes back to you with it",
+                  "wireframe-mock-asked")
 
 
 # ---- the run
@@ -415,17 +471,114 @@ def wireframe_next(item, result, ctx) -> dict:
                                           "screens": len(record["screens"])}]}
 
 
+# ---- the mock page
+
+MOCK_SCHEMA = {"type": "object", "required": ["page"], "properties": {"page": {"type": "string"}}}
+"""No limit and no additionalProperties: the CLI enforces what a schema says
+and the run can then end with no result. factory_mock.checked holds the page
+to its size."""
+MOCK_CHANGED = "the item changed while this run was going, so its result was not used"
+
+
+def mock_input(item, cfg, data, backlog_path) -> dict:
+    """What the run that makes a mock page reads, as input.json: the item, the
+    answers and assumptions, the drawing it shows, the profile path (None
+    when missing), and on a retry the previous problem."""
+    obj = item.get("factory") or {}
+    profile = stages.project_root(backlog_path) / stages.PROFILE
+    return dict({
+        "item": triage.groomed_item(item),
+        **decisions.given(obj),
+        "drawing": _fields(drawing(obj) or {}),
+        "profilePath": str(profile) if profile.is_file() else None,
+    }, **stages.previous_problem(item))
+
+
+def mock_prompt() -> str:
+    """The prompt with the lists the check goes by, so the two cannot differ."""
+    text = stages.prompt("mock")
+    for mark, words in (
+            ("{elements}", sorted(factory_mock.ELEMENTS)),
+            ("{shapes}", sorted(factory_mock.SHAPES)),
+            ("{inputs}", sorted(factory_mock.INPUT_TYPES)),
+            ("{rules}", [f"@{name}" for name in factory_mock.AT_RULES]),
+            ("{functions}", sorted(factory_mock.FUNCTIONS - {"url", *factory_mock.AT_RULES}))):
+        text = text.replace(mark, ", ".join(f"`{word}`" for word in words))
+    return text.replace("{bytes}", f"{factory_mock.PAGE_MAX:,}")
+
+
+def mock_validate(result, ctx) -> list:
+    """Problems with the page, none of which repeats it. One without any is
+    written again by the check and kept in the run's own folder: here and not
+    in next, which runs while the editor waits on the lock."""
+    page, problems = factory_mock.checked(result.get("page") if isinstance(result, dict) else None)
+    if problems:
+        return ["the mock page was not used: " + problem for problem in problems]
+    factory_mock.keep(ctx["backlog_path"], ctx["run"], page)
+    return []
+
+
+def _mocked(record, now, **facts) -> dict:
+    """The drawing as it was, with what became of its mock page."""
+    return {"wireframe": dict(copy.deepcopy(record), mock=dict(facts, at=store.iso(now)))}
+
+
+def mock_next(item, ctx) -> dict:
+    """The item back at decide with its drawing as it was, and which run made
+    the page. Nothing here approves anything."""
+    record = drawing(item.get("factory"))
+    return {"stage": "decide",
+            "factory": _mocked(record, ctx["now"], state="made", run=ctx["run"]),
+            "event": ["wireframe-mock-made", {"run": ctx["run"], "round": record.get("round")}]}
+
+
+def _gave_up(item, now):
+    """A mock page that could not be made costs nothing: the item goes back to
+    decide with its drawing, and the card says so. None for a drawing that
+    could not be made: that item is parked."""
+    obj = item.get("factory")
+    if not mock_asked(obj):
+        return None
+    record = drawing(obj)
+    return {"stage": "decide", "factory": _mocked(record, now, state="failed"),
+            "event": ["wireframe-mock-failed", {"round": record.get("round")}]}
+
+
+# ---- the stage: one entry for both runs. The row says which one it is.
+
+def _input(item, cfg, data, ctx) -> dict:
+    make = mock_input if mock_asked(item.get("factory")) else wireframe_input
+    return make(item, cfg, data, ctx["backlog_path"])
+
+
 def _spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.voiced("wireframe").replace("{input}",
-                                              str(Path(result_path).parent / "input.json"))
-    return stages.stage_spec(cfg, "wireframe", text, jsonSchema=WIREFRAME_SCHEMA)
+    text, schema = ((mock_prompt(), MOCK_SCHEMA) if mock_asked(item.get("factory"))
+                    else (stages.voiced("wireframe"), WIREFRAME_SCHEMA))
+    text = text.replace("{input}", str(Path(result_path).parent / "input.json"))
+    return stages.stage_spec(cfg, "wireframe", text, jsonSchema=schema)
+
+
+def _validate(result, item, ctx) -> list:
+    """`item` is the row the run was started for."""
+    return (mock_validate(result, ctx) if mock_asked(item.get("factory"))
+            else wireframe_validate(result, item, ctx["root"]))
+
+
+def _next(item, result, ctx) -> dict:
+    """`item` is the row as it is now. A result of the other kind means that
+    the operator took the item away and asked for something else meanwhile."""
+    asked = mock_asked(item.get("factory"))
+    if asked != ("page" in result):
+        raise core.BacklogError(MOCK_CHANGED)
+    return mock_next(item, ctx) if asked else wireframe_next(item, result, ctx)
 
 
 stages.STAGES["wireframe"] = {
     "context": True,
-    "input": lambda item, cfg, data, ctx: wireframe_input(item, cfg, data, ctx["backlog_path"]),
+    "input": _input,
     "spec": _spec,
     "result": "structured",
-    "validate": lambda result, item, ctx: wireframe_validate(result, item, ctx["root"]),
-    "next": wireframe_next,
+    "validate": _validate,
+    "next": _next,
+    "gaveUp": _gave_up,
 }

@@ -10,7 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -25,10 +25,14 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_intake as intake  # noqa: E402
+import factory_decisions as decisions  # noqa: E402
 import factory_git  # noqa: E402
 import factory_machine as machine  # noqa: E402
+import factory_mock  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import factory_asks as asks  # noqa: E402
+import factory_events as events  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
 
@@ -635,6 +639,301 @@ class ActionTest(Project):
         self.refused("is not in the factory")
 
 
+PAGE = "<!doctype html><html><body><h1>Reset your password</h1></body></html>"
+ASKED = {"state": "asked", "at": "2026-12-26T09:00:00Z"}
+MADE = {"state": "made", "at": "2026-12-26T09:10:00Z", "run": "20261226T091000Z-wireframe-BL-001"}
+FAILED = {"state": "failed", "at": "2026-12-26T09:10:00Z"}
+
+
+def with_mock(record, **over):
+    return dict(copy.deepcopy(record), mock=dict(over))
+
+
+class MockRulesTest(unittest.TestCase):
+    """What a mock page changes about where an item is and what is asked: only
+    that it waits at `wireframe` while the page is made."""
+
+    def test_the_state_of_a_drawing_with_a_mock_page(self):
+        for state, stage, record in (
+                ("mock", "wireframe", with_mock(WIREFRAME, **ASKED)),
+                ("elsewhere", "wireframe", with_mock(WIREFRAME, **MADE)),
+                ("elsewhere", "wireframe", with_mock(WIREFRAME, **FAILED)),
+                ("elsewhere", "build", with_mock(WIREFRAME, **ASKED)),
+                ("waits", "decide", with_mock(WIREFRAME, **MADE)),
+                ("waits", "decide", with_mock(WIREFRAME, **FAILED)),
+                ("approved", "build", with_mock(APPROVED, **MADE)),
+                ("elsewhere", "wireframe", dict(WIREFRAME, mock=5))):
+            with self.subTest(state=state, stage=stage, mock=record["mock"]):
+                self.assertEqual(wireframe.state(factory_object(stage=stage, wireframe=record)),
+                                 state)
+
+    def test_nothing_about_a_mock_page_lets_an_item_go_on(self):
+        on = config(wireframe="on")
+        for facts in (ASKED, MADE, FAILED):
+            with self.subTest(state=facts["state"]):
+                obj = factory_object(wireframe=with_mock(WIREFRAME, **facts), confirmedAt="t",
+                                     questions={"screenedAt": "2026-12-25T10:00:00Z"})
+                self.assertTrue(wireframe.drawing_waits(obj))
+                self.assertIsNone(wireframe.approved(obj))
+                self.assertEqual(wireframe.target(obj, on), "wireframe")
+                for mode in ("report", "on"):
+                    self.assertFalse(decisions.ready_to_leave(obj, mode))
+        # What the build and the review are given is the drawing alone.
+        self.assertEqual(wireframe.approved(factory_object(wireframe=with_mock(APPROVED, **MADE))),
+                         DRAWING)
+
+    def test_what_a_record_keeps_of_it(self):
+        for facts, unasked in ((ASKED, False), (MADE, True), (FAILED, False)):
+            record = with_mock(APPROVED, **facts)
+            with self.subTest(state=facts["state"]):
+                self.assertEqual(wireframe.redrawn(record), WIREFRAME)
+                self.assertEqual("mock" in wireframe.unasked(record), unasked)
+                self.assertEqual(wireframe.unapproved(record), with_mock(WIREFRAME, **facts))
+        self.assertEqual(wireframe.unasked(APPROVED), APPROVED)
+        for odd in (None, 5, {}, {"wireframe": 5}, {"wireframe": {"mock": [1]}}):
+            self.assertEqual(wireframe.mock_of(odd), {})
+            self.assertIs(wireframe.mock_asked(odd), False)
+
+    def test_an_item_put_somewhere_by_hand_keeps_only_a_page_that_was_made(self):
+        now = ActionTest.AT
+        for stage in ("groom", "decide", "wireframe", "build"):
+            for facts, stays in ((ASKED, False), (MADE, True), (FAILED, False)):
+                with self.subTest(stage=stage, state=facts["state"]):
+                    after = factory._staged(factory_object(
+                        stage="wireframe", wireframe=with_mock(WIREFRAME, **facts)), stage, now)
+                    self.assertEqual("mock" in after["wireframe"], stays)
+                    self.assertFalse(wireframe.mock_asked(after))    # so it is drawn, not mocked
+
+
+class MockTest(Project):
+    """Asking for a mock page, the run that makes it, and what becomes of the
+    drawing. The runs are fakes."""
+    # ActionTest's fixtures, without running its tests again.
+    AT, SINCE = ActionTest.AT, ActionTest.SINCE
+    put, obj, act = ActionTest.put, ActionTest.obj, ActionTest.act
+    approve, change, refused = ActionTest.approve, ActionTest.change, ActionTest.refused
+
+    def setUp(self):
+        super().setUp()
+        self.mode("on")
+        self.specs = []
+
+    def mode(self, mode):
+        cfg = store.load_config(self.path)
+        cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
+        cfg["stages"]["wireframe"]["mode"] = mode
+        store.save_config(self.path, cfg)
+
+    def ask(self, via="tab", **kw):
+        return self.act(wireframe.ask_mock, self.AT, via, **kw)
+
+    def item(self):
+        return core.get_item(core.load(self.path), self.a)
+
+    def tick(self, structured, minutes=10, during=None):
+        def runner(spec, **kw):
+            self.specs.append(spec)
+            if during:
+                during()
+            return good(structured)
+        return factory.tick(self.path, runner=runner, jobs={},
+                            now=self.AT + timedelta(minutes=minutes))
+
+    def test_asking_moves_the_item_and_leaves_the_drawing_as_it_is(self):
+        self.put(confirmedAt="t")
+        result = self.ask(since=self.SINCE)
+        obj = self.obj()
+        self.assertEqual((obj["stage"], obj["stageSince"]), ("wireframe", "2026-12-25T13:00:00Z"))
+        self.assertEqual(obj["wireframe"], with_mock(WIREFRAME, state="asked",
+                                                     at="2026-12-25T13:00:00Z"))
+        self.assertEqual(result, {
+            "item": self.a, "stage": "wireframe",
+            "summary": "a mock page is asked for, the drawing comes back to you with it",
+            "line": f"factory: {self.a} a mock page is asked for, the drawing comes back to you "
+                    "with it",
+            "events": [["wireframe-mock-asked", {"item": self.a, "round": 1}],
+                       ["stage-advanced", {"item": self.a, "stage": "decide",
+                                           "to": "wireframe"}]]})
+        self.assertEqual(core.load(self.path)["schemaVersion"], core.MOCK_SCHEMA_VERSION)
+
+    def test_with_drawings_off_it_is_refused_and_nothing_moves(self):
+        self.mode("off")
+        self.put()
+        before = self.path.read_bytes()
+        with self.assertRaises(core.BacklogError) as caught:
+            self.ask()
+        self.assertEqual(str(caught.exception),
+                         "drawings are switched off in this project (stages.wireframe.mode), so "
+                         "nobody would make a mock page: nothing was changed")
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_what_rules_out_an_answer_rules_out_a_mock_page(self):
+        for words, error, over, kw in (
+                ("has an open question: answer it first", core.BacklogError,
+                 {"decisions": [OPEN]}, {}),
+                ("has a suggestion that waits for you", core.BacklogError,
+                 {"review": {"since": self.SINCE, "reasons": ["triage-report"]}}, {}),
+                ("has no drawing", core.BacklogError, {"wireframe": None}, {}),
+                ("was approved already", core.BacklogError,
+                 {"wireframe": APPROVED, "stage": "build"}, {}),
+                ("changed since you looked", intake.Changed, {},
+                 {"since": "2026-12-25T09:00:00Z"})):
+            with self.subTest(words=words):
+                self.put(**over)
+                before = self.path.read_bytes()
+                with self.assertRaises(error) as caught:
+                    self.ask(**kw)
+                self.assertIn(words, str(caught.exception))
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_while_it_is_made_the_drawing_is_not_answered(self):
+        self.put()
+        self.ask()
+        self.refused(f"{self.a} is waiting for its mock page: answer the drawing when that is "
+                     "done, or take it back without one: factory set-stage <path> "
+                     f"{self.a} decide")
+        factory.set_stage(self.path, self.a, "decide", now=self.AT)       # the way back
+        self.assertEqual(self.obj()["wireframe"], WIREFRAME)
+        self.assertEqual(wireframe.state(self.obj()), "waits")
+
+    def test_the_run_reads_the_drawing_and_may_only_read(self):
+        self.put(decisions=[ANSWERED], lastError="the run timed out")
+        self.ask()
+        self.tick({"page": PAGE})
+        [spec] = self.specs
+        self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
+                         ("Read,Grep,Glob", True, "opus"))
+        self.assertEqual(spec["jsonSchema"], wireframe.MOCK_SCHEMA)
+        self.assertIn("# Make a mock page of one drawing", spec["prompt"])
+        given = json.loads((Path(spec["resultPath"]).parent / "input.json").read_text())
+        self.assertEqual(sorted(given), ["assumptions", "decisions", "drawing", "item",
+                                         "profilePath"])
+        self.assertEqual(given["drawing"], DRAWING)
+
+    def test_the_page_is_kept_and_the_item_is_back_as_it_was(self):
+        self.put(confirmedAt="t")
+        before = self.obj()
+        self.ask()
+        self.assertEqual(self.tick({"page": PAGE})["result"], "ok")
+        obj = self.obj()
+        run = f"20261225T131000Z-wireframe-{self.a}"
+        self.assertEqual(obj["wireframe"], with_mock(
+            WIREFRAME, state="made", at="2026-12-25T13:10:00Z", run=run))
+        self.assertEqual((obj["stage"], obj["confirmedAt"]), ("decide", before["confirmedAt"]))
+        self.assertTrue(wireframe.drawing_waits(obj))
+        self.assertEqual(factory_mock.read(self.path, self.item()), factory_mock.checked(PAGE)[0])
+        # No part of the page is on the row or in an event.
+        for text in (self.path.read_text(), json.dumps(events.recent(self.path, 50))):
+            self.assertNotIn("<h1>", text)
+        made = [e for e in events.recent(self.path, 50) if e["type"] == "wireframe-mock-made"]
+        self.assertEqual([(e["item"], e["run"], e["round"]) for e in made], [(self.a, run, 1)])
+
+        # It is there, so it is opened and not made again. Gone, it can be asked for again.
+        with self.assertRaises(core.BacklogError) as caught:
+            self.ask()
+        self.assertEqual(str(caught.exception), f"{self.a} has a mock page of this drawing "
+                         "already: open it in the Decisions tab")
+        (store.runs_dir(self.path) / run / factory_mock.PAGE_FILE).unlink()
+        self.ask()
+        self.assertTrue(wireframe.mock_asked(self.obj()))
+
+    def test_a_page_that_cannot_be_made_costs_nothing(self):
+        self.put(confirmedAt="t")
+        self.ask()
+        bad = {"page": PAGE.replace("<h1>", "<script>1</script><h1>")}
+        self.assertEqual(self.tick(bad)["result"], "invalid-result")
+        obj = self.obj()
+        self.assertEqual((obj["stage"], obj["lastError"]),
+                         ("wireframe", "the mock page was not used: <script> is not allowed"))
+        self.tick(bad, minutes=20)
+        given = json.loads((Path(self.specs[1]["resultPath"]).parent / "input.json").read_text())
+        self.assertEqual(given["previousProblem"], obj["lastError"])
+        obj = self.obj()
+        self.assertEqual((obj["stage"], obj["wireframe"]), ("decide", with_mock(
+            WIREFRAME, state="failed", at="2026-12-25T13:20:00Z")))
+        self.assertNotIn("parkedReason", obj)
+        self.assertTrue(wireframe.drawing_waits(obj))
+        self.assertIn("wireframe-mock-failed", [e["type"] for e in events.recent(self.path, 50)])
+        # The operator can answer, or ask again with every attempt back.
+        self.ask()
+        self.assertEqual(self.obj()["attempts"]["wireframe"], 0)
+
+    def test_a_run_whose_tick_died_is_brought_back_too(self):
+        """_recover, and a suspect, settle a run without its handler."""
+        self.put()
+        self.ask()
+        cfg = dict(store.load_config(self.path), maxAttempts=1)
+        factory._item_failed(self.path, cfg, "wireframe", self.a, "interrupted", self.AT)
+        self.assertEqual((self.obj()["stage"], wireframe.mock_of(self.obj())["state"]),
+                         ("decide", "failed"))
+
+    def test_a_drawing_that_cannot_be_made_is_parked_as_ever(self):
+        self.put(stage="wireframe", wireframe=None)
+        cfg = dict(store.load_config(self.path), maxAttempts=1)
+        factory._item_failed(self.path, cfg, "wireframe", self.a, "interrupted", self.AT)
+        self.assertEqual(self.obj()["stage"], "parked")
+
+    def test_a_new_drawing_drops_the_page(self):
+        self.put(wireframe=with_mock(WIREFRAME, **MADE))
+        self.change()
+        self.assertNotIn("mock", self.obj()["wireframe"])
+        self.assertEqual(self.tick(DRAWING)["result"], "ok")
+        self.assertEqual((self.obj()["wireframe"]["round"], wireframe.mock_of(self.obj())),
+                         (2, {}))
+
+    def test_an_approval_keeps_a_page_that_was_made_and_nothing_else(self):
+        for facts, stays in ((MADE, True), (FAILED, False)):
+            with self.subTest(state=facts["state"]):
+                self.put(wireframe=with_mock(WIREFRAME, **facts))
+                self.approve()
+                self.assertEqual("mock" in self.obj()["wireframe"], stays)
+                self.assertEqual(wireframe.approved(self.obj()), DRAWING)
+
+    def test_a_result_for_a_request_that_is_gone_is_not_used(self):
+        """The operator took the item back and asked for something else while
+        the run was going."""
+        def back_and_change():
+            factory.set_stage(self.path, self.a, "decide", now=self.AT)
+            self.change()
+
+        def back_and_mock():
+            factory.set_stage(self.path, self.a, "decide", now=self.AT)
+            self.ask()
+
+        self.put()
+        self.ask()
+        self.tick({"page": PAGE}, during=back_and_change)
+        self.assertEqual((self.obj()["stage"], self.obj()["lastError"]),
+                         ("wireframe", wireframe.MOCK_CHANGED))
+        self.assertNotIn("mock", self.obj()["wireframe"])
+        self.put()
+        self.change()
+        self.tick(DRAWING, during=back_and_mock)
+        self.assertEqual((self.obj()["stage"], self.obj()["wireframe"]["round"]), ("wireframe", 1))
+        self.assertTrue(wireframe.mock_asked(self.obj()))
+
+    def test_a_result_without_a_page(self):
+        self.put()
+        self.ask()
+        for result in ({}, {"page": 5}, DRAWING):
+            with self.subTest(result=str(result)[:20]):
+                self.assertEqual(wireframe.mock_validate(result, {}),
+                                 ["the mock page was not used: it is empty"])
+
+    def test_the_words_an_operator_reads_hold_no_factory_word(self):
+        said = [*asks.MOCK_REFUSED.values(), asks.MOCK_PAUSED]
+        for text in said:
+            bare = text.replace("stages.wireframe.mode", "").replace("set-stage", "")
+            for word in asks.FACTORY_WORDS:
+                self.assertNotIn(word, bare.lower())
+
+    def test_an_item_that_waits_for_a_page_nobody_makes(self):
+        self.assertEqual(wireframe.paused_text("BL-012", "b.json", mock=True),
+                         "BL-012 waits for a mock page, but drawings are switched off "
+                         "(stages.wireframe.mode); switch them on, or go back to its drawing: "
+                         "factory set-stage b.json BL-012 decide")
+
+
 class StatusTest(Project):
     def put(self, **over):
         data = core.load(self.path)
@@ -777,6 +1076,36 @@ class PromptTest(unittest.TestCase):
                       "keep it where the notes do not", "empty", "loading",
                       "on a new screen leave it false"):
             self.assertIn(words, text)
+
+
+class MockPromptTest(unittest.TestCase):
+    def test_it_names_every_input_and_carries_the_lists(self):
+        text = wireframe.mock_prompt()
+        for name in ("drawing", "item", "decisions", "assumptions", "profilePath",
+                     "previousProblem", "page", "screens", "state", "reach", "areas", "parts",
+                     "states", "kind", "label", "does", "new", "beside", "file", "when"):
+            self.assertIn(f"`{name}`", text)
+        for listed in (factory_mock.ELEMENTS, factory_mock.SHAPES, factory_mock.INPUT_TYPES,
+                       [f"@{name}" for name in factory_mock.AT_RULES],
+                       factory_mock.FUNCTIONS - {"url", *factory_mock.AT_RULES}):
+            self.assertIn(", ".join(f"`{word}`" for word in sorted(listed)
+                                    if not word.startswith("@"))
+                          or "`@media`, `@supports`, `@keyframes`", text)
+        self.assertIn("at most 65,536 bytes", text)
+        self.assertNotRegex(text, r"\{(elements|shapes|inputs|rules|functions|bytes)\}")
+
+    def test_it_carries_the_data_sentence_and_what_matters(self):
+        text = " ".join(stages.prompt("mock").split())
+        for words in (DATA_SENTENCE, "the drawing stays what is agreed",
+                      "Add no part the drawing does not have",
+                      "Never copy a person's name, an address, a key or any other real data",
+                      "You can only read files. Change nothing."):
+            self.assertIn(words, text)
+
+    def test_the_schema_holds_no_limit(self):
+        self.assertEqual(wireframe.MOCK_SCHEMA, {
+            "type": "object", "required": ["page"],
+            "properties": {"page": {"type": "string"}}})
 
 
 if __name__ == "__main__":

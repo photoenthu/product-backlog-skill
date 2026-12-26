@@ -2080,13 +2080,15 @@ class DrawingBeforeBuildTest(Disk):
                                     "(stages.wireframe.mode)")):
             with self.subTest(mode=mode):
                 self.set_mode("report", mode)
-                a = self.put([answered], stage="build", triage=NEW_SCREEN, wireframe=APPROVED,
+                made = dict(APPROVED, mock={"state": "made", "at": RAISED, "run": "r"})
+                a = self.put([answered], stage="build", triage=NEW_SCREEN, wireframe=made,
                              confirmed=RAISED)
                 result = self.answer(a, option="b", precedent=False)
                 obj = self.obj(a)
                 self.assertEqual(result["summary"], f"Q1 answer changed, {words}")
                 self.assertEqual(obj["stage"], "wireframe")
-                self.assertEqual(obj["wireframe"], WIREFRAME)      # kept, without the approval
+                # The drawing is kept, without the approval and without its mock page.
+                self.assertEqual(obj["wireframe"], WIREFRAME)
                 self.assertEqual(self.moves()[-2:], [
                     ("stage-advanced", "build", "wireframe", None),
                     ("wireframe-dropped", None, None, "answer-changed")])

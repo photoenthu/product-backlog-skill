@@ -195,6 +195,11 @@ A handler is a dict of three callables and some optional keys:
               budget checks (it settles items under a hold or in a blackout
               window), but never while the factory is switched off or
               stopped.
+  "gaveUp":   optional, for a stage only. (item, now) -> None or what next
+              returns, with a stage. Asked when the item's last failed
+              attempt would park it: the item then goes to that stage with
+              those records, the failure is logged as any other, and
+              nothing is parked. None, a raise or a bad answer parks it.
   "prepare":  optional, for a stage only (never a job or the probe).
               (item, cfg, ctx) -> None, asked once per run after every
               admission check, inside the machine's run slot, before input
@@ -2138,11 +2143,20 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
             attempts[stage] = attempts.get(stage, 0) + 1
             state["attempts"] = attempts
             state["lastError"] = why
+            back = None
             if attempts[stage] >= cfg["maxAttempts"]:
-                state = _parked(state, stage, f"{stage} failed {attempts[stage]} times: {why}",
-                                now)
-            written = _fitted_failure(data, item_id, state, stage, now)
-            if written["stage"] == "parked":
+                back = _gave_up(work, data, item, state, now)
+                if back is None:
+                    state = _parked(state, stage,
+                                    f"{stage} failed {attempts[stage]} times: {why}", now)
+            if back is None:
+                written = _fitted_failure(data, item_id, state, stage, now)
+            if back is not None:
+                target, found = back
+                kind, extra = "stage-failed", {"attempts": attempts[stage], "error": why}
+                also = [("stage-advanced", {"stage": stage, "to": target})] + found
+                line = f"factory: {item_id} {named} failed, back at {asks.stage_name(target)}"
+            elif written["stage"] == "parked":
                 kind, extra = "item-parked", {"reason": written["parkedReason"]}
                 if written is not state:    # the row's text was replaced: the event keeps it
                     extra["error"] = store.one_line(why, EVENT_ERROR_MAX)
@@ -2152,6 +2166,29 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 line = f"factory: {item_id} {named} failed, will retry"
         core.save(path, data)
     return outcome, error, (kind, extra, line, also)
+
+
+def _gave_up(work, data, item, state, now):
+    """What a handler does with the last failed attempt of an item in place
+    of parking it, or None: then the item is parked as ever. The handler's
+    optional `gaveUp(item, now)` answers as its next does, with a stage, or
+    None. `data` is written only when the answer can be applied: whatever is
+    wrong with it, or raises, means parked. A run whose tick died is settled
+    without its handler (_recover, a suspect), so the registry is asked."""
+    handler = work.get("handler") or STAGES.get(work["stage"]) or {}
+    if "gaveUp" not in handler:
+        return None
+    try:                            # a copy: a handler is foreign code
+        answer = handler["gaveUp"](copy.deepcopy(item), now)
+        if answer is None:
+            return None
+        target, record, edits, found, park = _read_answer(answer, work["stage"], "gaveUp")
+        if edits or park is not None:
+            return None
+        core.set_factory(data, item["id"], _entered(state, target, record, now))
+    except Exception:               # refused by core, too: set_factory then wrote nothing
+        return None
+    return target, found
 
 
 # What a failed attempt writes when its own text does not fit the row's
@@ -2793,6 +2830,10 @@ def _staged(old: dict, stage: str, now) -> dict:
         # build that will not happen now. The drawing and the notes stay.
         if isinstance(state.get("wireframe"), dict):
             state["wireframe"] = factory_wireframe.unapproved(state["wireframe"])
+    # A mock page that was not made is asked for again or not at all: an item
+    # put at the drawing's stage by hand is drawn again.
+    if isinstance(state.get("wireframe"), dict):
+        state["wireframe"] = factory_wireframe.unasked(state["wireframe"])
     # So does a deadline: a default is applied only in the stay the screen
     # raised it in (decisions._takes_defaults), and with the deadline gone
     # Telegram, `factory decisions` and the tab all say the decision waits.

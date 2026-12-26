@@ -1310,6 +1310,16 @@ DRAWING_NOTES = {
     "approved": "You approved this drawing. The build follows it.",
     "closed": "This item is closed, so nothing is asked of you about its drawing.",
     "elsewhere": "Nobody approved this drawing, and nothing is asked of you about it now."}
+MOCK_REFUSED = {
+    "off": "drawings are switched off in this project (stages.wireframe.mode), so nobody would "
+           "make a mock page: nothing was changed",
+    "there": "{item} has a mock page of this drawing already: open it in the Decisions tab",
+    "waits": "{item} is waiting for its mock page: answer the drawing when that is done, or take "
+             "it back without one: factory set-stage <path> {typed} decide"}
+"""What is said to a request, or to an answer, that a mock page rules out."""
+MOCK_PAUSED = ("{item} waits for a mock page, but drawings are switched off "
+               "(stages.wireframe.mode); switch them on, or go back to its drawing: factory "
+               "set-stage {path} {typed} decide")
 DRAWING_HEADS = {
     "actions": "What happens", "cases": "When it is empty or something goes wrong",
     "why": "Why it looks like this", "considered": "What else was considered",

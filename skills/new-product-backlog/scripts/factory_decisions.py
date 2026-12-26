@@ -608,12 +608,12 @@ def _prepared(data, item, obj, cfg, now, answered=False) -> tuple:
     open, the move of an item ready to leave (to build, or to a drawing
     first: factory_wireframe.target), and the brief's sections of an item
     that moves on or is at build. `answered` says an answer or an assumption
-    changed: a drawing made before it no longer counts. Its approval goes,
-    and the item goes to `wireframe` for a new one: at once from build, and
-    at decide once nothing is open and no review waits. An item put at build
-    by hand without an approval stays there. Raises BacklogError when core
-    refuses the row. Returns (the copy, stage, moved: the stage it went to,
-    or None); the caller saves it once."""
+    changed: a drawing made before it no longer counts. Its approval and its
+    mock page go, and the item goes to `wireframe` for a new one: at once from
+    build, and at decide once nothing is open and no review waits. An item put
+    at build by hand without an approval stays there. Raises BacklogError when
+    core refuses the row. Returns (the copy, stage, moved: the stage it went
+    to, or None); the caller saves it once."""
     from factory import _entered            # here: factory.py imports this module
     import factory_wireframe                # here: it imports this module
     data, obj = copy.deepcopy(data), copy.deepcopy(obj)
@@ -622,7 +622,7 @@ def _prepared(data, item, obj, cfg, now, answered=False) -> tuple:
     moved = None
     if answered and factory_wireframe.drawing(obj) is not None:
         was = factory_wireframe.approved(obj) is not None
-        obj["wireframe"] = factory_wireframe.unapproved(obj["wireframe"])
+        obj["wireframe"] = factory_wireframe.redrawn(obj["wireframe"])
         if obj.get("stage") == "build":
             moved = "wireframe" if was else None
         elif not obj.get("review") and not open_ones(obj):
