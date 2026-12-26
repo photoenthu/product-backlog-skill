@@ -2235,7 +2235,8 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   (`fxUI.weekly`). A press disables the panel's own buttons and the tab is drawn again only on the
   answer; the line that says a success has `role="status"`, and the focus goes to it or to the
   panel's heading. `fxNoteView` is the pure half: every sentence, and which buttons a suggestion
-  has, is the server's. `.fx-ask` breaks a long word (`overflow-wrap: anywhere`), in a pull request's ask too.
+  has, is the server's. `.fx-ask` breaks a long word (`overflow-wrap: anywhere`), in a pull
+  request's ask and on a drawing's card too.
 - **Doctor's `stages` line says `weekly note off`**, not `note off`: `note` is that line's word for
   a remark. Telegram's alert has the key `note:<at>`: once per note, one fixed sentence, nothing of
   the note at either detail.

@@ -351,9 +351,10 @@ over all three.
 55. **A long word breaks inside its card, in a pull request's ask too.** It ran out of the card and
     was cut.
 56. **A press disables the panel's buttons, and the tab is drawn again only on the answer.** Drawing
-    all of it before the request was sent did the work twice and lost the place of the focus.
-57. **A success is announced to a screen reader, and the focus goes to its line or to the panel's
-    heading.** The button that was pressed is gone after the redraw.
+    all of it before the request was sent did the work twice.
+57. **A success is marked for screen readers (`role="status"`), and the focus goes to its line or to
+    the panel's heading.** The button that was pressed is gone after the redraw. No screen reader was
+    tried.
 
 **The tests**
 
