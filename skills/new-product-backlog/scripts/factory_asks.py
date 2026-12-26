@@ -1237,8 +1237,7 @@ DRAWING_NOTES = {
     "review": "Settle the suggestion on this item first. Then you can approve this drawing or "
               "ask for changes.",
     "approved": "You approved this drawing. The build follows it.",
-    "elsewhere": "Nobody approved this drawing, and this item does not wait for an answer to it "
-                 "now."}
+    "elsewhere": "Nobody approved this drawing, and nothing is asked of you about it now."}
 DRAWING_HEADS = {
     "actions": "What happens", "cases": "When it is empty or something goes wrong",
     "why": "Why it looks like this", "considered": "What else was considered",
@@ -1246,23 +1245,31 @@ DRAWING_HEADS = {
 NEW_MARK = "  NEW"
 
 
+def _drawn_text(value, most) -> str:
+    """`value` as one line of at most `most` characters, or "" when a reader
+    would see nothing in it (_plain, the rule of the ask)."""
+    text = store.one_line(value, most).strip()
+    return text if _plain(text, most) else ""
+
+
 def _drawn_part(part, changed=False) -> dict:
     """One part as it is shown, or {} for one with no label or no known kind.
     It is marked as new only on a changed screen (`changed`): on a new one
     the screen's own tag says it, whatever the record holds."""
-    label, kind = store.one_line(part.get("label"), core.PART_LABEL_MAX), part.get("kind")
+    label, kind = _drawn_text(part.get("label"), core.PART_LABEL_MAX), part.get("kind")
     if not label or not isinstance(kind, str) or kind not in PART_FORMS:
         return {}
     return {"kind": kind, "label": label, "word": PART_WORDS.get(kind, ""),
             "new": changed and part.get("new") is True}
 
 
-def _drawn_areas(stored, changed) -> list:
-    """The areas in AREA_TITLES' order, each with its parts in rows. A part
-    with `beside` joins the row of the part before it; the first part of an
-    area starts a row whatever it says."""
+def _drawn_areas(stored, changed) -> tuple:
+    """The areas in AREA_TITLES' order, each with its parts in rows, and what
+    happens at each drawn part that says so, in the same order. A part with
+    `beside` joins the row of the part before it; the first part of an area
+    starts a row whatever it says."""
     found = _dicts(stored)
-    out = []
+    out, actions = [], []
     for place, title in AREA_TITLES:
         rows = []
         for area in found:
@@ -1270,35 +1277,35 @@ def _drawn_areas(stored, changed) -> list:
                 shown = _drawn_part(part, changed)
                 if not shown:
                     continue
+                does = _drawn_text(part.get("does"), core.PART_DOES_MAX)
+                if does:
+                    actions.append(f"{shown['label']}: {does}")
                 if part.get("beside") is True and rows:
                     rows[-1].append(shown)
                 else:
                     rows.append([shown])
         if rows:
             out.append({"place": place, "title": title, "rows": rows})
-    return out
+    return out, actions
 
 
 def _drawn_screen(screen) -> dict:
-    actions = [f"{store.one_line(part['label'], core.PART_LABEL_MAX)}: "
-               f"{store.one_line(part.get('does'), core.PART_DOES_MAX)}"
-               for area in _dicts(screen.get("areas")) for part in _dicts(area.get("parts"))
-               if _drawn_part(part) and store.one_line(part.get("does"), core.PART_DOES_MAX)]
     cases = []
     for case in _dicts(screen.get("states")):
-        when = store.one_line(case.get("when"), core.CASE_WHEN_MAX)
-        shows = store.one_line(case.get("shows"), core.CASE_SHOWS_MAX)
+        when = _drawn_text(case.get("when"), core.CASE_WHEN_MAX)
+        shows = _drawn_text(case.get("shows"), core.CASE_SHOWS_MAX)
         if when and shows:
             cases.append(f"{when}: {shows}")
-    reach = store.one_line(screen.get("reach"), core.SCREEN_REACH_MAX)
+    reach = _drawn_text(screen.get("reach"), core.SCREEN_REACH_MAX)
     changed = screen.get("state") != "new"
-    return {"title": store.one_line(screen.get("name"), core.SCREEN_NAME_MAX) or "A screen",
+    areas, actions = _drawn_areas(screen.get("areas"), changed)
+    return {"title": _drawn_text(screen.get("name"), core.SCREEN_NAME_MAX) or "A screen",
             "tag": SCREEN_TAGS["changed" if changed else "new"],
             "reach": f"How to get there: {reach}" if reach else "",
-            "areas": _drawn_areas(screen.get("areas"), changed),
+            "areas": areas,
             "actionsHead": DRAWING_HEADS["actions"] if actions else "", "actions": actions,
             "casesHead": DRAWING_HEADS["cases"] if cases else "", "cases": cases,
-            "file": store.one_line(screen.get("file"), core.PATH_MAX)}
+            "file": _drawn_text(screen.get("file"), core.PATH_MAX)}
 
 
 def drawing_card(item, state) -> dict:
@@ -1311,15 +1318,16 @@ def drawing_card(item, state) -> dict:
     record = _obj(item).get("wireframe")
     if not isinstance(record, dict):
         return None
-    why = store.one_line(record.get("why"), core.DRAWING_WHY_MAX)
-    considered = store.one_line(record.get("considered"), core.DRAWING_CONSIDERED_MAX)
-    asked = _lines([note.get("text") for note in _dicts(record.get("asked"))],
-                   core.DRAWING_NOTE_MAX)[-core.DRAWING_NOTES_MAX:]
+    why = _drawn_text(record.get("why"), core.DRAWING_WHY_MAX)
+    considered = _drawn_text(record.get("considered"), core.DRAWING_CONSIDERED_MAX)
+    asked = [text for text in (_drawn_text(note.get("text"), core.DRAWING_NOTE_MAX)
+                               for note in _dicts(record.get("asked")))
+             if text][-core.DRAWING_NOTES_MAX:]
     return {"state": state if isinstance(state, str) else "",
             "round": record["round"] if _whole(record.get("round")) else 1,
-            "headline": (store.one_line(record.get("headline"), core.DRAWING_HEADLINE_MAX)
+            "headline": (_drawn_text(record.get("headline"), core.DRAWING_HEADLINE_MAX)
                          or "A drawing for this item"),
-            "changes": store.one_line(record.get("changes"), core.DRAWING_CHANGES_MAX),
+            "changes": _drawn_text(record.get("changes"), core.DRAWING_CHANGES_MAX),
             "note": DRAWING_NOTES.get(state, "") if isinstance(state, str) else "",
             "approve": DRAWING_APPROVE if state == "waits" else "",
             "screens": [_drawn_screen(screen) for screen in

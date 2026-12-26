@@ -1635,6 +1635,35 @@ class DrawingRecordTest(unittest.TestCase):
         self.assertIn("reviewed.offDrawing: must be a list of 1 to 12",
                       self.refused("reviewed", dict(REVIEWED, offDrawing=[])))
 
+    def test_the_limits_of_a_screen_and_of_what_the_review_found(self):
+        part = {"kind": "text", "label": "x", "new": False}
+        area = {"place": "main", "parts": [part]}
+        for n in (0, 7):
+            with self.subTest(areas=n):
+                self.assertIn("screens[0].areas: must be a list of 1 to 6",
+                              self.refused("wireframe", drawn(areas=[area] * n)))
+        case = {"when": "x", "shows": "y"}
+        self.assertEqual(core.validate(self.set(wireframe=drawn(states=[case] * 6))), [])
+        self.assertIn("screens[0].states: must be a list of at most 6",
+                      self.refused("wireframe", drawn(states=[case] * 7)))
+        self.assertEqual(core.validate(self.set(wireframe=drawn(file="x" * 300))), [])
+        self.assertIn("screens[0].file: must be a plain line of 1 to 300 characters",
+                      self.refused("wireframe", drawn(file="x" * 301)))
+        entry = {"what": "x" * 160, "why": "y" * 160, "real": False}
+        found = lambda entries: dict(REVIEWED, offDrawing=entries)
+        self.assertEqual(core.validate(self.set(reviewed=found([entry] * 12))), [])
+        self.assertIn("reviewed.offDrawing: must be a list of 1 to 12",
+                      self.refused("reviewed", found([entry] * 13)))
+        for key in ("what", "why"):
+            with self.subTest(key=key):
+                self.assertIn(f"reviewed.offDrawing[0].{key}: must be a plain line of 1 to "
+                              "160 characters",
+                              self.refused("reviewed", found([dict(entry, **{key: "x" * 161})])))
+        for real in (1, "yes", None):
+            with self.subTest(real=real):
+                self.assertIn("reviewed.offDrawing[0].real: must be true or false",
+                              self.refused("reviewed", found([dict(entry, real=real)])))
+
     def test_the_whole_drawing_has_a_bound_of_its_own(self):
         part = {"kind": "text", "label": "x" * 80, "new": False, "does": "y" * 160}
         big = dict(WIREFRAME, screens=[

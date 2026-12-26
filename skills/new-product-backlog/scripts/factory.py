@@ -2902,8 +2902,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 
     A board entry at decide, questions, screen, wireframe or build carries
     `stale`: the reason its groom may be out of date (intake.stale), or None.
-    The git this needs
-    is at most one HEAD read for the whole board, under one short deadline.
+    The git this needs is at most one HEAD read for the whole board, under one
+    short deadline.
     An entry with a review record carries `ask`, the words of its card
     (asks.card).
     An entry with an open decision or an assumption carries `questionsAsk`:

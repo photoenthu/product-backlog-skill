@@ -262,6 +262,7 @@ DRAWING_LATER_MAX = 5          # wireframe.later, the newest, each at most SEND_
 OFF_DRAWING_MAX = 12           # reviewed.offDrawing
 OFF_DRAWING_TEXT_MAX = 160     # its `what` and its `why`
 DRAWING_REVIEWED_KEYS = ("screens", "offDrawing", "undrawn")
+DRAWING_AT_MAX = 40            # wireframe.approved.at
 
 
 class BacklogError(Exception):
@@ -1222,7 +1223,7 @@ def _validate_wireframe(record, p: str) -> list[str]:
                               _validate_later_note))
     if "approved" in record:
         q = f"{p}.approved"
-        problems.extend(_exact(record["approved"], q, ("at", "via"), {"at": 40})
+        problems.extend(_exact(record["approved"], q, ("at", "via"), {"at": DRAWING_AT_MAX})
                         or _via_problem(record["approved"], q))
     return problems
 

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2355,6 +2356,8 @@ class DrawingCardTest(unittest.TestCase):
                 card = asks.drawing_card(self.item(), state)
                 self.assertTrue(card["note"].startswith(words), card["note"])
                 self.assertEqual(card["approve"], "")
+        self.assertEqual(asks.drawing_card(self.item(), "elsewhere")["note"],
+                         "Nobody approved this drawing, and nothing is asked of you about it now.")
 
     def test_the_notes_are_shown_newest_last(self):
         card = asks.drawing_card(self.item(round=3, asked=[
@@ -2367,14 +2370,71 @@ class DrawingCardTest(unittest.TestCase):
         for screens in (None, "x", [None], [{}], [{"areas": None}], [{"areas": [None, {}]}],
                         [{"name": 5, "areas": [{"place": [], "parts": [None, {"kind": {}}]}]}],
                         [{"name": "A", "states": [None, {"when": 1}], "areas": [
-                            {"place": "main", "parts": [{"kind": "x", "label": "a\x1b[2Jb"}]}]}]):
+                            {"place": "main", "parts": [{"kind": "x", "label": "a"}]}]}]):
             with self.subTest(screens=screens):
                 card = asks.drawing_card(self.item(screens=screens, asked=5, round="x"), "waits")
                 json.dumps(card)
-                for _, text in asks.drawing_lines(card):
-                    self.assertNotRegex(text, r"[\x00-\x1f]")
+                asks.drawing_lines(card)
         for odd in (None, 5, [], "x", {"screens": 5}, {"screens": [{"areas": [{"rows": [5]}]}]}):
             asks.drawing_lines(odd)
+
+    def test_no_control_or_format_character_reaches_the_card_or_a_line(self):
+        bad = "a\x1b[2Jb\nc\u2028d\u202ee"
+        screen = {"name": bad, "state": "changed", "reach": bad, "file": bad,
+                  "areas": [{"place": "main", "parts": [
+                      {"kind": "button", "label": bad, "new": True, "does": bad}]}],
+                  "states": [{"when": bad, "shows": bad}]}
+        card = asks.drawing_card(self.item(
+            headline=bad, changes=bad, why=bad, considered=bad, screens=[screen],
+            asked=[{"at": "t", "text": bad, "via": "tab"}]), "waits")
+
+        def texts(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, (dict, list)):
+                for sub in (value.values() if isinstance(value, dict) else value):
+                    yield from texts(sub)
+
+        found = list(texts(card)) + list(texts(asks.drawing_lines(card)))
+        [shown] = card["screens"]
+        # Every hostile text is on the card, so none passes by being left out.
+        self.assertTrue(shown["actions"] and shown["cases"] and shown["file"] and shown["reach"])
+        self.assertTrue(card["why"] and card["considered"] and card["asked"])
+        for text in found:
+            self.assertEqual([c for c in text if unicodedata.category(c)
+                              in ("Cc", "Cf", "Zl", "Zp", "Cs")], [], ascii(text))
+
+    def test_what_happens_follows_the_parts_as_they_are_drawn(self):
+        def part(label, kind="button"):
+            return {"kind": kind, "label": label, "new": False, "does": f"Does {label}."}
+
+        screen = dict(DRAWING["screens"][0], areas=[
+            {"place": "bottom", "parts": [part("Last")]},
+            {"place": "nowhere", "parts": [part("Unplaced")]},
+            {"place": "top", "parts": [part("First"), part("Odd", "x"), part("Second")]}])
+        [shown] = asks.drawing_card(self.item(screens=[screen]), "waits")["screens"]
+        self.assertEqual(shown["actions"], ["First: Does First.", "Second: Does Second.",
+                                            "Last: Does Last."])
+
+    def test_a_text_a_reader_cannot_see_counts_as_empty(self):
+        blank = "\u3164 ..."
+        screen = {"name": blank, "state": "new", "reach": blank, "file": blank,
+                  "areas": [{"place": "main", "parts": [
+                      {"kind": "text", "label": blank, "new": False, "does": "Opens."},
+                      {"kind": "text", "label": "Seen", "new": False, "does": blank}]}],
+                  "states": [{"when": blank, "shows": "x"}, {"when": "x", "shows": blank}]}
+        card = asks.drawing_card(self.item(
+            headline=blank, changes=blank, why=blank, considered=blank, screens=[screen],
+            asked=[{"at": "t", "text": blank, "via": "tab"}]), "waits")
+        self.assertEqual(card["headline"], "A drawing for this item")
+        self.assertEqual([card[k] for k in ("changes", "why", "whyHead", "considered",
+                                            "consideredHead", "asked", "askedHead")],
+                         ["", "", "", "", "", [], ""])
+        [shown] = card["screens"]
+        self.assertEqual([shown[k] for k in ("title", "reach", "file", "actions", "cases")],
+                         ["A screen", "", "", [], []])
+        self.assertEqual([[p["label"] for p in row] for row in shown["areas"][0]["rows"]],
+                         [["Seen"]])
 
     def test_the_lines(self):
         lines = asks.drawing_lines(asks.drawing_card(self.item(), "waits"))

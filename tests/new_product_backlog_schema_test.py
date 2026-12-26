@@ -237,6 +237,12 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
             self.assertEqual(node["maxItems"], most, node)
         reviewed = ITEM["properties"]["factory"]["properties"]["reviewed"]["properties"]
         self.assertEqual(reviewed["offDrawing"]["maxItems"], core.OFF_DRAWING_MAX)
+        self.assertEqual(rp["approved"]["properties"]["at"]["maxLength"], core.DRAWING_AT_MAX)
+        self.assertEqual(reviewed["undrawn"], {"const": True})
+        for node in (rp["screens"], sp["areas"], sp["areas"]["items"]["properties"]["parts"],
+                     rp["asked"], rp["later"], reviewed["offDrawing"]):
+            self.assertEqual(node["minItems"], 1, node)
+        self.assertNotIn("minItems", sp["states"])       # a screen may name no case
         for key in ("what", "why"):
             self.assertEqual(reviewed["offDrawing"]["items"]["properties"][key]["maxLength"],
                              core.OFF_DRAWING_TEXT_MAX)

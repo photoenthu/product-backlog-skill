@@ -1400,7 +1400,8 @@ def clear_door(backlog_path, item_id: str, cfg: dict, now, since=None, facts=Non
 
 # --------------------------------------------------------- out of date ----
 
-WAITING_STAGES = ("decide", "questions", "screen", "wireframe", "build")   # where an item waits on its groom
+# The stages where an item waits on its groom.
+WAITING_STAGES = ("decide", "questions", "screen", "wireframe", "build")
 STALE_GIT_SECONDS = 2.0     # all the git one status() call may spend
 
 

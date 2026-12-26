@@ -573,6 +573,13 @@ class NextTest(Backlog):
                 record = self.next(answer(screens=said), ctx=ctx)["factory"]["triage"]
                 self.assertEqual(record.get("screens"), kept)
 
+    def test_with_drawings_off_the_file_keeps_its_schema_version(self):
+        self.at_triage()
+        before = self.data()["schemaVersion"]
+        placed = self.next(answer(screens="new"))
+        self.apply(placed)
+        self.assertEqual(self.data()["schemaVersion"], before)
+
     def test_the_record_holds_every_field_of_the_spec(self):
         self.at_triage()
         result = answer(couldNotCheck=["The CI config."], questions=["Which format?"],
