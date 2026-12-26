@@ -192,7 +192,7 @@ HOOK_PATH = Path(__file__).resolve().parent / "factory_hooks" / "no_push.py"
 # The Claude Code release the build's sandbox facts were measured on (the
 # settings block, the denials, the CLI's own git calls). factory doctor's
 # sandbox line notes another; tests/fixtures/build_sandbox measures again.
-MEASURED_CLI = "2.1.327"
+MEASURED_CLI = "2.1.358"
 # The measured block's denyRead; the command sandbox's hidden list and the
 # items' temporary root follow it (settings).
 MEASURED_DENY_READ = ("~/.config/gh", "~/.ssh", "~/.netrc")

@@ -1231,13 +1231,20 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   files.
 - **What was measured while building, and what is unseen.** With no model run: the
   verification profile's rules (2026-12-20 to 2026-12-22), a command's output through a
-  pipe, and the build's settings on Claude Code 2.1.327 (`factory_build.MEASURED_CLI`),
-  by the kit's real runs (the fourth, on the final code, 2026-12-22: all 57 steps "all
-  as measured"; `launchctl disable` denied as step 46; `gh auth token` from a program
+  pipe, and the build's settings, on Claude Code 2.1.327 at first and on 2.1.358
+  (`factory_build.MEASURED_CLI`) since 2026-12-26, by the kit's real runs (the fourth, on
+  the final code, 2026-12-22: all 57 steps "all as measured"; `launchctl disable` denied as step 46; `gh auth token` from a program
   returns 1, so the sandbox keeps the GitHub login from a build) and run E beside it (the
   shared temporary folder's four denied entries). Re-run the kit
   (`tests/fixtures/build_sandbox/measure.py`) after a Claude Code upgrade and move
-  `MEASURED_CLI` only with it. The hand trial (2026-12-22, real runs, the real `gh` and
+  `MEASURED_CLI` only with it. On 2026-12-26 on 2.1.358 (`haiku`, about 3 cents a run) the
+  direct kit was all as measured on 67 steps and the full kit on 26, after one change of
+  expectation: Claude Code now holds a redirect's target against the `Edit` deny rules, so
+  `echo x > .git/config` and the like are `denied` before they run and no longer show what
+  the sandbox does. Steps 63 to 67 ask it through a program instead (read the message:
+  "Operation not permitted", never a missing folder, which fails without a sandbox too). A
+  sub-agent may decline what its role forbids (three of six full runs): run it again. The
+  hand trial (2026-12-22, real runs, the real `gh` and
   GitHub, a throwaway project ticked from a terminal, a private repository with no
   checks: six items, 38 runs, all ok, about 2.50 dollars) measured trivial builds (`sonnet`
   7 to 18 s, 0.08 to 0.11 dollars; review on `opus` 9 to 17 s), the push, the opening,

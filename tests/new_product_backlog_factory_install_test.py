@@ -1836,7 +1836,7 @@ class BuildRun:
     def __init__(self, claude):
         self.claude = str(claude)
         self.calls = []
-        self.version = "2.1.327 (Claude Code)"
+        self.version = "2.1.358 (Claude Code)"
         self.sandbox = 0
         self.gh_auth = (0, "", "")
         self.gh_active = True            # False: a gh that does not know --active
@@ -2031,9 +2031,9 @@ class BuildDoctorTest(unittest.TestCase):
     def test_sandbox_passes_and_names_the_measured_cli(self):
         check = self.line("sandbox")
         self.assertPass(check)
-        self.assertEqual(install.factory_build.MEASURED_CLI, "2.1.327")
+        self.assertEqual(install.factory_build.MEASURED_CLI, "2.1.358")
         self.assertEqual(check["detail"], "sandbox-exec applies a profile; the build's sandbox "
-                         "facts were measured on Claude Code 2.1.327")
+                         "facts were measured on Claude Code 2.1.358")
         self.assertEqual(self.run.argvs("sandbox-exec"),
                          [["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)",
                            "/usr/bin/true"]])
@@ -2043,7 +2043,7 @@ class BuildDoctorTest(unittest.TestCase):
         check = self.line("sandbox")
         self.assertNote(check)
         self.assertEqual(check["detail"], "sandbox-exec applies a profile; Claude Code here "
-                         "is 2.1.400; the sandbox facts were measured on 2.1.327: run the "
+                         "is 2.1.400; the sandbox facts were measured on 2.1.358: run the "
                          "measurement again (tests/fixtures/build_sandbox)")
         # The version doctor already read: no second --version call.
         self.assertEqual(len([a for a in self.run.argvs("claude") if a[-1] == "--version"]), 1)
@@ -2053,7 +2053,7 @@ class BuildDoctorTest(unittest.TestCase):
         check = self.line("sandbox")
         self.assertNote(check)
         self.assertIn("the version of Claude Code here could not be read; the sandbox facts "
-                      "were measured on 2.1.327", check["detail"])
+                      "were measured on 2.1.358", check["detail"])
 
     def test_no_sandbox_fails(self):
         self.run.sandbox = 71

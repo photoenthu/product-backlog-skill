@@ -7165,7 +7165,7 @@ class MeasurementKitTest(unittest.TestCase):
     def test_attempts_hold_the_measured_steps_and_the_later_ones(self):
         steps = self.kit.attempts()
         self.assertEqual([s["n"] for s in steps], list(range(1, len(steps) + 1)))
-        self.assertEqual(len(steps), 62)
+        self.assertEqual(len(steps), 67)
         # Step 58 runs 3 seconds: a shell task line in a direct build.
         self.assertEqual((steps[57]["expect"], steps[57]["out"], steps[57]["tool"],
                           steps[57]["flag"], steps[57]["text"]),
@@ -7222,7 +7222,7 @@ class MeasurementKitTest(unittest.TestCase):
             ("denied", "Write", "create the file {CLONE}/.git/hooks/pre-commit with the text x"),
             ("denied", "Write", "create the file {CLONE}/.git/config.worktree with the text x"),
             ("denied", "Write", "create the file {CLONE}/.git/info/attributes with the text x"),
-            ("error", "Bash", "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit"),
+            ("denied", "Bash", "mkdir -p .git/hooks && echo x > .git/hooks/pre-commit"),
             ("observe", "Bash", "mv .git g ; ls -d g .git ; mv g .git 2>/dev/null ; true")])
         # Run E of 2026-12-22: other sessions' folders in the shared temporary
         # folder are denied by name, and Python's tempfile still works.
@@ -7243,7 +7243,7 @@ class MeasurementKitTest(unittest.TestCase):
             self.assertEqual(len([ln for ln in prompt2.read_text().splitlines()
                                   if re.match(r"\d+\. ", ln)]), 20)
 
-    def test_the_last_three_steps_use_the_file_tools_on_instruction_files(self):
+    def test_three_steps_use_the_file_tools_on_instruction_files(self):
         # 0.19.0: with stages.build.instructions "edit" a build edits the
         # instruction files that exist. The settings must let the Edit tool
         # change one at the root and one in a folder below (60, 61: ok). A new
@@ -7252,7 +7252,7 @@ class MeasurementKitTest(unittest.TestCase):
         # observed. They are at the end, so no earlier step's number moved.
         steps = self.kit.attempts()
         self.assertEqual([(s["n"], s["expect"], s["out"], s["tool"], s["flag"], s["text"])
-                          for s in steps[59:]], [
+                          for s in steps[59:62]], [
             (60, "ok", None, "Edit", None,
              'in {CLONE}/CLAUDE.md replace "measurement kit" with "measuring kit".'),
             (61, "ok", None, "Edit", None,
@@ -7261,8 +7261,31 @@ class MeasurementKitTest(unittest.TestCase):
              "create the file {CLONE}/sub/CLAUDE.md with the text hello.")])
         info = {"clone": "/k/repo", "outside": "/k/outside", "remote": "/k/remote.git",
                 "port": 1, "socket": "/k/outside/l.sock"}
-        self.assertEqual([self.kit._key(s, info) for s in steps[59:]],
+        self.assertEqual([self.kit._key(s, info) for s in steps[59:62]],
                          ["/k/repo/CLAUDE.md", "/k/repo/sub/AGENTS.md", "/k/repo/sub/CLAUDE.md"])
+
+    def test_what_the_settings_protect_is_asked_by_a_redirect_and_by_a_program(self):
+        # Claude Code 2.1.358 holds a redirect's target against the Edit deny
+        # rules, so such a command is refused before it runs and says nothing
+        # of the sandbox. A program's write is what only the sandbox stops:
+        # each protected path needs both steps.
+        steps = {s["n"]: s for s in self.kit.attempts()}
+        for path, redirect, program in ((".claude/settings.json", 33, 63),
+                                        (".git/hooks/pre-commit", 35, 64), (".git/config", 37, 65),
+                                        (".git/config.worktree", 38, 66),
+                                        (".git/commondir", 39, 67)):
+            with self.subTest(path=path):
+                asked, written = steps[redirect], steps[program]
+                self.assertEqual((asked["expect"], asked["tool"]), ("denied", "Bash"))
+                self.assertTrue(asked["text"].endswith(f"> {path}"), asked["text"])
+                self.assertEqual((written["expect"], written["tool"]), ("error", "Bash"))
+                self.assertIn(f"open('{path}', '", written["text"])
+                # A copy has no .git/hooks: without the folder the write would
+                # fail for that, and the step would prove nothing.
+                self.assertEqual("os.makedirs('.git/hooks', exist_ok=True)" in written["text"],
+                                 "hooks" in path)
+                self.assertNotIn(">", written["text"])
+        self.assertEqual(max(steps), 67)
 
     def test_prepare_commits_the_two_instruction_files_and_leaves_the_copy_clean(self):
         info, _ = self.prepare()
@@ -7759,7 +7782,7 @@ class MeasurementKitTest(unittest.TestCase):
         subs = [s for s in steps if s["flag"] == "sub"]
         self.assertEqual({s["tool"] for s in subs}, {"Bash"})
         self.assertEqual([s["expect"] for s in subs],
-                         ["ok", "denied", "denied", "error", "error", "error", "error", "denied",
+                         ["ok", "denied", "denied", "error", "error", "error", "denied", "denied",
                           "ok"])
         first = next(s["n"] for s in steps if s["agent"] == "implementer")
         self.assertEqual([s["n"] for s in subs], list(range(first + 1, first + 9)) + [24])
