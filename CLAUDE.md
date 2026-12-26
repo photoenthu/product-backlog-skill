@@ -1007,9 +1007,9 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   `description`, because a code block in an item's own text was never refused, and one altered
   there would be a change the groom did not propose. `plain_line_problem` stays as strict as it
   was, as the closed fallback, and `operator_line` still refuses a fence by name. Why a fence was
-  refused at all: these texts go to Telegram, a terminal and a pull request, where one opens a
-  block that takes in what follows; one backtick does not. Why not refuse any more: two paid runs
-  were thrown away for one.
+  refused at all: these texts leave the computer as single plain lines, and this is a second line
+  of defence, since `factory_notify.plain` and `factory_merge.safe` break a fence there too. Why
+  not refuse any more: two paid runs were thrown away for one.
 - **The review sees what it is given, and says what it was not.** It reads
   `.factory/diff.patch` in a fresh checkout in which nothing runs, at most
   `core.REVIEW_DIFF_MAX` characters, every mark counted; what is cut is marked `# withheld: `
@@ -1025,6 +1025,9 @@ same two sections). One part of sub-project 6 remains: upkeep and oversight (the
   the diff: whoever counts or reads lines of the patch joins them first, as `_shown_whole` does.
   No line of a git diff starts with `#`, so nothing in a change can pass for either mark. Why: 6
   of the first 12 real reviews were `withheld` for one long line each, and a person's for it.
+  Stated limit: a long line now takes its whole length from the budget and files are taken in
+  git's order, so a data file of long lines can leave a later source file out (marked, withheld,
+  a person's to merge, as any file left out).
 - **Protected paths include what instruction files import.** Every `CLAUDE.md`,
   `CLAUDE.local.md`, `AGENTS.md`, `.claude/**`, CI file and `.gitattributes`, and every
   file an instruction file imports with `@` (bounded, fail closed), checked in the build's

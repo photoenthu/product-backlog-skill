@@ -1635,16 +1635,18 @@ item holds.
     and recorded as before. The 200,000 characters count every mark. A line in pieces is one
     line when the diff is held against `--numstat`. Why: 6 of the first 12 real reviews were
     `withheld`, each for one file with one long line (a paragraph of an instruction file, a
-    JSON file), and every such pull request became a person's. Not measured: a real review
-    that reads a line in pieces.
+    JSON file), and every such pull request became a person's. Stated limit: a long
+    line takes its whole length from the budget, and files are taken in git's order, so a
+    data file of long lines can leave a later source file out. It is marked and withheld as
+    any file left out. Not measured: a real review that reads a line in pieces.
 135. **A code fence in a run's text is one backtick** (0.23.1). What it was: a text with three
     backticks in a row was refused, and the run with it. What it is now: the engine makes
     every run of three or more backticks in a structured result one backtick
     (`stages.without_fences`) before the handler's `validate` and `next` see it, for every
     stage and job. Left as they are, by the handler's `verbatim`: a mock page, and the groom's
-    `changes` and every `description`, whose code blocks were never refused. The reason for
-    the refusal was that these texts leave the computer as single lines, and a fence opens a
-    block there; it holds, since no fence is left and `plain_line_problem` still refuses one
-    that comes another way. A fence the operator types is refused by name as before. Nothing
+    `changes` and every `description`, whose code blocks were never refused. The refusal
+    was a second line of defence: these texts leave the computer as single plain lines, and
+    `factory_notify.plain` and `factory_merge.safe` break a fence there too. It still is one:
+    no fence is left, and `plain_line_problem` refuses one that comes another way. A fence the operator types is refused by name as before. Nothing
     counts what was cleaned. A result nested deeper than Python can walk is a failed attempt.
     Why: a questions run and a review were paid for and thrown away for one text each.
