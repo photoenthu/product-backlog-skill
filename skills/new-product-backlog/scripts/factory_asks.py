@@ -2118,3 +2118,197 @@ def standing(like, most=ALERT_MAX) -> list:
         add(kind, f"parked:{entry.get('id')}:{entry.get('stageSince')}",
             {"id": item, "name": entry.get("name"), "reason": reason}, item)
     return found
+
+
+# --------------------------------------------------------- the weekly note ----
+#
+# What factory_note counts, in words. A sign is one kind of trouble with one
+# cause; every number a reader sees is in a sentence of this section.
+
+NOTE_LINE_MAX = 300             # a ready-made sentence of the note
+NOTE_ITEMS_SHOWN = 5            # items named under a suggestion
+NOTE_EXAMPLE_SHOWN = 120        # characters of one recorded problem in a sentence
+
+SIGNS = {
+    "failed": "Work was paid for or prepared and gave nothing that could be used: {example}.",
+    "failed, no example": "Work was paid for or prepared and gave nothing that could be used.",
+    "unseen": "The reviewer was not shown the whole change.",
+    "sent-back:verify": "A finished change did not pass the project's own check \"{name}\", and "
+                        "went back to be built again.",
+    "sent-back:verify, no name": "A finished change did not pass the project's own checks, and "
+                                 "went back to be built again.",
+    "sent-back:review": "The reviewer sent a finished change back to be built again.",
+    "sent-back:merge": "A finished change no longer fitted the main branch, and went back to be "
+                       "built again.",
+    "sent-back:blocked": "A build stopped because it needed an answer it did not have.",
+    "sent-back": "A finished change went back to be built again.",
+    "parked:verify": "The factory gave up on an item whose changes kept failing the project's "
+                     "own checks.",
+    "parked:review": "The factory gave up on an item whose changes the reviewer kept sending "
+                     "back.",
+    "parked:merge": "The factory gave up on an item because of its pull request: it was closed, "
+                    "or kept conflicting with the main branch.",
+    "parked": "The factory gave up on an item.",
+    "disagreed:card": "You sent back what the factory suggested for an item.",
+    "disagreed:answer": "You gave another answer than the one the factory recommended.",
+    "disagreed:assumption": "You corrected something the factory had taken for granted.",
+    "disagreed:finished": "You sent a finished change back with a note.",
+    "disagreed:drawing": "You asked for changes to a drawing.",
+    "disagreed": "You decided otherwise than the factory suggested.",
+    "yours": "A pull request came to you because {why}.",
+    "chance": "You merged every recent pull request of the kind \"{name}\" as it was, and the "
+              "settings still leave each of them to you.",
+}
+"""What a sign says happened, once: its kind, then the cause that has words
+of its own. The count stands in the line under it."""
+
+YOURS = {
+    "route": "it was judged beforehand that you should decide",
+    "class": "it changes a part of the project the settings leave to you",
+    "door": "it was flagged as possibly hard to undo",
+    "tests-changed": "it changes tests that already existed",
+    "escalated": "the reviewer wanted a person to decide",
+    "tried-to-push": "its build tried to push by itself and was stopped",
+    "size": "it is larger than the settings let the factory merge",
+    "verify": "the factory's own checks had not passed on it",
+    "review": "it had no passing review",
+    "tip-moved": "its branch no longer held the version that was reviewed",
+    "branch-exists": "a branch with its name was already on GitHub",
+    "repo-changed": "the project points at another repository now",
+    "base-moved": "main had moved on since it was built",
+    "checks-failed": "a check failed on GitHub",
+    "checks-missing": "no check on GitHub had reported",
+    "checks-unknown": "a check on GitHub gave a result the factory cannot read",
+    "checks-timeout": "the checks on GitHub took longer than the factory waits",
+    "taken-over": "someone changed it outside the factory",
+    "refused": "GitHub refused the merge",
+}
+"""Why a pull request came to the operator, by the reasons of core.PR_REASONS
+but `mode`: that the settings make every one of them theirs is never a sign
+of its own (the sign `chance` speaks of that)."""
+
+COST_WORDS = {
+    "groom": "checking items against the code", "triage": "working out how to build them",
+    "questions": "listing what needs an answer", "screen": "sorting those questions",
+    "wireframe": "drawing screens", "build": "building", "review": "reviewing",
+    "prioritize": "putting the backlog in order", "note": "writing the weekly note",
+}
+"""What a part of the work's cost was for. Anything else is "other work"."""
+
+
+def sign_words(kind, cause, example="") -> str:
+    """What the sign (`kind`, `cause`) says happened, as one sentence.
+    `example` is one recorded problem, for a kind whose cause has no words.
+    Never raises."""
+    if not isinstance(kind, str):
+        return ALERT_UNKNOWN
+    base, _, name = cause.partition(":") if isinstance(cause, str) else ("", "", "")
+    if kind == "yours":
+        return SIGNS["yours"].format(why=YOURS.get(base, "of a reason the factory has no words for"))
+    if kind == "chance":
+        return SIGNS["chance"].format(name=store.one_line(cause, NOTE_ITEMS_SHOWN * 10))
+    if kind == "failed":
+        said = store.one_line(example, 2000).rstrip(".")
+        if not said:
+            return SIGNS["failed, no example"]
+        return SIGNS["failed"].format(example=_start(said, NOTE_EXAMPLE_SHOWN)).replace(
+            CUT + ".", CUT)
+    if kind == "sent-back" and base == "verify":
+        name = store.one_line(name, 100)
+        return SIGNS["sent-back:verify" if name else "sent-back:verify, no name"].format(name=name)
+    return SIGNS.get(f"{kind}:{base}") or SIGNS.get(kind) or ALERT_UNKNOWN
+
+
+def _money(value) -> str:
+    return f"${value:.2f}"
+
+
+def _amount(value) -> bool:
+    """Whether `value` is dollars a sentence can write: no bool, not below
+    zero, finite and of a believable size."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) \
+        and 0 <= value < 1_000_000_000
+
+
+def _times(n) -> str:
+    return "once" if n == 1 else "twice" if n == 2 else f"{_number(n)} times"
+
+
+def sign_line(kind, count, items, cost=None) -> str:
+    """The line under a suggestion: how often it happened, to which items,
+    and what it cost when that is known. `items` are ids, most recent last.
+    Never raises."""
+    count = count if _whole(count) else 0
+    items = items if isinstance(items, (list, tuple)) else []
+    names = [store.one_line(i, ID_SHOWN) for i in items if isinstance(i, str)][::-1]
+    more = max(0, len(names) - NOTE_ITEMS_SHOWN)
+    shown = names[:NOTE_ITEMS_SHOWN]
+    if kind == "chance":
+        said = f"{_number(count)} in a row"
+    else:
+        said = f"This happened {_times(count)}"
+    if shown:
+        listed = ", ".join(shown) if more or len(shown) == 1 else \
+            ", ".join(shown[:-1]) + " and " + shown[-1]
+        said += ", on " + listed + (f" and {_number(more)} more" if more else "")
+    said += "."
+    if _amount(cost) and cost >= 0.005:
+        said += f" It cost {_money(cost)}."
+    return said
+
+
+def _long(hours) -> str:
+    return _count(hours, "hour") if hours < 48 else _count(hours // 24, "day")
+
+
+def week_lines(figures) -> list:
+    """The note's first two lines, from factory_note.figures: what became of
+    the work, and what it cost and what waited longest. Never raises."""
+    f = figures if isinstance(figures, dict) else {}
+
+    def n(key):
+        return f[key] if _whole(f.get(key)) else 0
+
+    merged, yours = n("merged"), min(n("mergedByYou"), n("merged"))
+    if not merged:
+        first = "Nothing was merged."
+    elif yours == merged:
+        first = f"{_count(merged, 'change')} {'was' if merged == 1 else 'were'} merged, by you."
+    elif not yours:
+        first = (f"{_count(merged, 'change')} {'was' if merged == 1 else 'were'} merged, by the "
+                 "factory.")
+    else:
+        first = (f"{_count(merged, 'change')} were merged: {yours} by you and "
+                 f"{merged - yours} by the factory.")
+    parts = []
+    if n("sentBack"):
+        parts.append(f"{_count(n('sentBack'), 'change')} went back to be built again")
+    if n("parked"):
+        parts.append(f"the factory gave up on {_count(n('parked'), 'item')}")
+    if n("failed"):
+        parts.append(f"{_count(n('failed'), 'piece')} of work gave nothing that could be used")
+    if n("disagreed"):
+        parts.append(f"{_times(n('disagreed'))} you decided otherwise than the factory suggested")
+    if parts:
+        said = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+        first += " " + said[0].upper() + said[1:] + "."
+    else:
+        first += " Nothing went back, failed or was given up on."
+    cost = f.get("costUsd")
+    cost = cost if _amount(cost) else 0
+    if cost < 0.005:
+        second = "The work cost nothing."
+    else:
+        second = f"The work cost {_money(cost)}"
+        by = f.get("costBy")
+        by = [e for e in (by if isinstance(by, list) else []) if isinstance(e, (list, tuple))
+              and len(e) == 2 and isinstance(e[0], str) and _amount(e[1])]
+        if by:
+            second += (f", most of it for {COST_WORDS.get(by[0][0], 'other work')} "
+                       f"({_money(by[0][1])})")
+        second += "."
+    waited = f.get("waited")
+    if isinstance(waited, dict) and _whole(waited.get("hours")) and waited["hours"] >= 1:
+        second += (f" {store.one_line(waited.get('item'), ID_SHOWN)} waited longest for you: "
+                   f"{_long(waited['hours'])}.")
+    return [first, second]
