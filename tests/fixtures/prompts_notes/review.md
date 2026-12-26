@@ -165,9 +165,10 @@ and what it is for. They do not know this factory, and they have not read the co
 - A point says three things: what the concern is, what is already known about it, and what
   to do. All three together take a short headline and one or two sentences.
 - Never use the factory's own words: "one-way door", "door", "route", "hands-off", "gate",
-  "hold", "triage", "groom", "screen", "stage", "class", or the name of a field or of a
-  record. Say what the thing means: "it was flagged as possibly hard to undo", "you decide
-  whether it goes in". A word the product itself uses stays: "the settings screen".
+  "hold", "triage", "groom", "screened", "screen run", "stage", "class", or the name of a
+  field or of a record. Say what the thing means: "it was flagged as possibly hard to undo",
+  "you decide whether it goes in". A word the product itself uses stays: "the settings
+  screen".
 - A setting of the project is not a reason. That a person merges every change here is true
   of every change here: never make a point of it.
 - When something was flagged, say why it was flagged, and whether the finished work bears

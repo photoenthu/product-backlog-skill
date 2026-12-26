@@ -2262,5 +2262,154 @@ class StandingTest(unittest.TestCase):
                         self.assertTrue(core.is_plain_line(alert["text"], asks.ALERT_MAX))
 
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
+class DrawingCardTest(unittest.TestCase):
+    def item(self, **over):
+        return {"id": "BL-012", "name": "Reset a password",
+                "factory": {"stage": "decide", "wireframe": dict(WIREFRAME, **over)}}
+
+    def test_a_row_without_a_drawing_has_no_card(self):
+        for item in (None, {}, {"factory": None}, {"factory": {"stage": "decide"}},
+                     {"factory": {"wireframe": []}}):
+            self.assertIsNone(asks.drawing_card(item, "waits"))
+
+    def test_the_card_of_a_drawing_that_waits(self):
+        card = asks.drawing_card(self.item(), "waits")
+        self.assertEqual(card["headline"], DRAWING["headline"])
+        self.assertEqual((card["note"], card["approve"]),
+                         ("", "The build starts from this drawing."))
+        [screen] = card["screens"]
+        self.assertEqual((screen["title"], screen["tag"]), ("Reset password", "New screen"))
+        self.assertEqual(screen["reach"], "How to get there: The link under the sign-in form.")
+        [area] = screen["areas"]
+        self.assertEqual(area["title"], "Main part")
+        # `beside` puts a part on the row of the one before it.
+        self.assertEqual([[p["label"] for p in row] for row in area["rows"]],
+                         [["Reset your password"], ["Email", "Send link"]])
+        self.assertEqual(screen["actions"], ["Send link: Sends the email and says so."])
+        self.assertEqual(screen["cases"],
+                         ["No account: The same message, so nobody learns more."])
+        self.assertEqual(screen["file"], "src/app.py")
+
+    def test_only_a_changed_screen_marks_its_new_parts(self):
+        """On a new screen every part is new and the tag says so, so a mark on
+        each would be noise, whatever the record holds."""
+        parts = [{"kind": "text", "label": "a", "new": True},
+                 {"kind": "text", "label": "b", "new": False}]
+        for state, tag, marks, rows in (
+                ("new", "New screen", [False, False], ["a", "b"]),
+                ("changed", "Changed screen", [True, False], ["a  NEW", "b"])):
+            with self.subTest(state=state):
+                card = asks.drawing_card(self.item(screens=[dict(
+                    DRAWING["screens"][0], state=state,
+                    areas=[{"place": "main", "parts": parts}])]), "waits")
+                [screen] = card["screens"]
+                self.assertEqual(screen["tag"], tag)
+                self.assertEqual([row[0]["new"] for row in screen["areas"][0]["rows"]], marks)
+                self.assertEqual([text for kind, text in asks.drawing_lines(card)
+                                  if kind == "row"], rows)
+
+    def test_what_was_written_after_the_approval_is_not_on_the_card(self):
+        plain = asks.drawing_card(self.item(), "approved")
+        noted = asks.drawing_card(self.item(later=[{"at": "t", "text": "No heading."}]),
+                                  "approved")
+        self.assertEqual(noted, plain)
+
+    def test_the_first_part_of_an_area_starts_a_row_whatever_it_says(self):
+        part = {"kind": "text", "label": "x", "new": False, "beside": True}
+        screen = dict(DRAWING["screens"][0], areas=[{"place": "main", "parts": [part, part]}])
+        card = asks.drawing_card(self.item(screens=[screen]), "waits")
+        self.assertEqual([len(row) for row in card["screens"][0]["areas"][0]["rows"]], [2])
+
+    def test_areas_come_in_one_order_whatever_the_run_wrote(self):
+        part = {"kind": "text", "label": "x", "new": False}
+        areas = [{"place": p, "parts": [part]} for p in reversed(core.AREA_PLACES)]
+        card = asks.drawing_card(self.item(screens=[dict(DRAWING["screens"][0], areas=areas)]),
+                                 "waits")
+        self.assertEqual([a["place"] for a in card["screens"][0]["areas"]],
+                         list(core.AREA_PLACES))
+        self.assertEqual(card["screens"][0]["areas"][-1]["title"], "Opens on top")
+
+    def test_what_stands_where_the_buttons_would(self):
+        for state, words in (("open", "Answer the questions on this item first"),
+                             ("review", "Settle the suggestion on this item first"),
+                             ("approved", "You approved this drawing"),
+                             ("elsewhere", "Nobody approved this drawing")):
+            with self.subTest(state=state):
+                card = asks.drawing_card(self.item(), state)
+                self.assertTrue(card["note"].startswith(words), card["note"])
+                self.assertEqual(card["approve"], "")
+
+    def test_the_notes_are_shown_newest_last(self):
+        card = asks.drawing_card(self.item(round=3, asked=[
+            {"at": "t", "text": "Bigger button.", "via": "tab"},
+            {"at": "t", "text": "No heading.", "via": "cli"}]), "waits")
+        self.assertEqual((card["askedHead"], card["asked"]),
+                         ("What you asked for", ["Bigger button.", "No heading."]))
+
+    def test_a_damaged_row_raises_nothing_and_keeps_what_it_can(self):
+        for screens in (None, "x", [None], [{}], [{"areas": None}], [{"areas": [None, {}]}],
+                        [{"name": 5, "areas": [{"place": [], "parts": [None, {"kind": {}}]}]}],
+                        [{"name": "A", "states": [None, {"when": 1}], "areas": [
+                            {"place": "main", "parts": [{"kind": "x", "label": "a\x1b[2Jb"}]}]}]):
+            with self.subTest(screens=screens):
+                card = asks.drawing_card(self.item(screens=screens, asked=5, round="x"), "waits")
+                json.dumps(card)
+                for _, text in asks.drawing_lines(card):
+                    self.assertNotRegex(text, r"[\x00-\x1f]")
+        for odd in (None, 5, [], "x", {"screens": 5}, {"screens": [{"areas": [{"rows": [5]}]}]}):
+            asks.drawing_lines(odd)
+
+    def test_the_lines(self):
+        lines = asks.drawing_lines(asks.drawing_card(self.item(), "waits"))
+        self.assertEqual(lines, [
+            ["head", DRAWING["headline"]],
+            ["says", DRAWING["changes"]],
+            ["screen", "1. Reset password (New screen)"],
+            ["reach", "How to get there: The link under the sign-in form."],
+            ["area", "Main part"],
+            ["row", "Reset your password"],
+            ["row", "Email [________]   [ Send link ]"],
+            ["sub", "What happens"],
+            ["item", "Send link: Sends the email and says so."],
+            ["sub", "When it is empty or something goes wrong"],
+            ["item", "No account: The same message, so nobody learns more."],
+            ["sub", "Why it looks like this"], ["says", DRAWING["why"]],
+            ["sub", "What else was considered"], ["says", DRAWING["considered"]],
+            ["detail", "Reset password: src/app.py"],
+            ["approve", "If you approve it: The build starts from this drawing."]])
+
+    def test_every_kind_of_part_has_a_form(self):
+        self.assertEqual(set(asks.PART_FORMS), set(core.PART_KINDS))
+        self.assertEqual([place for place, _ in asks.AREA_TITLES], list(core.AREA_PLACES))
+
+    def test_no_ready_made_sentence_holds_a_factory_word(self):
+        for text in [title for _, title in asks.AREA_TITLES] + list(asks.DRAWING_NOTES.values()) \
+                + list(asks.DRAWING_HEADS.values()) + list(asks.SCREEN_TAGS.values()) \
+                + [asks.DRAWING_APPROVE]:
+            self.assertEqual(factory_words(text), [], text)
+
+    def test_the_everyday_word_screen_is_let_through_and_the_stages_forms_are_not(self):
+        self.assertEqual(factory_words("The settings screen is new."), [])
+        self.assertEqual(factory_words("It was screened."), ["screened"])
+        self.assertEqual(factory_words("The screen run dropped it."), ["screen run"])
+
+
 if __name__ == "__main__":
     unittest.main()

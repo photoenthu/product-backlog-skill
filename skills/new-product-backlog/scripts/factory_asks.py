@@ -51,9 +51,10 @@ and the build's own conduct. A build chooses how large its diff is, so it
 can bring `withheld` about and then speak to the reviewer in the part that
 is shown: the reviewer is the last to be trusted on either."""
 FACTORY_WORDS = ("one-way door", "door", "route", "hands-off", "gate", "hold", "triage", "groom",
-                 "screen", "stage", "class ")
+                 "screened", "screen run", "stage", "class ")
 """What no ready-made sentence may say. The operator knows the product, not
-the factory."""
+the factory. `screen` alone is let through: it is the product's word for what a
+user looks at, and a drawing is about nothing else."""
 
 TESTS_SHOWN = 5                 # changed tests named, then how many more
 CHECKS_SHOWN = 3                # failed checks named (factory_merge.FAILED_SHOWN)
@@ -1212,6 +1213,172 @@ def decision_lines(card, full=False) -> list:
             add("says", record["text"], "- ")
             if full:
                 add("detail", record.get("detail"))
+    return out
+
+
+# ------------------------------------------------------------ the drawing ----
+
+AREA_TITLES = (("top", "Top"), ("left", "Left"), ("main", "Main part"), ("right", "Right"),
+               ("bottom", "Bottom"), ("over", "Opens on top"))
+"""The places of core.AREA_PLACES in the order they are shown, with their
+names."""
+SCREEN_TAGS = {"new": "New screen", "changed": "Changed screen"}
+PART_FORMS = {
+    "heading": "{}", "text": "{}", "field": "{} [________]", "choice": "( ) {}",
+    "button": "[ {} ]", "link": "{} >", "list": "List: {}", "table": "Table: {}",
+    "image": "Picture: {}"}
+"""How a part reads in text. The page draws a box of its own for each kind."""
+PART_WORDS = {"list": "List", "table": "Table", "image": "Picture"}
+"""What the page writes before a label whose box alone does not say what it is."""
+DRAWING_APPROVE = "The build starts from this drawing."
+DRAWING_NOTES = {
+    "open": "Answer the questions on this item first. Then you can approve this drawing or ask "
+            "for changes.",
+    "review": "Settle the suggestion on this item first. Then you can approve this drawing or "
+              "ask for changes.",
+    "approved": "You approved this drawing. The build follows it.",
+    "elsewhere": "Nobody approved this drawing, and this item does not wait for an answer to it "
+                 "now."}
+DRAWING_HEADS = {
+    "actions": "What happens", "cases": "When it is empty or something goes wrong",
+    "why": "Why it looks like this", "considered": "What else was considered",
+    "asked": "What you asked for"}
+NEW_MARK = "  NEW"
+
+
+def _drawn_part(part, changed=False) -> dict:
+    """One part as it is shown, or {} for one with no label or no known kind.
+    It is marked as new only on a changed screen (`changed`): on a new one
+    the screen's own tag says it, whatever the record holds."""
+    label, kind = store.one_line(part.get("label"), core.PART_LABEL_MAX), part.get("kind")
+    if not label or not isinstance(kind, str) or kind not in PART_FORMS:
+        return {}
+    return {"kind": kind, "label": label, "word": PART_WORDS.get(kind, ""),
+            "new": changed and part.get("new") is True}
+
+
+def _drawn_areas(stored, changed) -> list:
+    """The areas in AREA_TITLES' order, each with its parts in rows. A part
+    with `beside` joins the row of the part before it; the first part of an
+    area starts a row whatever it says."""
+    found = _dicts(stored)
+    out = []
+    for place, title in AREA_TITLES:
+        rows = []
+        for area in found:
+            for part in _dicts(area.get("parts")) if area.get("place") == place else []:
+                shown = _drawn_part(part, changed)
+                if not shown:
+                    continue
+                if part.get("beside") is True and rows:
+                    rows[-1].append(shown)
+                else:
+                    rows.append([shown])
+        if rows:
+            out.append({"place": place, "title": title, "rows": rows})
+    return out
+
+
+def _drawn_screen(screen) -> dict:
+    actions = [f"{store.one_line(part['label'], core.PART_LABEL_MAX)}: "
+               f"{store.one_line(part.get('does'), core.PART_DOES_MAX)}"
+               for area in _dicts(screen.get("areas")) for part in _dicts(area.get("parts"))
+               if _drawn_part(part) and store.one_line(part.get("does"), core.PART_DOES_MAX)]
+    cases = []
+    for case in _dicts(screen.get("states")):
+        when = store.one_line(case.get("when"), core.CASE_WHEN_MAX)
+        shows = store.one_line(case.get("shows"), core.CASE_SHOWS_MAX)
+        if when and shows:
+            cases.append(f"{when}: {shows}")
+    reach = store.one_line(screen.get("reach"), core.SCREEN_REACH_MAX)
+    changed = screen.get("state") != "new"
+    return {"title": store.one_line(screen.get("name"), core.SCREEN_NAME_MAX) or "A screen",
+            "tag": SCREEN_TAGS["changed" if changed else "new"],
+            "reach": f"How to get there: {reach}" if reach else "",
+            "areas": _drawn_areas(screen.get("areas"), changed),
+            "actionsHead": DRAWING_HEADS["actions"] if actions else "", "actions": actions,
+            "casesHead": DRAWING_HEADS["cases"] if cases else "", "cases": cases,
+            "file": store.one_line(screen.get("file"), core.PATH_MAX)}
+
+
+def drawing_card(item, state) -> dict:
+    """The drawing on an item's row as it is shown, or None without one. All
+    of it is cleaned here again (one line, no control character, within its
+    limit): a row can arrive with a pull. `state` is what
+    factory_wireframe.state says of the row; this module cannot ask, and it
+    decides only whether the two answers are offered (`approve`) or a
+    sentence stands in their place (`note`). Never raises."""
+    record = _obj(item).get("wireframe")
+    if not isinstance(record, dict):
+        return None
+    why = store.one_line(record.get("why"), core.DRAWING_WHY_MAX)
+    considered = store.one_line(record.get("considered"), core.DRAWING_CONSIDERED_MAX)
+    asked = _lines([note.get("text") for note in _dicts(record.get("asked"))],
+                   core.DRAWING_NOTE_MAX)[-core.DRAWING_NOTES_MAX:]
+    return {"state": state if isinstance(state, str) else "",
+            "round": record["round"] if _whole(record.get("round")) else 1,
+            "headline": (store.one_line(record.get("headline"), core.DRAWING_HEADLINE_MAX)
+                         or "A drawing for this item"),
+            "changes": store.one_line(record.get("changes"), core.DRAWING_CHANGES_MAX),
+            "note": DRAWING_NOTES.get(state, "") if isinstance(state, str) else "",
+            "approve": DRAWING_APPROVE if state == "waits" else "",
+            "screens": [_drawn_screen(screen) for screen in
+                        _dicts(record.get("screens"))[:core.DRAWING_SCREENS_MAX]],
+            "whyHead": DRAWING_HEADS["why"] if why else "", "why": why,
+            "consideredHead": DRAWING_HEADS["considered"] if considered else "",
+            "considered": considered,
+            "askedHead": DRAWING_HEADS["asked"] if asked else "", "asked": asked}
+
+
+def drawing_lines(card) -> list:
+    """The card of drawing_card as [kind, text] pairs, for the command line:
+    `head`, `says`; per screen `screen`, `reach`, then per area `area` and a
+    `row` for each row of parts, one area under the other, then `sub` with
+    its `item` lines; then why, what else was considered and what the
+    operator asked for; `detail`, the file of each screen that names one; and
+    last `approve` or `note`. Never raises: what has a wrong shape is left
+    out."""
+    if not isinstance(card, dict):
+        return []
+    out = []
+
+    def add(kind, text, before=""):
+        if _text(text):
+            out.append([kind, before + text])
+
+    def listed(head, texts):
+        texts = [t for t in texts if _text(t)] if isinstance(texts, list) else []
+        if texts:
+            add("sub", head)
+            out.extend(["item", t] for t in texts)
+
+    add("head", card.get("headline"))
+    add("says", card.get("changes"))
+    screens = _dicts(card.get("screens"))
+    for n, screen in enumerate(screens, 1):
+        tag = f" ({screen['tag']})" if _text(screen.get("tag")) else ""
+        add("screen", (_text(screen.get("title")) or "A screen") + tag, f"{n}. ")
+        add("reach", screen.get("reach"))
+        for area in _dicts(screen.get("areas")):
+            add("area", area.get("title"))
+            for row in area["rows"] if isinstance(area.get("rows"), list) else []:
+                parts = [PART_FORMS[part["kind"]].format(part["label"])
+                         + (NEW_MARK if part.get("new") is True else "")
+                         for part in _dicts(row)
+                         if _text(part.get("label")) and isinstance(part.get("kind"), str)
+                         and part["kind"] in PART_FORMS]
+                add("row", "   ".join(parts))
+        listed(screen.get("actionsHead"), screen.get("actions"))
+        listed(screen.get("casesHead"), screen.get("cases"))
+    for head, key in (("whyHead", "why"), ("consideredHead", "considered")):
+        if _text(card.get(key)):
+            add("sub", card.get(head))
+            add("says", card[key])
+    listed(card.get("askedHead"), card.get("asked"))
+    for screen in screens:
+        add("detail", screen.get("file"), f"{_text(screen.get('title')) or 'A screen'}: ")
+    add("approve", card.get("approve"), "If you approve it: ")
+    add("note", card.get("note"))
     return out
 
 
