@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -669,6 +669,10 @@
           "type": "object", "additionalProperties": false, "required": ["at", "text"],
           "properties": { "at": { "type": "string" },
                           "text": { "type": "string", "minLength": 1, "maxLength": 1000 } } } },
+        "mock": { "type": "object", "additionalProperties": false, "required": ["state", "at"],
+          "properties": { "state": { "type": "string", "enum": ["asked", "made", "failed"] },
+                          "at": { "type": "string", "minLength": 1, "maxLength": 40 },
+                          "run": { "type": "string", "minLength": 1, "maxLength": 80 } } },
         "approved": { "type": "object", "additionalProperties": false, "required": ["at", "via"],
           "properties": { "at": { "type": "string", "maxLength": 40 },
                           "via": { "type": "string", "enum": ["tab", "cli"] } } }

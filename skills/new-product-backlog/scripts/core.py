@@ -42,11 +42,12 @@ PLAIN_SCHEMA_VERSION = 10      # required once a question, a decision or an assu
 WIREFRAME_SCHEMA_VERSION = 11  # required once an item is at the stage wireframe, or a row holds
                                # a drawing, triage's `screens` or what a review said of either,
                                # keys 0.21.0 does not know
+MOCK_SCHEMA_VERSION = 12       # required once a drawing carries `mock`, a key 0.22.0 does not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
                    ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
-                   WIREFRAME_SCHEMA_VERSION)
+                   WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -263,7 +264,9 @@ DRAWING_LATER_MAX = 5          # wireframe.later, the newest, each at most SEND_
 OFF_DRAWING_MAX = 12           # reviewed.offDrawing
 OFF_DRAWING_TEXT_MAX = 160     # its `what` and its `why`
 DRAWING_REVIEWED_KEYS = ("screens", "offDrawing", "undrawn")
-DRAWING_AT_MAX = 40            # wireframe.approved.at
+DRAWING_AT_MAX = 40            # wireframe.approved.at and wireframe.mock.at
+MOCK_STATES = ("asked", "made", "failed")   # wireframe.mock.state
+MOCK_RUN_MAX = 80              # wireframe.mock.run, there exactly when it was made
 
 
 class BacklogError(Exception):
@@ -1214,13 +1217,30 @@ def _validate_later_note(note, p: str) -> list[str]:
             or _strings(note, p, ("at",)) + _line_problems(note, p, {"text": SEND_BACK_NOTE_MAX}))
 
 
+def _validate_mock(record, p: str) -> list[str]:
+    """wireframe.mock: the mock page of this drawing. `asked` while it waits
+    to be made, `made` by the run `run`, or `failed`. Nothing of the page."""
+    problems = _object_problems(record, p, ("state", "at"), ("run",))
+    if problems:
+        return problems
+    if record["state"] not in MOCK_STATES:
+        problems.append(f"{p}.state: must be one of {', '.join(MOCK_STATES)}")
+    if ("run" in record) != (record["state"] == "made"):
+        problems.append(f"{p}.run: must be there exactly when the state is made")
+    for key, most in (("at", DRAWING_AT_MAX), ("run", MOCK_RUN_MAX)):
+        if key in record and not is_plain_line(record[key], most):
+            problems.append(f"{p}.{key}: must be a plain line of 1 to {most} characters")
+    return problems
+
+
 def _validate_wireframe(record, p: str) -> list[str]:
     """factory.wireframe: when and by which run it was drawn, which drawing
     of the item it is (`round`), the drawing, the operator's notes on it
     (`asked`), what they wrote after they approved it (`later`: the notes of
-    their send-backs), and once approved when and where."""
+    their send-backs), its mock page (`mock`), and once approved when and
+    where."""
     problems = _object_problems(record, p, ("at", "run", "round") + DRAWING_REQUIRED,
-                                ("considered", "asked", "later", "approved"))
+                                ("considered", "asked", "later", "mock", "approved"))
     if problems:
         return problems
     problems = _strings(record, p, ("at", "run"))
@@ -1233,6 +1253,8 @@ def _validate_wireframe(record, p: str) -> list[str]:
     if "later" in record:
         problems.extend(_some(record["later"], f"{p}.later", DRAWING_LATER_MAX,
                               _validate_later_note))
+    if "mock" in record:
+        problems.extend(_validate_mock(record["mock"], f"{p}.mock"))
     if "approved" in record:
         q = f"{p}.approved"
         problems.extend(_exact(record["approved"], q, ("at", "via"), {"at": DRAWING_AT_MAX})
@@ -1486,6 +1508,13 @@ def _needs_version_11(factory) -> bool:
                 and any(key in reviewed for key in DRAWING_REVIEWED_KEYS)))
 
 
+def _needs_version_12(factory) -> bool:
+    """A factory object that only schema version 12 can hold: a drawing with
+    `mock`. Asked of a row in any shape."""
+    drawing = factory.get("wireframe") if isinstance(factory, dict) else None
+    return isinstance(drawing, dict) and "mock" in drawing
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1497,7 +1526,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1547,6 +1576,9 @@ def validate(data: object) -> list[str]:
         problems.append("schemaVersion: must be 11 when an item is at wireframe, a factory "
                         "object has wireframe, a triage record has screens, or a reviewed "
                         "record has screens, offDrawing or undrawn")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(MOCK_SCHEMA_VERSION)] and any(
+            isinstance(it, dict) and _needs_version_12(it.get("factory")) for it in items):
+        problems.append("schemaVersion: must be 12 when a drawing has mock")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1725,10 +1757,11 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     if its build record carries `instructions` or its reviewed record
     `notPlain`, 9 if its reviewed record carries `ask`, 10 if a question,
     a decision or an assumption carries `detail`, `says` or `notice` or its
-    groom record `ask`, or 11 if the item is at the stage wireframe, or it
+    groom record `ask`, 11 if the item is at the stage wireframe, or it
     carries a drawing, a triage `screens`, or a reviewed `screens`,
-    `offDrawing` or `undrawn`. A version is never lowered. Raises (leaving `data`
-    untouched) if the result would be invalid. Returns the item."""
+    `offDrawing` or `undrawn`, or 12 if its drawing carries `mock`. A version
+    is never lowered. Raises (leaving `data` untouched) if the result would
+    be invalid. Returns the item."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
     version = data.get("schemaVersion", SCHEMA_VERSION)
@@ -1736,7 +1769,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_11(factory):
+        if _needs_version_12(factory):
+            wanted = MOCK_SCHEMA_VERSION
+        elif _needs_version_11(factory):
             wanted = WIREFRAME_SCHEMA_VERSION
         elif _needs_version_10(factory):
             wanted = PLAIN_SCHEMA_VERSION

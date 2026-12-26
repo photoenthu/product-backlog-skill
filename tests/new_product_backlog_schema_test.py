@@ -189,7 +189,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                            "why": line(core.GROOM_WHY_MAX)}})
         self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.WIREFRAME_SCHEMA_VERSION)
+                         core.MOCK_SCHEMA_VERSION)
 
     def test_the_schema_holds_the_drawing(self):
         record = SCHEMA["$defs"]["wireframe"]
@@ -200,7 +200,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         for name in (record, screen, part):
             self.assertIs(name["additionalProperties"], False)
         self.assertEqual(set(record["properties"]), set(core.DRAWING_KEYS)
-                         | {"at", "run", "round", "asked", "later", "approved"})
+                         | {"at", "run", "round", "asked", "later", "mock", "approved"})
         self.assertEqual(set(record["required"]),
                          {"at", "run", "round"} | set(core.DRAWING_REQUIRED))
         rp, sp, pp = record["properties"], screen["properties"], part["properties"]
@@ -212,6 +212,12 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(area["place"]["enum"], list(core.AREA_PLACES))
         self.assertEqual(pp["kind"]["enum"], list(core.PART_KINDS))
         self.assertEqual(asked["via"]["enum"], list(core.DRAWING_VIA))
+        mock = rp["mock"]
+        self.assertEqual((mock["additionalProperties"], mock["required"]), (False, ["state", "at"]))
+        self.assertEqual(mock["properties"], {
+            "state": {"type": "string", "enum": list(core.MOCK_STATES)},
+            "at": {"type": "string", "minLength": 1, "maxLength": core.DRAWING_AT_MAX},
+            "run": {"type": "string", "minLength": 1, "maxLength": core.MOCK_RUN_MAX}})
         self.assertEqual(rp["approved"]["properties"]["via"]["enum"], list(core.DRAWING_VIA))
         for node, most in (
                 (rp["headline"], core.DRAWING_HEADLINE_MAX),

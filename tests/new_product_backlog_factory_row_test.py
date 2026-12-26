@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 12, "5", None):
+        for version in (0, 13, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -1200,12 +1200,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 12
+        data["schemaVersion"] = 13
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 or 12", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",
@@ -1519,7 +1519,7 @@ class DrawingRecordTest(unittest.TestCase):
 
     def test_the_names_and_the_limits(self):
         self.assertEqual(core.WIREFRAME_SCHEMA_VERSION, 11)
-        self.assertEqual(core.SCHEMA_VERSIONS, tuple(range(1, 12)))
+        self.assertEqual(core.SCHEMA_VERSIONS[:11], tuple(range(1, 12)))
         self.assertEqual(core.WIREFRAME_MAX_BYTES, 12 * 1024)
         self.assertEqual(core.FACTORY_STAGES.index("wireframe"),
                          core.FACTORY_STAGES.index("decide") + 1)
@@ -1603,7 +1603,7 @@ class DrawingRecordTest(unittest.TestCase):
         main = {"place": "main", "parts": [part]}
         for words, record in (
                 ("wireframe: must be an object", []),
-                ("wireframe: unknown field(s): mock", dict(WIREFRAME, mock=1)),
+                ("wireframe: unknown field(s): picture", dict(WIREFRAME, picture=1)),
                 ("wireframe.round: must be a whole number, 1 or more", dict(WIREFRAME, round=0)),
                 ("wireframe.round: must be a whole number, 1 or more",
                  dict(WIREFRAME, round=True)),
@@ -1680,6 +1680,53 @@ class DrawingRecordTest(unittest.TestCase):
                  areas=[{"place": "main", "parts": [part] * 24}]) for n in range(3)])
         self.assertRegex(self.refused("wireframe", big),
                          r"wireframe: the drawing is \d+ bytes as JSON, at most 12288 allowed")
+
+
+class MockRecordTest(unittest.TestCase):
+    """wireframe.mock: which run made the mock page of a drawing, and when.
+    It needs version 12."""
+    set = DecisionRecordsTest.set
+    refused = DecisionRecordsTest.refused
+    AT = "2026-12-26T10:00:00Z"
+    MADE = {"state": "made", "at": AT, "run": "20261226T100000Z-wireframe-BL-001"}
+
+    def test_each_state_moves_the_file_to_version_12(self):
+        self.assertEqual((core.MOCK_SCHEMA_VERSION, core.SCHEMA_VERSIONS),
+                         (12, tuple(range(1, 13))))
+        for mock_ in ({"state": "asked", "at": self.AT}, self.MADE,
+                      {"state": "failed", "at": self.AT}):
+            with self.subTest(state=mock_["state"]):
+                data = self.set(wireframe=dict(WIREFRAME, mock=mock_))
+                self.assertEqual((data["schemaVersion"], core.validate(data)), (12, []))
+                for older in range(1, 12):
+                    data["schemaVersion"] = older
+                    self.assertEqual(core.validate(data).count(
+                        "schemaVersion: must be 12 when a drawing has mock"), 1, older)
+
+    def test_without_one_nothing_moves_and_a_version_is_never_lowered(self):
+        self.assertEqual(self.set(wireframe=WIREFRAME)["schemaVersion"], 11)
+        data = self.set(wireframe=dict(WIREFRAME, mock=self.MADE))
+        core.set_factory(data, "BL-001", dict(F, wireframe=WIREFRAME))
+        self.assertEqual((data["schemaVersion"], core.validate(data)), (12, []))
+        for damaged in (None, [], "x", 5, {}, {"wireframe": 5}, {"wireframe": ["mock"]}):
+            self.assertIs(core._needs_version_12(damaged), False)
+
+    def test_the_shapes_that_are_refused(self):
+        run = "wireframe.mock.run: must be there exactly when the state is made"
+        for words, mock_ in (
+                ("wireframe.mock: must be an object", 5),
+                ("wireframe.mock: missing required field(s): at", {"state": "asked"}),
+                ("wireframe.mock: unknown field(s): page", dict(self.MADE, page="<p>")),
+                ("wireframe.mock.state: must be one of asked, made, failed",
+                 {"state": "x", "at": self.AT}),
+                (run, {"state": "made", "at": self.AT}),
+                (run, dict(self.MADE, state="failed")),
+                ("wireframe.mock.at: must be a plain line of 1 to 40 characters",
+                 dict(self.MADE, at="x" * 41)),
+                ("wireframe.mock.run: must be a plain line of 1 to 80 characters",
+                 dict(self.MADE, run="x" * 81))):
+            with self.subTest(words=words):
+                self.assertIn(words, self.refused("wireframe", dict(WIREFRAME, mock=mock_)))
 
 
 if __name__ == "__main__":
