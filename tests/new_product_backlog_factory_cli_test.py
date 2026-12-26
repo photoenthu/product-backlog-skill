@@ -47,10 +47,15 @@ class _Cli(unittest.TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.root = Path(self._dir.name).resolve()
         self.path = self.root / "docs" / "backlog" / "product-backlog.json"
-        # Never the real machine folder: a tick would queue behind a real factory.
-        # Nor the real work folders.
-        self.env = dict(os.environ, BACKLOG_FACTORY_MACHINE_DIR=str(self.root / "machine"),
-                        BACKLOG_FACTORY_WORK_DIR=str(self.root / "work"))
+        # Never the real machine folder: a tick would queue behind a real factory,
+        # and factory.status reads it. Nor the real work folders. Set in this
+        # process too, for the tests that call the factory without the CLI.
+        patcher = mock.patch.dict(os.environ, {
+            "BACKLOG_FACTORY_MACHINE_DIR": str(self.root / "machine"),
+            "BACKLOG_FACTORY_WORK_DIR": str(self.root / "work")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.env = dict(os.environ)
         r = _run("init", str(self.path), env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
