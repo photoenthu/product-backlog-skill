@@ -322,4 +322,69 @@ An entry that says "the spec says" corrects the text above.
 
 # Settled while building
 
-(Filled by the build.)
+Entries 32 to 50 are what the build settled beyond the plan or against it. An entry that changes a
+sentence above says which. Entry 51 lists the limits that came with them.
+
+32. **"What happens" follows the drawing.** On the card the actions stand in the order the parts are
+    drawn in, and no action is listed for a part that is not drawn.
+33. **The note of a drawing nobody is asked about** reads "Nobody approved this drawing, and nothing
+    is asked of you about it now." It stands where the two buttons would be when the item is not at
+    `decide`.
+34. **A text with nothing a reader can see counts as empty.** The card uses the rule the pull
+    request's ask has: a letter or a digit that can be seen.
+35. **An earlier stage by hand, with drawings off.** The operator puts an item with an unapproved
+    drawing back at an earlier stage. When its stages are done it goes on to `build`, because the
+    mode is off: both acts are the operator's. A drawing that waits at `decide` still waits with the
+    mode off, as section 4 says.
+36. **The launcher's commit lines say "drawing" too,** everywhere they name the stage, through
+    `asks.stage_name` (`factory._settle` included). Planning entry 9 named the actions only.
+37. **The printed commands name their drawing.** The approve and the change command that `factory
+    drawing` prints carry `--since`, so one pasted late is refused when the drawing was made again.
+38. **The same answer again changes nothing about a drawing.** Same means the option, the text and
+    the note alike. A different note is a change. This narrows the second row of section 6 and
+    planning entry 4.
+39. **An item moved away and back while its drawing is made.** The run's drawing is stored as the
+    current one, although an answer changed in between. The approval is still the operator's.
+40. **A send-back's note is also kept beside a drawing whose approval was lost,** when the record
+    already holds such notes. Else a later build would follow an old note as the last word. This
+    widens planning entry 15, which says "nothing without one".
+41. **A row with no room for the notes** drops all of them, and the send-back's event says so
+    (`notesDropped`). The newest is then only in the evidence of the return.
+42. **Build, review and a redraw then read that newest note from the evidence**
+    (`operator_notes`), while the latest return is the operator's. So it is lost only at the next
+    automatic return. This narrows entry 41.
+43. **The review also looks for what was added.** A whole screen the approved drawing does not show
+    is a real difference, and so is a part or an action that changes what the user can do. This adds
+    to the sentence of section 5 on `real` ("something approved is missing or works differently").
+44. **"Nobody approved a drawing of this new screen" is read from the row** wherever a merge or an ask
+    is decided (`asks.undrawn`), not only from the record's `undrawn`. A row can arrive with a pull
+    and lack that word. This adds to section 5, where `person_merges` alone decides.
+45. **The sentence of `undrawn` is another one.** Section 5 has "It adds a screen you have not seen a
+    drawing of." That was untrue for a screen that was rearranged, and for a drawing seen but not
+    approved. It is now "It has a new or rearranged screen whose drawing you have not approved." For
+    the same cause the reason of planning entry 18 ends "or found a screen you have not approved as
+    it is".
+46. **An old note is not read as the last word.** The fallback of entry 42 skips a send-back that is
+    older than the drawing's approval: the approval answered it.
+47. **On a drawing only the paths of this computer are cut:** home folders, temporary roots and the
+    repository's root. An address inside the product and a file of the repository are shown whole,
+    because they are part of what the operator approves. This corrects the rule the other texts of
+    the board follow, where every absolute path is cut. Section 4 says only that the card cleans what
+    is stored.
+48. **Approve is refused on the page while an unsent change stands in the box,** so a note is never
+    lost silently.
+49. **An extra screen on an item with an approved drawing** is caught only when the review lists it in
+    `offDrawing`. The record's `undrawn` is for a row with no approved drawing, and code cannot see
+    a screen the review missed.
+50. **A screen with the main area alone** is drawn without the area's label and its frame: there is
+    nothing to tell it apart from.
+51. **Limits stated, beside those of section 8.**
+    - Entries 35, 39, 41 (as entry 42 narrows it) and 49.
+    - An address inside the product that starts with `/home/<word>/` or `/root/` is shortened on
+      the card, because it cannot be told from a folder of a computer. So is one that starts with a
+      temporary root (`/tmp/`).
+    - The drawing prompt and the review prompt of this release have never run for real.
+    - Not measured: what a drawing costs, how good the drawings are, and how often a real drawing run
+      goes over a limit of its result schema. The CLI enforces such a limit, and the run can then end
+      with no result.
+    - Telegram's message about a drawing has not been seen on the real service.

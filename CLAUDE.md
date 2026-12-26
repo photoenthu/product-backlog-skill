@@ -71,7 +71,8 @@ commit goes through. Run the tests, read the result, then commit.
   helpers, the Decisions tab's `dx*` helpers) follow the same self-contained rule as
   `applyFilters()` and are extracted by `editor_prompts.test.mjs`. A helper that
   needs another is handed it (`dxCards` takes `dxDeadlineText` and `dxAskLines` as
-  arguments), never a copy of it.
+  arguments), never a copy of it. A drawing's boxes are DOM (`dxDrawingEl`, no sentinels):
+  look at them in a browser.
 - All DOM is built via `createElement`/`textContent` (the `h()` helper). Never `innerHTML`
   with item text. Style is ES5-flavoured: `function () {}` not arrows, 2-space indent.
 
@@ -137,7 +138,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.7`), separate from the
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.8`), separate from the
 plugin version. Bump it when a subcommand or flag is added; `SKILL.md`, `README.md` and
 `test_version_flag` all quote it.
 
@@ -194,9 +195,12 @@ docs stage). 0.20.0 makes a pull request a person decides open with a short ask 
 `docs/superpowers/specs/2026-12-25-factory-asks-design.md`, Part 1, whose "Settled while
 planning" and "Settled while building" sections override its earlier text). 0.21.0
 does the same for the question before a build, the review card and the alerts (Part 2 of that
-spec, with its own lists in the same two sections). Two parts of sub-project 6 remain: a
-wireframe review before a build that changes a screen, and upkeep and oversight (the
-auditor).
+spec, with its own lists in the same two sections). 0.22.0 lets an item that makes a new
+screen stop for a drawing the operator approves before it is built (spec:
+`docs/superpowers/specs/2026-12-25-factory-wireframe-design.md`, Part 1, whose "Settled
+while planning" and "Settled while building" sections override its earlier text). Two parts
+of sub-project 6 remain: Part 2 of that spec (a mock page, planned as 0.23.0), then upkeep
+and oversight (the auditor).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -272,6 +276,7 @@ auditor).
   machine's stop both, and says when the second applied to every factory.
 - **`factory.SKIP_STAGES` (`decide`, `done`, `parked`) are never run**, whatever handlers
   exist. An item waiting on the operator must not be picked up by a handler by mistake.
+  `wireframe` is an ordinary handler stage: it makes the drawing, which then waits at decide.
   `merge` is not a handler stage either: the merge step (`factory_merge.tick_step`) runs on
   every tick, outside the run slot.
 - **One run at a time across the machine** (`factory_machine.py`). A slot is taken while
@@ -488,7 +493,10 @@ auditor).
   `FACTORY_RECORD_KEYS` or `METHOD_BUILD_KEYS`), a reviewed record's `ask` to 9
   (`ASK_SCHEMA_VERSION`; not a record key of its own either), and a `detail`, `says` or
   `notice` on an entry, a decision or an assumption, or a groom record's `ask`, to 10
-  (`PLAIN_SCHEMA_VERSION`; none is a record key of its own), so an
+  (`PLAIN_SCHEMA_VERSION`; none is a record key of its own), and a drawing
+  (`core.DRAWING_RECORD_KEYS`, a tuple of its own), the stage `wireframe`, `triage.screens`
+  or a reviewed record's `screens`, `offDrawing` or `undrawn` to 11
+  (`WIREFRAME_SCHEMA_VERSION`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -540,6 +548,9 @@ auditor).
 - **Mode `off` means no handler for the tick** (`factory_stages.switched_on`). `screen` has
   no mode of its own: `store.stage_mode` gives it the mode of `questions`, and `verify` and
   `review` take `build`'s (`store.FOLLOWS`; the config refuses a `mode` key on them).
+  `stages.wireframe` has two modes, `off` and `on` (`store.DRAWING_MODES`), and
+  `store.drawings_on` is the one reader of it: `stage_mode` answers `on` for a config with no
+  such block.
   Select in mode `off` does nothing and leaves the day unselected, so switching it on takes
   effect on the next tick. A test that ticks with a mode switched on and no `stages=` or
   `jobs=` (or no patch of `factory_stages.STAGES` / `JOBS`) asks the real handlers: keep
@@ -613,8 +624,9 @@ auditor).
   `telegram status` in `factory_telegram_setup.py`; what should have been said, the texts,
   quiet hours, the digest and the tick's send step in `factory_notify.py`; the reader's
   launchd job in `factory_install.py`. `factory_decisions` imports none of `factory`,
-  `factory_questions` and `factory_intake` at load, and `factory_telegram` no factory module
-  beyond `factory_store` and `factory_machine` (a test checks it). Keep the cycles out.
+  `factory_questions`, `factory_intake` and `factory_wireframe` at load, and
+  `factory_telegram` no factory module beyond `factory_store` and `factory_machine` (a test
+  checks it). Keep the cycles out.
 - **The screen writes no decision text.** Code builds every decision and assumption from the
   first run's entry (`decisions.build`). The screen's verdict picks which entries reach the
   operator; its `reason` goes into the `questions-screened` event and nowhere else, and for
@@ -654,8 +666,9 @@ auditor).
   built on it (the groom's `basis.item`, `input_hash`, `intake.stale`), does not move when
   an answer is written. Never write them outside the markers.
 - **A re-groom clears the decision records and the brief's sections.** `groom_next` clears
-  `questions`, `decisions`, `assumptions` and `confirmedAt` (and the concern), and strips
-  the "Decisions" and "Assumptions" sections from the description (`without_sections`);
+  `questions`, `decisions`, `assumptions`, `confirmedAt` and the drawing (and the concern),
+  and strips the "Decisions" and "Assumptions" sections from the description
+  (`without_sections`);
   `place_after_screen` strips them where it clears the records. `tooVague` stays, so a
   second too-vague screen reaches the operator. Only answers kept as precedents come back
   (not `--no-precedent`, not a default). Why: a brief that still says "Answer: Option b"
@@ -734,10 +747,12 @@ auditor).
   config, or an edit that names a migration, came after the screen's stored flag.
 - **An item leaves `decide` only if it was screened during its current stay**
   (`ready_to_leave`: `screenedAt`, and `confirmedAt` or mode `on` with `_screened_here`,
-  `screenedAt` not before `stageSince`); `factory._staged` drops `confirmedAt`. Why: an
+  `screenedAt` not before `stageSince`), and never while a drawing on it waits (below);
+  `factory._staged` drops `confirmedAt`. Why: an
   item the operator put at decide by hand, or one confirmed in an earlier stay, was moved
   to `build` by the next tick. Such an item takes no deadline default either
-  (`_takes_defaults`), and `_staged` sets `deadline` to None on every open decision.
+  (`_takes_defaults`), nor does one that has a drawing, and `_staged` sets `deadline` to None
+  on every open decision.
   Telegram reads only `deadline`; `factory decisions` and the tab use
   `decisions.waits_text`, which also reads the stage, `screenedAt` and the row's door, and
   say it waits.
@@ -1478,9 +1493,10 @@ auditor).
   reviewed record keeps it, and `person_merges` is true for it: `escalate` makes the pull
   request the operator's with the existing reason `escalated`. A `changes` may rest on an
   entry alone and goes back to build; `evidence` puts `unfinished` first, then the blocking
-  findings, the `not plain` lines and the other findings, so the cut at `core.EVIDENCE_MAX`
-  never drops a blocker for them. Why: whether a line is a fact is a model's question, and a
-  required answer is how code holds a model to asking it.
+  findings, the real differences from a drawing, the `not plain` lines and the other
+  findings, so the cut at `core.EVIDENCE_MAX` never drops a blocker for them. Why: whether a
+  line is a fact is a model's question, and a required answer is how code holds a model to
+  asking it.
 - **An allowed edit adds no gate of its own.** `change_classes` and `_door` are asked about
   the changed paths without the edits (`without_edits`), so an edit adds no class and no
   unclassed marker; a change of nothing but instruction files has no class at all, and the
@@ -1529,17 +1545,19 @@ auditor).
   neither says anything, and a test ties the tab's sentence to doctor's words. `factory
   status` prints no stage modes, so it has no line for this; its `--json` carries the
   config.
-- **The mode's prompt text is two files, and `notes` is pinned to 0.18.1.**
+- **The mode's prompt text is two files, and what `notes` reads is pinned.**
   `factory_prompts/instructions_notes.md` and `instructions_edit.md` hold one section per
   prompt (`build`, `build_full`, `review`, `build_agents/implementer`,
   `build_agents/reviewer`), and a section one part for each `{instructions}` line of its
   prompt: `build` and `build_full` two, `review` five, each role one. `stages.filled(name,
   mode)` replaces the marks in order and refuses a count that differs, and
   `build.roles(model, mode)` fills the two role prompts. A test compares every filled
-  `notes` prompt but the review's with the copy of 0.18.1's prompt under
-  `tests/fixtures/prompts_0_18_1/`. The review prompt gained the ask in 0.20.0, so its copy
-  is `tests/fixtures/prompts_notes/review.md`, written from this release, and a test holds
-  that its `notes` and `edit` fillings differ only at the `{instructions}` lines.
+  `notes` prompt with a kept copy. The two role prompts are still 0.18.1's
+  (`tests/fixtures/prompts_0_18_1/build_agents/`). The other three moved on, the review's
+  with the ask (0.20.0) and all three with the drawing (0.22.0), so their copies are in
+  `tests/fixtures/prompts_notes/` (`build.md`, `build_full.md`, `review.md`), written again
+  with each release that changes them on purpose, and a test holds that the `notes` and
+  `edit` fillings differ only at the `{instructions}` lines.
   Change a `notes` section and those tests fail: they are the promise that a project in
   `notes` reads nothing of the instruction edit.
 - **Two points the maintainer has not ruled on.** Open, both stated limits of the spec.
@@ -1610,6 +1628,10 @@ auditor).
   reason that came after the review (`LATE`). Why: the ask replaced the list of reasons, so
   a reason the review forgot would be seen by nobody. `always_look` holds a review's point
   under "Before you merge" where being wrong is costly, but its words stay the review's.
+  What a review's own record can bring is `OUTCOMES`: `escalated`, `not-plain`, `unfinished`,
+  `undrawn`, `off-drawing` and `screen-changed`, the last alone (`NOT_A_LOOK`) not always
+  something to look at. `outcomes` takes the whole `factory` object, not the reviewed record:
+  `undrawn` is read from the row.
 - **`withheld` and `tried-to-push` are always code's** (`CODE_SAYS`): `kept` drops a
   review's point about either and counts it, so a stored row that holds one is cleaned too.
   Why: a build chooses how large its diff is, so it can bring `withheld` about and then
@@ -1640,8 +1662,10 @@ auditor).
   same rule written again for the page, and `AskLinesTabTest` runs both, through node, on
   the same asks, the damaged ones included. Change both. The test is skipped without node.
 - **No factory word in a sentence the operator reads first** (`FACTORY_WORDS`: door, route,
-  hands-off, gate, hold, triage, groom, screen, stage, class). A test holds every ready-made
-  sentence to it. Nothing checks a model's sentences: the voice is asked for in the prompt.
+  hands-off, gate, hold, triage, groom, screened, screen run, stage, class). `screen` alone is
+  let through since 0.22.0: it is the product's word for what a user looks at. A test holds
+  every ready-made sentence to it. Nothing checks a model's sentences: the voice is asked for
+  in the prompt.
   A new sentence goes into `SENTENCES`, not into a surface.
 - **What was shown before is one step away, not gone.** GitHub's fold holds the build's
   summary, its choices, the decisions, the assumptions, the verification, the review, the
@@ -1841,6 +1865,111 @@ auditor).
   only when they are written (`DETAIL_ROOM`, `ASK_ROOM`). An assumed entry whose kept `detail`
   names a flag word stays an assumption, while an entry whose `detail` was dropped and named one
   becomes a question only the operator settles: both are intended, so do not "fix" one side.
+
+### The drawing (approved before a build that makes a new screen)
+
+- **Where things live.** `factory_wireframe.py` holds the stage (`wireframe_input`,
+  `wireframe_validate`, `wireframe_next`, built with `stage_spec`, so read-only), what reads a
+  row (`target`, `approved`, `drawing_waits`, `state`, `item_state`, `operator_notes`,
+  `kept_note`, `unapproved`, `dropped`, `where`) and the operator's two actions (`approve`,
+  `ask_change`). `factory_stages` loads it at its end; it imports neither `factory` nor
+  `factory_intake` at load. The card's words and order are `factory_asks.drawing_card` and
+  `drawing_lines`; the prompt is `factory_prompts/wireframe.md`; what a drawing may hold is
+  `core.drawing_problems`, which the stage's validator and the row's check both ask. The
+  server's route is `POST /api/factory/drawing`, the command `factory drawing`.
+- **"Drawing" is the reader's word, `wireframe` the code's.** `asks.stage_name` (and
+  `fxStageName` in the page) is the one place that turns the stage's name into the word, the
+  launcher's commit lines included. The name stays where it is typed (`set-stage`, the config)
+  and in the raw event log. No text an operator reads says "wireframe stage".
+- **One function decides where an item bound for `build` goes** (`target(obj, cfg)`):
+  `wireframe` while drawings are on, triage said `new` and no approved drawing is on the row.
+  Every placement made by code asks it. An AST test lists the only functions that may name
+  `build`: `factory_build.back`, `factory_merge.send_back`, `factory_merge._apply` (each
+  returns an item to a build it had) and `factory_wireframe.approve`. `factory set-stage <id>
+  build` is the operator's word and is not redirected; the review then finds the screen
+  `undrawn`. Why: more places moved an item to `build` than the design had counted, and one
+  that forgot to ask would build a screen nobody saw.
+- **Nothing but the operator approves a drawing**, in the tab or on the command line: no tick,
+  no default, no Continue, no Telegram button and no field of a run's result.
+  `ready_to_leave` is false while a drawing waits, in every mode of questions, and `confirm`
+  refuses. An item with a drawing takes no deadline default either (`_takes_defaults`), and
+  `waits_text` says so. `approve` moves the item itself: it does not ask `ready_to_leave` and
+  writes no `confirmedAt`. Why: an item triage sent straight to a drawing was never screened
+  and has nothing to confirm.
+- **Both actions refuse what the operator did not see** (`_acting`): a changed `since`
+  (`intake.Changed`, 409), a closed item, no drawing, one approved already, an item not at
+  decide, a suggestion or a question that comes first, and last a damaged file. The commands
+  that `factory drawing` prints carry `--since`, so a pasted approval names the drawing it was
+  printed under. The page refuses Approve while an unsent change stands in the box. Both
+  actions take no lock; each caller takes `core.write_lock` once around one call.
+- **What shows or counts a drawing asks `item_state`, not `state`.** It adds `closed`: a
+  shipped or discarded item is asked nothing, whatever its row says. The board, `status`'s
+  `drawings`, the digest, the alert and the page's `dxCount` agree because of it.
+- **When a drawing stops counting.** A groom that ran and a new round of questions clear it
+  with its notes. An answer given or changed after it was drawn, or a disputed assumption,
+  takes the approval away and sends the item for a new drawing (from `build` only when it was
+  approved; at decide once nothing is open and no review waits). `factory._staged` takes the
+  approval away at a stage before `build` and keeps the drawing. A send-back to build keeps
+  both, and `leave` clears it with the other records. `wireframe-dropped` says
+  why: `groomed-again`, `asked-again`, `answer-changed`. The same answer given again (option,
+  text and note alike, `_same_answer`) changes nothing.
+- **The operator's note on a send-back wins over the drawing** (the maintainer's rule of
+  2026-12-25). `kept_note` puts it in `wireframe.later` (the last `core.DRAWING_LATER_MAX`)
+  beside an approved drawing, or beside one whose approval was lost when it already holds such
+  notes, so the newest is never the one missing. Build and review get the list as
+  `operatorNotes`, a redraw gets it among its `notes`, and `approve` clears it: the approval is
+  then the newer word. Why not `rework` alone: it holds the latest return only, and the next
+  automatic one would lose the note. A row with no room is written without the whole list
+  (`notesDropped` in the event), because older notes without the newest would be followed as
+  the last word; `operator_notes` then reads the newest from the operator's own return, unless
+  that is older than the approval.
+- **`stages.wireframe.mode` off hides nothing.** A drawing that waits still waits and both
+  actions work; an item at `wireframe` stays there and `factory status` names it with the way
+  on. A changed answer sends an item for a new drawing with the mode off too. With the mode
+  off triage keeps no `screens`, so such a project's file keeps its version. There is no
+  `report`: a drawing nobody waits for would be paid for and never looked at.
+- **The review compares by what its prepare wrote** (the facts' `asksScreens` and `drawn`),
+  never by the config of the moment. `screens` is required while the project uses drawings,
+  `offDrawing` when an approved drawing was there, and each is refused otherwise. An entry
+  names what is missing or different, and what was added: a whole screen the drawing does not
+  show is `real`. A `real` entry refuses a `pass` and goes back as evidence. Any entry, and
+  `undrawn`, makes the merge a person's, with the stored reason `escalated` (its words in
+  `REASON_WORDS` name the case). Why any entry: the operator approved something else, and a
+  difference the factory merged alone would be read by nobody.
+- **`undrawn` is read from the row** (`asks.undrawn`), wherever a merge or an ask is decided:
+  the record's own word, or `screens` `new` with no approved drawing. Why: a row can arrive
+  with a pull and lack the word.
+- **`NEW` marks parts on a changed screen only** (`_drawn_part`), whatever the record holds: on
+  a new screen the tag says it. "What happens" follows the order the parts are drawn in and
+  lists no action of a part that is not drawn. A screen with the main area alone is drawn
+  without the area's label and frame.
+- **On a drawing only this computer's paths are cut** (`factory_git.cut_local_paths`: home
+  folders, temporary roots, the repository's root). An address inside the product
+  ("/settings/account") and a file of the repository are shown whole: they are part of what the
+  operator approves. Everything else on the board goes through `cut_paths` as before.
+- **The page holds no words of a drawing** but its buttons, the field's label and the marks: the
+  server sends the card ready-made (`drawingAsk`). It draws boxes with `h()`; a part of a drawing
+  is never a control. No event, no Telegram message and no commit line holds a drawing's text or
+  a note.
+- **What is measured and what is not.** Seen while building: the card in headless Chrome on a
+  temporary project, wide and narrow, with hostile text and a refused stale approval; and the
+  isolation test's fourth walk with fake runs (a change asked for on the command line, a second
+  drawing, an approval in the tab, a build, a small difference that makes the merge the
+  operator's, and a send-back whose note reaches the later builds and reviews). Not measured:
+  the drawing prompt and the new review prompt have never run for real, so neither a drawing's
+  cost, its length and its quality, nor how often a run goes over a limit of its schema
+  (`WIREFRAME_SCHEMA` carries limits, unlike the review's `ask`: the CLI enforces them and the
+  run can then end with no result), nor how often triage says `new` when it should, nor how
+  well a review compares or a build follows a drawing; and the message on the real Telegram
+  service. Never write that a build with a drawing is as good as a manual one. Stated limits:
+  the review reads code and cannot see a page; an extra screen on an item with an approved
+  drawing is caught only when the review lists it in `offDrawing`; an item triaged before the
+  switch goes on without a drawing; with drawings off, an item with an unapproved drawing that
+  the operator puts back at an earlier stage goes on to `build` when its stages are done (both
+  acts are the operator's); a drawing run whose item was moved away and back meanwhile is stored
+  as current although an answer changed in between; on a row with no room the notes beside the
+  drawing are lost at the next automatic return; an address inside the product that starts with
+  `/home/<word>/`, `/root/` or a temporary root is shortened.
 
 ## `gitsync.py`: commit by explicit path, only ever
 
