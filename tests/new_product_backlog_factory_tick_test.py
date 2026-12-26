@@ -1094,6 +1094,9 @@ class HandlerFailureTest(Project):
                 ("its own stage", lambda item, now: "groom"),
                 ("an unknown stage", lambda item, now: "nowhere"),
                 ("a park", lambda item, now: {"park": "why"}),
+                ("parked by name", lambda item, now: "parked"),
+                ("parked by name, with a record", lambda item, now: {
+                    "stage": "parked", "factory": {"concern": "x"}}),
                 ("an edit", lambda item, now: {"stage": "decide", "edits": {"name": "x"}}),
                 ("a row core refuses", lambda item, now: {
                     "stage": "decide", "factory": {"concern": "x" * 5000}})):
@@ -1112,8 +1115,9 @@ class HandlerFailureTest(Project):
                     factory._item_failed(self.path, store.load_config(self.path), "groom", self.a,
                                          "broken", NOW)
                 state = self.factory_of(self.a)
-                self.assertEqual((state["stage"], state["parkedReason"]),
+                self.assertEqual((state["stage"], state.get("parkedReason")),
                                  ("parked", "groom failed 2 times: broken"))
+                self.assertNotIn("concern", state)
                 self.assertEqual(core.get_item(core.load(self.path), self.a)["name"], "A")
 
     def test_attempts_of_a_wrong_shape_count_as_none(self):

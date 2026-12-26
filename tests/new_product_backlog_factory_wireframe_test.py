@@ -880,6 +880,84 @@ class MockTest(Project):
         self.assertEqual((self.obj()["stage"], wireframe.mock_of(self.obj())["state"]),
                          ("decide", "failed"))
 
+    def with_probe(self):
+        """One attempt, and a probe that just passed."""
+        cfg = store.load_config(self.path)
+        cfg.update(maxAttempts=1, probe=dict(cfg["probe"], enabled=True))
+        store.save_config(self.path, cfg)
+        self.assertEqual(self.go(good(None), 5)["stage"], "probe")
+
+    def go(self, run, minutes, probe=None):
+        """A tick in which a run of the item gives `run`, and the probe
+        `probe` (it passes when none is given)."""
+        return factory.tick(self.path, jobs={}, now=self.AT + timedelta(minutes=minutes),
+                            runner=lambda spec, **kw: (
+                                run if spec["prompt"] != factory.PROBE_PROMPT
+                                else probe or good(None)))
+
+    def asked_still(self):
+        """The request is as it was made, and nothing is counted."""
+        obj = self.obj()
+        self.assertEqual((obj["stage"], obj["wireframe"]), ("wireframe", with_mock(
+            WIREFRAME, state="asked", at="2026-12-25T13:00:00Z")))
+        self.assertEqual(obj["attempts"].get("wireframe", 0), 0)
+
+    def back_without_a_page(self):
+        obj = self.obj()
+        self.assertEqual((obj["stage"], wireframe.mock_of(obj)["state"]), ("decide", "failed"))
+        self.assertEqual({k: v for k, v in obj["wireframe"].items() if k != "mock"}, WIREFRAME)
+        self.assertTrue(wireframe.drawing_waits(obj))
+
+    # An outage, and a run that ended with nothing to say why.
+    OUTAGE = dict(good(None), exitCode=1, result=dict(
+        good(None)["result"], subtype="error", is_error=True, api_error_status=529,
+        result="API Error: 529 overloaded"))
+    SILENT = dict(good(None), exitCode=1, result=None, error="claude exited 1")
+
+    def test_a_stop_during_the_run_leaves_the_request(self):
+        self.put()
+        self.ask()
+        result = self.tick({"page": PAGE}, during=lambda: store.set_stop(self.path, "cli"))
+        self.assertEqual(result["result"], "stopped")
+        self.asked_still()
+        store.clear_stop(self.path)
+        self.assertEqual(self.tick({"page": PAGE}, minutes=20)["result"], "ok")
+        self.assertEqual(wireframe.mock_of(self.obj())["state"], "made")
+
+    def test_a_hold_leaves_the_request_and_its_third_time_gives_the_drawing_back(self):
+        self.put()
+        self.ask()
+        self.with_probe()
+        minutes = 10
+        for n in (1, 2, 3):
+            self.go(self.OUTAGE, minutes)
+            state = store.load_state(self.path)
+            if n == factory.HELD_LIMIT:
+                break
+            self.assertEqual((state["hold"]["kind"], state["heldItems"][self.a]["count"]),
+                             ("service", n))
+            self.asked_still()
+            self.assertEqual(self.go(self.OUTAGE, minutes + 400)["stage"], "probe")   # it passes
+            minutes += 410
+        self.back_without_a_page()
+
+    def test_an_unexplained_failure_waits_for_the_probe(self):
+        # A probe fails when it ends with no result at all.
+        for probe, counted in ((self.SILENT, False), (good(None), True)):
+            with self.subTest(counted=counted):
+                store.save_state(self.path, copy.deepcopy(store.EMPTY_STATE))
+                self.put()
+                self.ask()
+                self.with_probe()
+                self.assertEqual(self.go(self.SILENT, 10)["result"], "awaiting-probe")
+                self.asked_still()
+                self.assertEqual(self.go(self.SILENT, 20, probe)["stage"], "probe")
+                self.assertIsNone(store.load_state(self.path)["suspect"])
+                if counted:
+                    self.back_without_a_page()
+                else:
+                    self.asked_still()
+
     def test_a_drawing_that_cannot_be_made_is_parked_as_ever(self):
         self.put(stage="wireframe", wireframe=None)
         cfg = dict(store.load_config(self.path), maxAttempts=1)

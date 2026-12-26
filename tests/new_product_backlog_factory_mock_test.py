@@ -5,9 +5,11 @@ import os
 import random
 import sys
 import tempfile
+import time
 import unittest
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "skills" / "new-product-backlog" / "scripts"
@@ -165,6 +167,66 @@ class CheckTest(unittest.TestCase):
                 page, problems = mocks.checked(text)
                 self.assertEqual(page is None, bool(problems))
 
+    def test_a_control_character_written_as_an_entity_is_left_out(self):
+        """Left out before anything is checked: what it stood between is then
+        read as the browser will read it."""
+        for code in ("&#12;", "&#129;", "&#x8d;", "&#127;"):
+            with self.subTest(code=code):
+                page, problems = self.body(f"<p title='a{code}b' style='color:r{code}ed'>c{code}d</p>"
+                                           f"<a href='#x{code}y'>e</a><textarea>f{code}g</textarea>")
+                self.assertEqual(problems, [])
+                self.assertIn('<p title="ab" style="color:red">cd</p><a href="#xy">e</a>'
+                              "<textarea>fg</textarea>", page)
+                self.assertEqual(mocks.checked(page), (page, []))
+                self.refused(f"<p style='background:u{code}rl(//x)'>x</p>",
+                             "a style names an address: only a picture written as data: is allowed")
+                self.refused(f"<p style='a:/{code}* x'>x</p>",
+                             "a style holds a comment that does not end")
+
+    def test_a_page_with_a_control_character_never_comes_out(self):
+        with mock.patch.object(mocks, "_plain", lambda text: text):     # a way in nobody saw
+            self.assertEqual(self.body("a&#12;b"), (None, ["it holds a control character"]))
+
+    # What is repeated to PAGE_MAX: (before it, the piece, after it).
+    REPEATED = (
+        [("<style>", piece, end) for end in ("</style>", "x}</style>", "") for piece in (
+            "a", "-", "{", "}", ";", ":", "(", ")", "a(", "/*", "/* ", "/**/", "*/", "/", "*", "@",
+            "@media ", "@a", "url(", "url(data:image/png;base64,A)", "url( ", "\\", "&", "'", '"',
+            " ", "\n", "calc(", "a{}", "&#12;")]
+        + [("<style>a{b:url(" + quote + "data:image/png;base64,A", piece, end + "}</style>")
+           for quote in ("", '"') for piece in ("A", " ", "A ", " =")
+           for end in ("", ")", "x)", '")', '" x')]
+        + [(before, piece, after) for before, after in (
+            ("<p style='", "'>x</p>"), ("<p title='", "'>x</p>"), ("<svg><path d='", "'></path></svg>"),
+            ("<svg class='", "'></svg>"), ("<a href='#", "'>x</a>"),
+            ("<img src='data:image/png;base64,", "'>"), ("<title>", "</title>"),
+            ("<textarea>", "</textarea>"), ("<!--", "-->"), ("<p ", ">"))
+           for piece in ("a", "a ", " ", "/* ", "(", "a(", "url(", "&", "&#12;", "&amp;", "A", "a=1 ",
+                         "a=b on=c ")]
+        + [("", piece, after) for after in ("", "</i>", "</svg>") for piece in (
+            "<b>", "<p>", "</i>", "<b></b>", "<b></i>", "<svg>", "<svg></svg>", "<ul><li>", "<br>",
+            "<b/>", "<script>", "<x>", "</x>", "<style></style>", "<title></title>", "&", "&#12;",
+            "&lt;", "a", " ", ">", '"', "<!---->", "<!doctype html>", "<p a=1 b='2'>")]
+        + [("<svg>", piece, after) for after in ("", "</svg>") for piece in (
+            "<g>", "</g>", "<g></g>", "<path/>", "</b>", "a")]
+        + [("<b>" * 9000, "</i>", ""), ("<b>" * 9000, "</b>", ""), ("<svg>" + "<g>" * 9000, "<g/>", "")])
+    # Never closed: the parser of an older Python is slow by itself on these
+    # (up to half a minute), and nothing here can help it.
+    UNCLOSED = [("", piece, "") for piece in (
+        "<", "<a ", "<a a ", "<p/", "</", "</a ", "<!", "<!--", "<?", "<![", "<a b='", "<a b=", "<a\n",
+        "<style>", "<title>", "<textarea>", "<style></", "<title></", "&#", "]]>")]
+
+    def test_no_page_within_the_size_takes_long(self):
+        """The editor's status reads and checks a kept page each time."""
+        for before, piece, after in self.REPEATED + (
+                self.UNCLOSED if sys.version_info >= (3, 14) else []):
+            room = mocks.PAGE_MAX - len(before) - len(after)
+            page = before + piece * (room // len(piece)) + after
+            start = time.perf_counter()
+            mocks.checked(page)
+            took = time.perf_counter() - start
+            self.assertLess(took, 2, (before[:40], piece, after))
+
     def test_the_size_is_bounded_before_and_after(self):
         self.assertEqual(mocks.PAGE_MAX, 65536)
         self.assertEqual(mocks.checked("x" * 65537),
@@ -191,6 +253,8 @@ class CheckTest(unittest.TestCase):
                   "<textarea>", "</textarea>", "<script>", "<", ">", "&lt;script&gt;", "/*", "*/",
                   "<a href='#x'>", "<p title='</title><script>'>", "url(", ")", "x", "]]>", "<!--",
                   "-->", "<![CDATA[", "<path d='M0'>", "</br>", "<select>", "</div", "\n", "'",
+                  "&#12;", "&#129;", "&#x8d;", "<p title='a&#12;b' style='c:u&#129;rl&#x8d;(x)'>",
+                  "<p style='c:d&#12;'>", "<style>a{b:&#12;c}</style>",
                   "<table>", "<p style='color:red'>", "&#60;img src=x&#62;", "@media", "{}"]
         rolls = random.Random(23)
 

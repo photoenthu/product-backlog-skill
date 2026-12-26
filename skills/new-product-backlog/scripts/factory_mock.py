@@ -14,6 +14,7 @@ import html
 import os
 import re
 import stat
+from collections import Counter
 from html.parser import HTMLParser
 
 import core
@@ -73,17 +74,41 @@ FUNCTIONS = frozenset(
     "counters attr not is where has nth-child nth-last-child nth-of-type nth-last-of-type lang dir "
     "url media supports".split())
 AT_RULES = ("media", "supports", "keyframes")
-_FUNCTION = re.compile(r"([\w-]*)\(")
+# Each of these reads a page of any shape in one pass: what they read is a
+# model's text of up to PAGE_MAX, and the editor waits for it. So a word is
+# tried from its start only, and no two repeats in a row can take the same text.
+_FUNCTION = re.compile(r"(?<![\w-])([\w-]*)\(")
 _AT_RULE = re.compile(r"@([\w-]*)")
-_URL = re.compile(r"url\(\s*([\"']?)data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+"
-                  r"\1\s*\)", re.I)
+_DATA = r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+"
+_URL = re.compile(rf"url\(\s*(?:([\"']){_DATA}\1\s*|{_DATA})\)", re.I)
 _CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _plain(text: str) -> str:
+    """`text` without the control characters an entity (&#12;) can write. Asked
+    before anything is checked, so that what they stood between is read here
+    as it is written."""
+    return _CONTROL.sub("", text)
+
+
+def _uncommented(text: str):
+    """A style with a space for each comment, or None when one does not end."""
+    out, at = [], 0
+    while True:
+        start = text.find("/*", at)
+        if start < 0:
+            return "".join(out) + text[at:]
+        out += [text[at:start], " "]
+        end = text.find("*/", start + 2)
+        if end < 0:
+            return None
+        at = end + 2
 
 
 def _style(text: str) -> tuple:
     """(the style without its comments, a problem or None)."""
-    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
-    if "/*" in text:
+    text = _uncommented(text)
+    if text is None:
         return "", "a style holds a comment that does not end"
     if "\\" in text or "<" in text:
         return "", "a style holds a backslash or a <"
@@ -105,6 +130,7 @@ class _Page(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.out, self.problems, self.open = [], [], []
+        self.count = Counter()          # how often each element is in self.open
         self.sheet = []                 # the text of the style that is open
 
     def refuse(self, why: str) -> None:
@@ -114,7 +140,7 @@ class _Page(HTMLParser):
     # ---- elements
 
     def handle_starttag(self, tag, attrs):
-        drawn = "svg" in self.open
+        drawn = self.count["svg"] > 0
         if self.open and self.open[-1] in TEXT_ONLY:
             return self.refuse(f"<{self.open[-1]}> may hold text only")
         if tag not in (SHAPES if drawn else ELEMENTS):
@@ -127,6 +153,7 @@ class _Page(HTMLParser):
             for name, value in kept) + ">")
         if tag not in VOID:
             self.open.append(tag)
+            self.count[tag] += 1
 
     def handle_startendtag(self, tag, attrs):
         before = len(self.open)
@@ -135,12 +162,13 @@ class _Page(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
-        if tag in VOID or tag not in self.open:
-            if "svg" in self.open:          # a browser may leave the svg here: we would not know
+        if tag in VOID or not self.count[tag]:
+            if self.count["svg"]:           # a browser may leave the svg here: we would not know
                 self.refuse("a tag in an svg closes something that is not open")
             return                          # it closes nothing
         while self.open:
             last = self.open.pop()
+            self.count[last] -= 1
             if last == "style":             # whole: the parser gives it in pieces
                 clean, problem = _style("".join(self.sheet))
                 self.sheet = []
@@ -159,6 +187,7 @@ class _Page(HTMLParser):
             if name in seen:
                 continue                    # a browser keeps the first
             seen.add(name)
+            value = value if value is None else _plain(value)
             text = value or ""
             if name.startswith("on"):
                 self.refuse("an on... attribute is not allowed")
@@ -188,6 +217,7 @@ class _Page(HTMLParser):
     # ---- everything else
 
     def handle_data(self, data):
+        data = _plain(data)
         if self.open and self.open[-1] == "style":
             self.sheet.append(data)
         else:
@@ -204,7 +234,11 @@ class _Page(HTMLParser):
         self.refuse("a declaration other than <!doctype html> is not allowed")
 
 
-def _too_large(text: str):
+def _unfit(text: str):
+    """What is wrong with a page as a whole, or None: asked of what came and
+    of what is written."""
+    if store.SURROGATES.search(text) or _CONTROL.search(text):
+        return "it holds a control character"
     size = len(text.encode("utf-8"))
     return f"it is {size:,} bytes, at most {PAGE_MAX:,} allowed" if size > PAGE_MAX else None
 
@@ -216,9 +250,7 @@ def checked(text) -> tuple:
     raises."""
     if not isinstance(text, str) or not text.strip():
         return None, ["it is empty"]
-    if store.SURROGATES.search(text) or _CONTROL.search(text):
-        return None, ["it holds a control character"]
-    problem = _too_large(text)
+    problem = _unfit(text)
     if problem:
         return None, [problem]
     page = _Page()
@@ -227,12 +259,12 @@ def checked(text) -> tuple:
         page.close()
     except Exception:       # html.parser raises several kinds, and they differ by version
         return None, ["it is not HTML that can be read"]
-    if "style" in page.open or "svg" in page.open:
+    if page.count["style"] or page.count["svg"]:
         page.refuse("a style or an svg does not end")
     if page.problems:
         return None, page.problems[:PROBLEMS_MAX]
     out = "<!doctype html>\n" + "".join(page.out).strip() + "\n"
-    problem = _too_large(out)
+    problem = _unfit(out)
     return (None, [problem]) if problem else (out, [])
 
 

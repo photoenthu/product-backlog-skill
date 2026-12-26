@@ -199,7 +199,8 @@ A handler is a dict of three callables and some optional keys:
               returns, with a stage. Asked when the item's last failed
               attempt would park it: the item then goes to that stage with
               those records, the failure is logged as any other, and
-              nothing is parked. None, a raise or a bad answer parks it.
+              nothing is parked. None, a raise or a bad answer ("parked"
+              is one) parks it as ever.
   "prepare":  optional, for a stage only (never a job or the probe).
               (item, cfg, ctx) -> None, asked once per run after every
               admission check, inside the machine's run slot, before input
@@ -2183,7 +2184,7 @@ def _gave_up(work, data, item, state, now):
         if answer is None:
             return None
         target, record, edits, found, park = _read_answer(answer, work["stage"], "gaveUp")
-        if edits or park is not None:
+        if edits or park is not None or target == "parked":     # parking says why, below
             return None
         core.set_factory(data, item["id"], _entered(state, target, record, now))
     except Exception:               # refused by core, too: set_factory then wrote nothing
