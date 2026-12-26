@@ -130,6 +130,51 @@ class ConfigTest(_Project):
             store.load_config(self.path)
 
 
+class DrawingsSwitchTest(unittest.TestCase):
+    def problems(self, **over):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        cfg["stages"]["wireframe"].update(over)
+        return store.validate_config(cfg)
+
+    def test_the_block_ships_switched_off(self):
+        self.assertEqual(store.DEFAULT_CONFIG["stages"]["wireframe"], {
+            "mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
+            "timeoutSeconds": 1200})
+        names = list(store.DEFAULT_CONFIG["stages"])
+        self.assertEqual(names.index("wireframe"), names.index("screen") + 1)
+
+    def test_off_and_on_are_the_two_modes(self):
+        for mode in ("off", "on"):
+            self.assertEqual(self.problems(mode=mode), [])
+        self.assertEqual(self.problems(mode="report"), [
+            "config.stages.wireframe.mode: must be off or on (a drawing nobody waits for would "
+            "be paid for and never looked at)"])
+
+    def test_the_other_settings_are_held_as_every_stages_are(self):
+        for key, bad in (("model", "claude-opus-5-5"), ("maxTurns", 0), ("maxBudgetUsd", 0),
+                         ("timeoutSeconds", 5)):
+            with self.subTest(key=key):
+                self.assertEqual(len(self.problems(**{key: bad})), 1)
+
+    def test_a_config_saved_by_an_older_plugin_reads_as_off(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "product-backlog.json"
+            cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+            del cfg["stages"]["wireframe"]
+            store.factory_dir(path).mkdir()
+            (store.factory_dir(path) / "config.json").write_text(json.dumps(cfg))
+            self.assertEqual(store.load_config(path)["stages"]["wireframe"]["mode"], "off")
+
+    def test_anything_unclear_is_off(self):
+        on = copy.deepcopy(store.DEFAULT_CONFIG)
+        on["stages"]["wireframe"]["mode"] = "on"
+        self.assertIs(store.drawings_on(on), True)
+        for cfg in (None, [], {}, {"stages": None}, {"stages": {}}, {"stages": {"wireframe": 1}},
+                    {"stages": {"wireframe": {}}}, {"stages": {"wireframe": {"mode": "report"}}},
+                    store.DEFAULT_CONFIG):
+            self.assertIs(store.drawings_on(cfg), False)
+
+
 class StagesConfigTest(_Project):
     STAGES = {
         "prioritize": {"mode": "off", "model": "opus", "maxTurns": 60,
@@ -143,6 +188,8 @@ class StagesConfigTest(_Project):
                       "timeoutSeconds": 1200},
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
+        "wireframe": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
+                      "timeoutSeconds": 1200},
         "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
                   "maxInstructionLines": 40, "byComplexity": {
             "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,

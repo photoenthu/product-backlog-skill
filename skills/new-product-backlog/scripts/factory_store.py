@@ -66,6 +66,7 @@ EDITORS_LOCK_SECONDS = 5    # register_editor waits this long for the editors fo
 
 VERSION = 1
 MODES = ("off", "report", "on")
+DRAWING_MODES = ("off", "on")      # stages.wireframe.mode
 TELEGRAM_MODES = ("off", "on")
 DETAIL_LEVELS = ("full", "minimal")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
@@ -163,6 +164,8 @@ DEFAULT_CONFIG = {
         # No mode of its own: screen follows questions (stage_mode).
         "screen": {"model": "opus", "maxTurns": 40, "maxBudgetUsd": 1.0,
                    "timeoutSeconds": 900},
+        "wireframe": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
+                      "timeoutSeconds": 1200},
         # The execution stages. A build's method, model and limits follow the item's
         # complexity; verify and review follow the mode of build (stage_mode).
         "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
@@ -680,6 +683,16 @@ def stage_mode(cfg: dict, name: str) -> str:
     return entry.get("mode", "on") if isinstance(entry, dict) else "on"
 
 
+def drawings_on(cfg) -> bool:
+    """Whether this project draws new screens before it builds them:
+    stages.wireframe.mode is "on". False for a config it cannot read and for
+    one with no such block, where stage_mode would say "on": anything unclear
+    is the side on which nothing changes. Never raises."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    entry = stages.get("wireframe") if isinstance(stages, dict) else None
+    return isinstance(entry, dict) and entry.get("mode") == "on"
+
+
 def instruction_mode(cfg) -> str:
     """Whether a build may edit the project's instruction files: "edit" when
     stages.build.instructions says so, else "notes". Also "notes" for a
@@ -709,7 +722,11 @@ def _validate_stages(stages) -> list[str]:
         if not isinstance(stage, dict) or set(stage) != set(keys):
             problems.append(f"{p}: must have exactly " + ", ".join(keys))
             continue
-        if "mode" in keys and stage["mode"] not in MODES:
+        if name == "wireframe":
+            if stage["mode"] not in DRAWING_MODES:
+                problems.append(f"{p}.mode: must be off or on (a drawing nobody waits for would "
+                                "be paid for and never looked at)")
+        elif "mode" in keys and stage["mode"] not in MODES:
             problems.append(f"{p}.mode: must be off, report or on")
         if "model" in keys and stage["model"] not in MODEL_ALIASES:
             problems.append(f"{p}.model: must be one of {', '.join(MODEL_ALIASES)} "
