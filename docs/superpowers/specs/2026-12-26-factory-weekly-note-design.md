@@ -140,7 +140,138 @@ in the record of the first items asks for them.
 
 # Settled while planning
 
-(Written by the plan.)
+Every point the design left open, with its why. The plan is
+`docs/superpowers/plans/2026-12-26-factory-weekly-note.md`; its code was tried in a scratch copy.
+
+**The job**
+
+1. **The note is a job, of a kind the day never waits for (`apart`).** The day's selection waits
+   until every job that is on has an outcome, and a job is asked before the items. Both would
+   make a note hold up work. A job marked `apart` is left out of the first, is asked after the
+   selection, and when a hold, a blackout window or the budget refuses its run, the same tick
+   chooses again and an item can still run. A job without the mark behaves as before in every
+   point, so the daily prioritisation is unchanged.
+2. **A tick starts at most one run, as ever, and the note's goes before the items'.** So a note
+   takes at most the one place of its tick. Asked after the items it would never be written in a
+   week with a full queue.
+3. **A look that needs no run is made by code before the checks (`shortcut`),** as a reused groom
+   is. A quiet Monday therefore costs nothing and is done even while the budget is used up. With
+   the factory switched off or stopped nothing is looked at.
+4. **The note keeps its own time.** Its Monday is the computer's, while the engine's day is UTC.
+   The usual attempts still count per UTC day, as for the other job: a note that was given up is
+   tried again on the next UTC day of that week. Why not change that: two clocks for one counter
+   would be a second rule for the engine, and nobody is waiting for the note.
+5. **Everything the note remembers is in one file, `factory/note.json`:** the last note, the week
+   whose look was done, when code last looked, a request for a note, and what was done with each
+   sign. No new key in the state. Why: the editor and the command line write it too, and the
+   state belongs to the tick alone.
+
+**When it is written**
+
+6. **Switched on on another day than Monday, the first look is the next Monday's.** The design's
+   panel says when the first note comes, so there has to be a day to name. "Write one now" is
+   there for whoever does not want to wait. Switched on on a Monday after six, the first look is
+   at the next tick.
+7. **The period begins where the last note's period ended,** when that is more than seven days
+   ago, and at most 28 days ago. A quiet Monday writes no note, so the next period is longer and
+   takes that week in again: two single cases in two quiet weeks are then seen together. Before
+   the first note it is the last seven days.
+8. **A note that was asked for does not take the place of Monday's.** One asked for before Monday
+   06:00 leaves the look of that Monday to come, so a sign nobody settled can be in both. One
+   asked for on Monday after six, or later that week, is that week's look too, since it covers
+   the same days.
+9. **A quiet Monday leaves the last note where it is** and the panel says on which day the factory
+   looked and that nothing new went wrong twice. The older note's suggestions can still be settled.
+
+**The signs**
+
+10. **What is counted,** with its event and its cause. Nothing else is, and what the log does not
+    say is not guessed.
+
+    | Kind | Event | Cause |
+    |---|---|---|
+    | failed | `stage-failed`; `item-parked` after the last failed attempt; `run-finished` of a job that failed | the error, made comparable |
+    | unseen | `reviewed` with `withheld` | one cause: the reviewer was not shown everything |
+    | sent-back | `sent-back-to-build`; `build-blocked` | which step sent it back, and for the project's checks which check; blocked |
+    | parked | `item-parked` by a step's own word | the step |
+    | disagreed | `review-settled` with a send-back (not of a card that was out of date); `decision-settled` by the operator with another option, or that corrects an assumption; `pr-sent-back`; `wireframe-change-asked` | what the operator disagreed with: a card, an answer, an assumption, a finished change, a drawing |
+    | yours | `reviewed` and `pr-updated`, their reasons | the reason |
+    | chance | `reviewed`, `pr-merged` by the operator | the class of change |
+
+11. **How an error is made comparable:** its first problem only, in lower case, without the name of
+    the field before it, and with quoted words, paths, ids, hexadecimal names and numbers taken
+    out. On the first project's events this puts the runs lost to a code fence under one cause
+    though each named another field.
+12. **Four facts were not in the log, so three events gain them:** `verified.failed` (which check),
+    `reviewed.why` and `reviewed.classes` (why a pull request is the operator's, and its kinds of
+    change), and `disputed` on `decision-settled` (an assumption was corrected). They are small,
+    hold no text of a model's, and count from this release on. Reading them from the rows was the
+    other way, and a row keeps only its latest state.
+13. **A reason that a pull request came to the operator counts only when it says something.** `mode`
+    never counts: with the merge mode off all are theirs. The reasons that only the merge gates
+    give (the route, the class, the flag, changed tests, size, a moved `main`) count only while
+    the merge mode is on, for the same reason.
+14. **The chance is counted for one class at a time** and only from pull requests that hold that one
+    class, that the operator merged, and that came to them by the settings alone. One of that class
+    that went back, or that the factory merged, ends the row. One that came to the operator for a
+    reason of its own neither counts nor ends it. It needs a pull request merged in the period, so
+    an old row is not raised again and again. It looks back 90 days.
+15. **Not counted:** a pause of the factory, a commit git refused, a merge step or a message that
+    failed, a stage set aside, a job that gave up. Each has an alert or a standing line of its own,
+    and is about the computer or the account more than about the work. The factory's own login
+    check and the note's runs are not counted either.
+16. **The most frequent sign comes first,** then the one that cost most, a chance last; at most 20
+    reach the run. The run chooses at most five and their order.
+17. **Money is the cost of the runs that failed.** It is said only where the log has it. A sign of
+    another kind has no money.
+
+**The suggestions**
+
+18. **What is dropped and what is repaired.** A suggestion goes when it is about no sign that was
+    given, about one that is taken, or says nothing to do, and so do those after the fifth good
+    one. Without a sentence on what keeps happening the sign's own stands in its place. One that
+    does not say what it is about counts as about the factory: the safe side, since it can only be
+    copied. One about the project without a name and a description can be copied and not added. A
+    text that is too long is cut at a word. Only a result that holds no list is a failed attempt.
+19. **When nothing usable is left, the note is written all the same** with its figures and one line
+    that says so. Why: the run was paid for, and its numbers are code's.
+20. **The run gets each sign in code's words,** with at most three recorded texts of 300 characters,
+    without absolute paths, and the names of the items. The prompt says that all of it is data.
+    It may read the project's files, and is told never to copy a file's contents, because a
+    suggestion that is added is committed.
+
+**What the operator does**
+
+21. **An item is added once, also over a crash.** The act is written first, with the new item's id
+    and creation time, and then the backlog. The act counts only while the backlog holds that very
+    item. If the computer dies between the two, the act means nothing and the next press adds the
+    item. The other order could add it twice.
+22. **What each act does to the sign later.** Dismissed: quiet until a period holds twice as many
+    as then. Added: quiet while the item is open, and after it shipped only the cases of later days
+    count. If the item is discarded, that is a dismissal. If it is deleted, nothing was done.
+23. **A suggestion that became an item cannot be turned down in the note:** the refusal says to
+    discard the item. One that was turned down can still be added from the command line, since
+    that can do no harm.
+24. **A damaged file is set aside** (`note.json.<time>.bad`) when the factory next writes to it, and
+    a new one is begun. The tab says so until then. What was added or turned down is forgotten, so
+    a suggestion can come back, and a second note can come in the same week. A file that cannot be
+    read at all is never written over.
+25. **Switched off, a note can be read and not acted on.** The buttons go and the panel's line says
+    how to switch it on. Copy stays, since it changes nothing.
+26. **The command line asks for `--note TIME` with `--add` and `--dismiss`,** and prints both
+    commands filled in. The tab sends the same time. Without it a number typed from an older note
+    would settle another suggestion.
+
+**Around it**
+
+27. **Telegram's message is an alert with a key of its own,** `note:<time>`: once per note, held back
+    in quiet hours and sent when they end. A quiet note that was asked for is said too: the
+    operator waits for an answer.
+28. **Doctor's line says "weekly note off".** In that line "note" already means a remark.
+29. **The committed `factory/.gitignore` changes in every project** at its first tick, whether the
+    note is on or not. The release notes say so.
+30. **The command line is version 1.10.** Nothing in the repository compares versions as decimal
+    numbers; the documents say that 1.10 comes after 1.9.
 
 # Settled while building
 
