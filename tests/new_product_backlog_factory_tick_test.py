@@ -1051,6 +1051,28 @@ class HandlerFailureTest(Project):
     writes = StageTest.writes
     factory_of = StageTest.factory_of
 
+    def test_a_refusal_of_next_is_said_in_its_own_words(self):
+        """A BacklogError is a sentence written for the operator: the engine
+        puts no name of its own in front of it."""
+        h = handler()
+
+        def refuse(*args):
+            raise core.BacklogError("the drawing is too large.\n  A smaller one would fit.")
+        h["next"] = refuse
+        self.assertEqual(self.tick(self.writes(), stages={"groom": h})["result"],
+                         "invalid-result")
+        self.assertEqual(self.factory_of(self.a)["lastError"],
+                         "the drawing is too large. A smaller one would fit.")
+
+    def test_attempts_of_a_wrong_shape_count_as_none(self):
+        now = NOW
+        for odd in (3.5, 5, "x", None, [1], {"groom": "2", "build": True}):
+            with self.subTest(attempts=odd):
+                after = factory._entered({"stage": "groom", "attempts": odd}, "triage", {}, now)
+                self.assertEqual((after["stage"], after["attempts"]), ("triage", {}))
+        self.assertEqual(factory._entered({"attempts": {"groom": 2, "triage": 1}}, "triage", {},
+                                          now)["attempts"], {"groom": 2, "triage": 0})
+
     def test_next_raising_parks_the_item_and_stops_running_it(self):
         stages = {"groom": raising(next="bad field")}
         first = self.tick(self.writes(), stages=stages)

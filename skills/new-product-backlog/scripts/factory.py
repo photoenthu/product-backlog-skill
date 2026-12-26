@@ -2100,6 +2100,8 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                 answer = work["handler"]["next"](*_with_context(
                     work["handler"], (copy.deepcopy(item), stage_result),
                     path, cfg, data, now, work.get("runId")))
+            except core.BacklogError as e:      # the handler's own words for the operator
+                outcome, error = "invalid-result", " ".join(str(e).split())
             except Exception as e:
                 outcome, error = "invalid-result", f"next raised: {type(e).__name__}: {e}"
             else:
@@ -2108,7 +2110,7 @@ def _settle(path, cfg, work, outcome, error, stage_result, now):
                         answer, stage, work.get("who", "next"))
                 except _BadAnswer as e:
                     outcome, error = "invalid-result", str(e)
-        attempts = dict(state.get("attempts") or {})
+        attempts = _attempts(state)
         if outcome == "ok":
             # Applied to a copy, so that a change the core refuses writes nothing.
             trial = copy.deepcopy(data)
@@ -2271,12 +2273,20 @@ def _read_answer(answer, stage, who="next"):
     return target, record, edits, found, None
 
 
+def _attempts(state) -> dict:
+    """The attempt counts of a factory object, a copy. A row can arrive with a
+    pull: what is not a count of a stage is left out."""
+    found = state.get("attempts")
+    return ({k: v for k, v in found.items() if type(v) is int and v >= 0}
+            if isinstance(found, dict) else {})
+
+
 def _entered(state, target, record, now):
     """The factory object after a successful move to `target`: the old one,
     less what belonged to the stage left, with the target's attempt count
     reset and the handler's record keys merged in (None removes one)."""
     out = {k: v for k, v in state.items() if k not in STAGE_KEYS}
-    attempts = dict(out.get("attempts") or {})
+    attempts = _attempts(out)
     if target in attempts:
         attempts[target] = 0
     out.update(stage=target, stageSince=store.iso(now), attempts=attempts)

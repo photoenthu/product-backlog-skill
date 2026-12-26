@@ -374,6 +374,12 @@ refused), so the longest note, core.DRAWING_NOTE_MAX characters, is 2,000
 bytes, and the rest is for the fields around it."""
 
 
+TOO_FULL = ("the drawing is too large for this item's record: it leaves no room for the answer "
+            "to it. A smaller drawing would fit.")
+"""Why a drawing was not kept: the run's next try reads it, and so does the
+operator when the item stops."""
+
+
 def _fits(obj, record, now) -> bool:
     """Whether the row, with this drawing on it and the item at decide, stays
     ANSWER_ROOM below core.FACTORY_MAX_BYTES, measured as core measures it."""
@@ -403,8 +409,7 @@ def wireframe_next(item, result, ctx) -> dict:
         if old.get(key):
             record[key] = copy.deepcopy(old[key])
     if not _fits(item.get("factory") or {}, record, ctx["now"]):
-        raise core.BacklogError("the row is too full for the drawing: your answer to it would "
-                                "have no room")
+        raise core.BacklogError(TOO_FULL)
     return {"stage": "decide", "factory": {"wireframe": record},
             "event": ["wireframe-drawn", {"run": ctx["run"], "round": record["round"],
                                           "screens": len(record["screens"])}]}

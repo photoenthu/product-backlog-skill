@@ -486,6 +486,15 @@ def _object_problems(value, p: str, required: tuple, optional: tuple) -> list[st
     return problems
 
 
+def _json_bytes(value) -> int | None:
+    """The size of `value` as compact JSON in UTF-8, or None when a text in it
+    holds a lone surrogate, which no UTF-8 file can hold."""
+    try:
+        return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except UnicodeEncodeError:
+        return None
+
+
 def _validate_factory_records(factory: dict, p: str) -> list[str]:
     problems: list[str] = []
     if "selectedAt" in factory and not (_is_str(factory["selectedAt"]) and factory["selectedAt"]):
@@ -526,8 +535,10 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
         if key in factory:
             problems.extend(check(factory[key], f"{p}.{key}"))
     if not problems:
-        size = len(json.dumps(factory, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-        if size > FACTORY_MAX_BYTES:
+        size = _json_bytes(factory)
+        if size is None:
+            problems.append(f"{p}: holds a character no file can hold (a lone surrogate)")
+        elif size > FACTORY_MAX_BYTES:
             problems.append(f"{p}: is {size} bytes as JSON, at most {FACTORY_MAX_BYTES} allowed")
     return problems
 

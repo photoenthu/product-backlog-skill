@@ -445,7 +445,7 @@ class HandlerTest(Project):
         obj = self.drawn_on_a_row_with(pad + 1)
         self.assertEqual((obj["stage"], obj["attempts"]), ("wireframe", {"wireframe": 1}))
         self.assertNotIn("wireframe", obj)
-        self.assertIn("the row is too full for the drawing", obj["lastError"])
+        self.assertEqual(obj["lastError"], wireframe.TOO_FULL)
 
     def test_with_the_mode_off_the_stage_is_never_run(self):
         self.put()
@@ -580,6 +580,7 @@ class ActionTest(Project):
                     decisions=[{"id": "Q1", "answer": 5}])),
                 ("asked", lambda row: row["factory"]["wireframe"].update(asked=5)),
                 ("attempts", lambda row: row["factory"].update(attempts=5)),
+                ("a surrogate", lambda row: row["factory"].update(concern="a\ud800b")),
                 ("no name", lambda row: row.pop("name"))):
             with self.subTest(words=words):
                 self.damaged(change)

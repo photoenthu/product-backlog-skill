@@ -582,6 +582,14 @@ class SectionsTest(unittest.TestCase):
     def test_open_ones_are_the_decisions_without_an_answer(self):
         self.assertEqual([d["id"] for d in decisions.open_ones(self.OBJ)], ["Q5"])
 
+    def test_a_damaged_row_has_no_open_decision(self):
+        for odd in (3.5, 5, "x", True, {"id": "Q1"}, [5, None]):
+            with self.subTest(decisions=odd):
+                self.assertEqual(decisions.open_ones({"decisions": odd}), [])
+                self.assertIs(decisions.ready_to_leave(
+                    {"stage": "decide", "decisions": odd, "confirmedAt": "t",
+                     "questions": {"screenedAt": "t"}}, "on"), True)
+
     def test_brief_edit_writes_both_sections_into_the_block(self):
         block = "\n".join([OPEN.format("2026-12-19"), "Acceptance:", "- It exports.", CLOSE])
         it = {"description": "Export the weekly report.\n\n" + block,

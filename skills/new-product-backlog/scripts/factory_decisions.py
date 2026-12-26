@@ -286,8 +286,11 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
 # ---- reading the records
 
 def open_ones(obj: dict) -> list:
-    """The decisions of the factory object `obj` that have no answer."""
-    return [d for d in obj.get("decisions") or [] if isinstance(d, dict) and "answer" not in d]
+    """The decisions of the factory object `obj` that have no answer. A row can
+    arrive with a pull: what is not a list holds none."""
+    found = obj.get("decisions")
+    return ([d for d in found if isinstance(d, dict) and "answer" not in d]
+            if isinstance(found, list) else [])
 
 
 def answer_text(decision: dict) -> str:

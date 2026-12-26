@@ -1553,6 +1553,14 @@ class DrawingRecordTest(unittest.TestCase):
             with self.subTest(damaged=damaged):
                 self.assertIs(core._needs_version_11(damaged), False)
 
+    def test_a_character_no_file_can_hold_is_a_problem_and_never_a_raise(self):
+        data = self.set(wireframe=WIREFRAME)
+        data["items"][0]["factory"]["concern"] = "a\ud800b"
+        self.assertEqual(core.validate(data), [
+            "item[0].factory: holds a character no file can hold (a lone surrogate)"])
+        with self.assertRaises(core.BacklogError):
+            core.set_factory(data, "BL-001", dict(F, concern="a\ud800b"))
+
     def test_every_limit_is_inclusive_and_one_past_is_refused(self):
         part = {"kind": "text", "label": "x", "new": False}
         area = {"place": "main", "parts": [part]}
