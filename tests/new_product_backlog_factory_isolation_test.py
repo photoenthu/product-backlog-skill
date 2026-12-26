@@ -94,7 +94,7 @@ GROOM = {"verdict": "stands", "summary": "Still needed.",
 TRIAGE = {"scores": dict({k: 2 for k in SCORES}, unambiguous=1),
           "reasons": {k: f"{k} holds." for k in SCORES},
           "evaluated": True, "couldNotCheck": [], "questions": [], "taskType": "feature",
-          "complexity": "simple"}
+          "complexity": "simple", "screens": "none"}
 
 
 def entry(n, kind="open"):

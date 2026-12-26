@@ -86,6 +86,18 @@ Then **raise the result one level if the work touches a path in `verification.sa
 Here the unit is this item, and `verification.safety_critical_paths` is in the profile
 at `profilePath`. The `model` column is for the record. You choose no model.
 
+## Screens
+
+`screens` says what the item does to what a user of the product looks at. Pick one:
+
+- `none`: nothing a user sees changes.
+- `small`: it follows a pattern that is already on the page: a field in an existing form, a
+  value in an existing table, a reworded button, a keyboard or contrast fix.
+- `new`: a new screen, panel or form, or a real change of how one is laid out.
+
+In doubt between `small` and `new`, say `new`. Judge the item, not its size: one new page
+with one button is `new`, and a change to forty labels is `small`.
+
 ## What to return
 
 Return one JSON object, and nothing else, with these fields:
@@ -101,6 +113,7 @@ Return one JSON object, and nothing else, with these fields:
   list when no question is open.
 - `taskType`: one of the eight task types above.
 - `complexity`: `simple`, `moderate` or `complex`.
+- `screens`: `none`, `small` or `new`.
 
 No other field is allowed. Code checks every field and its length. A result that fails
 a check is thrown away.

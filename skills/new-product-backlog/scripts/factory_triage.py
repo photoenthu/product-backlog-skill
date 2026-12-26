@@ -45,7 +45,7 @@ TRIAGE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "required": ["scores", "reasons", "evaluated", "couldNotCheck", "questions",
-                 "taskType", "complexity"],
+                 "taskType", "complexity", "screens"],
     "properties": {
         "scores": {"type": "object", "additionalProperties": False,
                    "required": list(SCORE_KEYS),
@@ -59,6 +59,7 @@ TRIAGE_SCHEMA = {
         "questions": _lines(),
         "taskType": {"type": "string", "enum": list(core.TASK_TYPES)},
         "complexity": {"type": "string", "enum": list(core.COMPLEXITIES)},
+        "screens": {"type": "string", "enum": list(core.SCREEN_CHANGES)},
     },
 }
 """The triage result of the spec, as the run's --json-schema. Every limit
@@ -249,6 +250,8 @@ def triage_validate(result) -> list:
         problems.append("taskType: must be one of " + ", ".join(core.TASK_TYPES))
     if "complexity" in result and result["complexity"] not in core.COMPLEXITIES:
         problems.append("complexity: must be one of " + ", ".join(core.COMPLEXITIES))
+    if "screens" in result and result["screens"] not in core.SCREEN_CHANGES:
+        problems.append("screens: must be one of " + ", ".join(core.SCREEN_CHANGES))
     return problems
 
 
@@ -446,6 +449,10 @@ def triage_next(item, result, ctx) -> dict:
               "evaluated": result["evaluated"], "couldNotCheck": list(result["couldNotCheck"]),
               "questions": list(result["questions"]),
               "route": found[1] if found[0] == "route" else None, "confirmedBy": None}
+    if store.drawings_on(cfg) and result["screens"] != "none":
+        # Kept only where something reads it, so a project that does not use
+        # drawings keeps the schema version it has.
+        record["screens"] = result["screens"]
     placed = place_after_triage(dict(item, factory=dict(obj, triage=record)), cfg, now)
     placed["factory"]["triage"] = record
     # applied: the route or the send-back took effect. An item placed at

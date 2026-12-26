@@ -56,7 +56,7 @@ def answer(**over):
     result = {"scores": dict(TWOS),
               "reasons": {key: f"{key} holds: see src/report.py." for key in TWOS},
               "evaluated": True, "couldNotCheck": [], "questions": [],
-              "taskType": "feature", "complexity": "simple"}
+              "taskType": "feature", "complexity": "simple", "screens": "none"}
     scores = {k: over.pop(k) for k in list(over) if k in TWOS}
     result["scores"].update(scores)
     result.update(over)
@@ -106,7 +106,8 @@ class SchemaTest(unittest.TestCase):
         s = triage.TRIAGE_SCHEMA
         self.assertFalse(s["additionalProperties"])
         self.assertEqual(set(s["required"]), {"scores", "reasons", "evaluated", "couldNotCheck",
-                                              "questions", "taskType", "complexity"})
+                                              "questions", "taskType", "complexity",
+                                              "screens"})
         p = s["properties"]
         for key in ("scores", "reasons"):
             self.assertFalse(p[key]["additionalProperties"])
@@ -133,7 +134,8 @@ class SchemaTest(unittest.TestCase):
 
         walk(triage.TRIAGE_SCHEMA)
         self.assertEqual(names, {"scores", "reasons", "evaluated", "couldNotCheck", "questions",
-                                 "taskType", "complexity", *core.TRIAGE_SCORE_KEYS})
+                                 "taskType", "complexity", "screens",
+                                 *core.TRIAGE_SCORE_KEYS})
         for name in names:
             self.assertIn(f"`{name}`", text)
         for value in core.TASK_TYPES + core.COMPLEXITIES:
@@ -368,6 +370,25 @@ class ValidateTest(unittest.TestCase):
 
 # ------------------------------------------------------------ a backlog ----
 
+class ScreensTest(unittest.TestCase):
+    def test_the_field_is_required_and_has_three_values(self):
+        self.assertEqual(triage.TRIAGE_SCHEMA["properties"]["screens"],
+                         {"type": "string", "enum": ["none", "small", "new"]})
+        self.assertIn("screens", triage.TRIAGE_SCHEMA["required"])
+        left = answer()
+        del left["screens"]
+        self.assertEqual(triage.triage_validate(left), ["screens: required"])
+        for bad in ("New", "", None, 1, ["new"]):
+            self.assertEqual(triage.triage_validate(answer(screens=bad)),
+                             ["screens: must be one of none, small, new"])
+
+    def test_the_prompt_says_what_each_value_means(self):
+        text = " ".join(stages.prompt("triage").split())
+        for words in ("## Screens", "`none`", "`small`", "`new`", "a field in an existing form",
+                      "In doubt between `small` and `new`, say `new`", "- `screens`:"):
+            self.assertIn(words, text)
+
+
 class Backlog(unittest.TestCase):
     """A backlog in a temporary folder with one item, A."""
 
@@ -540,6 +561,17 @@ class NextTest(Backlog):
                 self.assertNotIn("review", placed["factory"])
                 item = self.apply(placed)
                 self.assertEqual(item["factory"]["triage"], record)
+
+    def test_screens_is_kept_only_while_drawings_are_on_and_only_when_there_are_any(self):
+        for mode, said, kept in (("off", "new", None), ("off", "small", None),
+                                 ("on", "none", None), ("on", "small", "small"),
+                                 ("on", "new", "new")):
+            with self.subTest(mode=mode, said=said):
+                cfg = config(triage="on", wireframe=mode)
+                self.at_triage()
+                ctx = dict(self.ctx("on"), cfg=cfg)
+                record = self.next(answer(screens=said), ctx=ctx)["factory"]["triage"]
+                self.assertEqual(record.get("screens"), kept)
 
     def test_the_record_holds_every_field_of_the_spec(self):
         self.at_triage()
