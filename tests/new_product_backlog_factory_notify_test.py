@@ -832,6 +832,29 @@ class DrawingMessageTest(unittest.TestCase):
         like = board_like([self.waiting()], cfg=config(detail="minimal"))
         self.assertEqual(list(notify.alerts(like).values()), ["A drawing is waiting on BL-012."])
 
+    def test_the_drawing_is_said_again_when_its_mock_page_is_done(self):
+        at = "2026-12-26T09:10:00Z"
+        run = "20261226T091000Z-wireframe-BL-012"
+        for mock_, words, short in (
+                ({"state": "made", "at": at, "run": run},
+                 "the mock page you asked for is ready, in the Decisions tab.",
+                 "A mock page is ready on BL-012."),
+                ({"state": "failed", "at": at},
+                 "the mock page you asked for could not be made. The drawing still waits for you.",
+                 "A mock page could not be made on BL-012.")):
+            with self.subTest(state=mock_["state"]):
+                like = board_like([self.waiting(mock=mock_)])
+                self.assertEqual(notify.alerts(like), {
+                    f"{self.KEY}:{at}": f"proj: BL-012 Reset a password: {words}"})
+                minimal = board_like([self.waiting(mock=mock_)], cfg=config(detail="minimal"))
+                self.assertEqual(list(notify.alerts(minimal).values()), [short])
+                self.assertNotIn(run, json.dumps(notify.alerts(like)))
+                self.assertIn("- BL-012 Reset a password: a drawing is ready for you to look at.",
+                              notify.digest_text("proj", like, [], "full"))
+        asked = item("BL-012", "Reset a password", stage="wireframe",
+                     wireframe=dict(WIREFRAME, mock={"state": "asked", "at": at}))
+        self.assertEqual(notify.alerts(board_like([asked])), {})
+
     def test_nothing_is_said_while_it_cannot_be_acted_on(self):
         for over in ({"decided": [decision(1)]},
                      {"review": {"since": SINCE, "reasons": ["too-many-questions"]}},

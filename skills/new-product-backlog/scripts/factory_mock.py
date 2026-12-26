@@ -285,20 +285,11 @@ def _opened(backlog_path, item):
             os.close(fd_)
 
 
-def kept(backlog_path, item) -> bool:
-    """Whether the page of the item's drawing is on this computer. Reads
-    nothing of it: read decides whether it can be shown. Never raises."""
-    fd = _opened(backlog_path, item)
-    if fd is None:
-        return False
-    os.close(fd)
-    return True
-
-
 def read(backlog_path, item):
     """The mock page of the item's drawing, checked again, or None: there is
     none, it is gone or on another computer, or the file is not what this
-    module wrote. Never raises."""
+    module wrote. Whoever asks whether there is a page asks this, so a file
+    nobody can open counts as gone everywhere. Never raises."""
     fd = _opened(backlog_path, item)
     if fd is None:
         return None

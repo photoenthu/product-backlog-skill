@@ -592,11 +592,14 @@ def alerts(like: dict) -> dict:
     request reads failed (_pr_key), "drawing:<item>:<at>" for each drawing
     that waits for the operator (at: when it was drawn, so each drawing is
     said once), with no part of the drawing and no button: a drawing is
-    approved in the tab or on the command line, "merge:<since>" while the
+    approved in the tab or on the command line; the key gains ":<at>" of its
+    mock page once one was made or could not be made, so that is said once
+    too, with no part of the page; "merge:<since>" while the
     merge step fails (state["mergeError"], since: when that kind of fault
     began, factory_merge.note_failure). But for a pull request's and a
     drawing's, the text is the state's sentence (_standing); minimal has
     short ones of its own, which repeat nothing of the files."""
+    import factory_wireframe                # here: it imports factory_stages, as this does
     project = plain(like.get("project"), PROJECT_MAX)
     minimal = _detail(like) == "minimal"
     state = like.get("state") or {}
@@ -623,6 +626,12 @@ def alerts(like: dict) -> dict:
         if _drawing_state(entry) != "waits":
             continue
         key = f"drawing:{entry.get('id')}:{entry['wireframe'].get('at')}"
+        news = factory_wireframe.mock_of(entry)
+        if news.get("state") in asks.MOCK_NEWS:     # back from a mock page: news of its own
+            found[f"{key}:{news.get('at')}"] = (
+                asks.MOCK_NEWS_SHORT[news["state"]].format(item=_id(entry.get("id"))) if minimal
+                else f"{_heading(project, entry)}: {asks.MOCK_NEWS[news['state']]}")
+            continue
         found[key] = (f"A drawing is waiting on {_id(entry.get('id'))}." if minimal else
                       f"{_heading(project, entry)}: a drawing is ready for you to look at, in "
                       "the Decisions tab.")

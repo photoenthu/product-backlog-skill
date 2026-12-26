@@ -224,14 +224,12 @@ class FileTest(unittest.TestCase):
 
     def gone(self, *rows):
         [row] = rows or [item()]
-        self.assertIs(mocks.kept(self.path, row), False)
         self.assertIsNone(mocks.read(self.path, row))
 
     def test_a_page_is_kept_and_read(self):
         self.gone()
         mocks.keep(self.path, RUN, self.page)
         self.assertEqual(os.listdir(self.folder), [mocks.PAGE_FILE])
-        self.assertIs(mocks.kept(self.path, item()), True)
         self.assertEqual(mocks.read(self.path, item()), self.page)
 
     def test_only_a_run_of_this_items_drawing_is_opened(self):

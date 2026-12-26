@@ -837,6 +837,19 @@ class MockTest(Project):
         self.ask()
         self.assertTrue(wireframe.mock_asked(self.obj()))
 
+    def test_a_page_that_no_longer_passes_the_check_counts_as_gone(self):
+        """It is on the disk, but nobody can open it: it can be asked for again."""
+        self.put()
+        self.ask()
+        self.tick({"page": PAGE})
+        cfg = store.load_config(self.path)
+        self.assertEqual(wireframe.mock_shown(self.item(), cfg, self.path), ("ready", False))
+        page = store.runs_dir(self.path) / wireframe.mock_of(self.obj())["run"] / factory_mock.PAGE_FILE
+        page.write_text("<h1>Hi</h1><script>alert(1)</script>")
+        self.assertEqual(wireframe.mock_shown(self.item(), cfg, self.path), ("gone", True))
+        self.ask()
+        self.assertTrue(wireframe.mock_asked(self.obj()))
+
     def test_a_page_that_cannot_be_made_costs_nothing(self):
         self.put(confirmedAt="t")
         self.ask()
@@ -982,6 +995,38 @@ class StatusTest(Project):
         store.save_config(self.path, cfg)
         shown = self.board("wireframe")[0]["drawings"]
         self.assertEqual((shown["paused"], shown["pausedText"]), ([], []))
+
+    def test_the_card_says_what_there_is_of_a_mock_page(self):
+        cfg = store.load_config(self.path)
+        run = store.runs_dir(self.path) / MADE["run"]
+        for mode, facts, stage, page, words, ask, open_ in (
+                ("off", None, "decide", False, "", False, False),
+                ("on", None, "decide", False, asks.MOCK_TEXTS["offer"], True, False),
+                ("on", ASKED, "wireframe", False, "", False, False),
+                ("on", MADE, "decide", True, asks.MOCK_TEXTS["ready"], False, True),
+                ("off", MADE, "decide", True, asks.MOCK_TEXTS["ready"], False, True),
+                ("on", MADE, "decide", False,
+                 asks.MOCK_TEXTS["gone"] + " " + asks.MOCK_AGAIN, True, False),
+                ("off", MADE, "decide", False, asks.MOCK_TEXTS["gone"], False, False),
+                ("on", FAILED, "decide", False,
+                 asks.MOCK_TEXTS["failed"] + " " + asks.MOCK_AGAIN, True, False)):
+            with self.subTest(mode=mode, facts=facts, page=page):
+                cfg["stages"]["wireframe"]["mode"] = mode
+                store.save_config(self.path, cfg)
+                if page:
+                    run.mkdir(parents=True, exist_ok=True)
+                    factory_mock.keep(self.path, run.name, factory_mock.checked(PAGE)[0])
+                elif (run / factory_mock.PAGE_FILE).exists():
+                    (run / factory_mock.PAGE_FILE).unlink()
+                record = with_mock(WIREFRAME, **facts) if facts else copy.deepcopy(WIREFRAME)
+                self.put(stage=stage, wireframe=record)
+                status, entry = self.board(stage)
+                card = entry["drawingAsk"]
+                self.assertEqual((card["mock"], card["mockAsk"], card["mockOpen"]),
+                                 (words, ask, open_))
+                self.assertEqual(status["drawings"]["waiting"], int(stage == "decide"))
+        for odd in (None, 5, [], {}, {"factory": 5}, {"factory": {"wireframe": {"mock": 5}}}):
+            self.assertEqual(wireframe.mock_shown(odd, cfg, self.path), ("", False))
 
     def test_a_closed_item_is_neither_counted_nor_asked_about(self):
         for closed in ("shipped", "discarded"):

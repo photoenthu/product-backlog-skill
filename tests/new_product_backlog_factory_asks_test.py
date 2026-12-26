@@ -2474,6 +2474,41 @@ class DrawingCardTest(unittest.TestCase):
         self.assertEqual(asks.drawing_card(self.item(), "elsewhere")["note"],
                          "Nobody approved this drawing, and nothing is asked of you about it now.")
 
+    def test_what_the_card_says_of_a_mock_page(self):
+        again = " You can ask for one again."
+        for mock, can_ask, words, ask, open_ in (
+                ("", False, "", False, False), ("", True, "", False, False),
+                ("odd", True, "", False, False), (["ready"], True, "", False, False),
+                ("offer", True, asks.MOCK_TEXTS["offer"], True, False),
+                ("ready", False, asks.MOCK_TEXTS["ready"], False, True),
+                ("ready", True, asks.MOCK_TEXTS["ready"], False, True),
+                ("failed", True, asks.MOCK_TEXTS["failed"] + again, True, False),
+                ("failed", False, asks.MOCK_TEXTS["failed"], False, False),
+                ("gone", True, asks.MOCK_TEXTS["gone"] + again, True, False),
+                ("gone", False, asks.MOCK_TEXTS["gone"], False, False)):
+            with self.subTest(mock=mock, can_ask=can_ask):
+                card = asks.drawing_card(self.item(), "waits", mock, can_ask)
+                self.assertEqual((card["mock"], card["mockAsk"], card["mockOpen"]),
+                                 (words, ask, open_))
+                said = [text for kind, text in asks.drawing_lines(card) if kind == "mock"]
+                self.assertEqual(said, [t for t in (words, "Open it in the Decisions tab."
+                                                    if open_ else "") if t])
+        waiting = asks.drawing_card(self.item(), "mock")
+        self.assertEqual((waiting["note"], waiting["approve"], waiting["mock"]),
+                         ("You asked for a mock page of this drawing. The drawing comes back to "
+                          "you when it is made, or when it could not be made.", "", ""))
+
+    def test_about_a_week_is_how_long_a_page_is_kept(self):
+        import factory
+        self.assertEqual(factory.RUN_DIR_DAYS, 7)
+        self.assertIn("about a week", asks.MOCK_TEXTS["gone"])
+
+    def test_no_sentence_about_a_mock_page_holds_a_factory_word(self):
+        for text in (*asks.MOCK_TEXTS.values(), asks.MOCK_AGAIN, asks.MOCK_OPEN,
+                     asks.MOCK_NOT_SERVED, *asks.MOCK_NEWS.values(),
+                     *asks.MOCK_NEWS_SHORT.values(), asks.DRAWING_NOTES["mock"]):
+            self.assertEqual(factory_words(text), [], text)
+
     def test_the_notes_are_shown_newest_last(self):
         card = asks.drawing_card(self.item(round=3, asked=[
             {"at": "t", "text": "Bigger button.", "via": "tab"},

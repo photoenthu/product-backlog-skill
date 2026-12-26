@@ -3064,7 +3064,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         card = _questions_ask(item, cfg, now, halted)
         if card:
             entry["questionsAsk"] = card
-        drawn = _drawing_ask(item, root)
+        drawn = _drawing_ask(item, root, cfg, path)
         if drawn:
             entry["drawingAsk"] = drawn
         board.setdefault(state["stage"], []).append(entry)
@@ -3169,29 +3169,34 @@ def _questions_ask(item: dict, cfg: dict, now, halted: bool):
         return None
 
 
-def _drawing_ask(item: dict, root):
-    """The card of an item's drawing (asks.drawing_card) with the paths on
+def _drawing_ask(item: dict, root, cfg: dict, path):
+    """The card of an item's drawing (asks.drawing_card, with what there is to
+    say of its mock page: factory_wireframe.mock_shown) with the paths on
     this computer cut from its texts, as from the entry's record, or None
     without a drawing. The board's `drawingAsk`, and what `factory drawing`
     prints. As with _questions_ask, a row of any shape leaves the status
     standing."""
     try:
-        return _no_local_paths(asks.drawing_card(item, factory_wireframe.item_state(item)), root)
+        return _no_local_paths(asks.drawing_card(
+            item, factory_wireframe.item_state(item),
+            *factory_wireframe.mock_shown(item, cfg, path)), root)
     except (TypeError, ValueError, AttributeError, KeyError):
         return None
 
 
 def _drawings(board: dict, cfg: dict) -> dict:
     """status()["drawings"]: how many drawings wait for the operator, and the
-    items that wait for one to be made while drawings are switched off, with
-    the sentence on each (factory_wireframe.paused_text). A closed item is in neither."""
+    items that wait for one, or for a mock page of one, to be made while
+    drawings are switched off, with the sentence on each
+    (factory_wireframe.paused_text). A closed item is in neither."""
     paused = [] if store.drawings_on(cfg) else [
-        entry.get("id") for entry in board.get("wireframe") or []
+        entry for entry in board.get("wireframe") or []
         if entry.get("status") not in decisions.CLOSED]
     return {"waiting": sum(1 for entry in board.get("decide") or []
                            if (entry.get("drawingAsk") or {}).get("state") == "waits"),
-            "paused": paused,
-            "pausedText": [factory_wireframe.paused_text(item) for item in paused]}
+            "paused": [entry.get("id") for entry in paused],
+            "pausedText": [factory_wireframe.paused_text(
+                entry.get("id"), mock=factory_wireframe.mock_asked(entry)) for entry in paused]}
 
 
 def _shown_entry(entry: dict, root) -> dict:

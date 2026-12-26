@@ -1213,10 +1213,11 @@ class FactoryDrawingCliTest(_Decisions):
         self.assertIn("name the item", r.stderr)
         self.assertNotEqual(self.factory("drawing", a, "--approve", "--change", "x").returncode, 0)
         for args in (("--since", SINCE), (a, "--since", SINCE)):
-            self.assertIn("--since goes only with --approve or --change",
+            self.assertIn("--since goes only with --approve, --change or --mock",
                           self.factory("drawing", *args).stderr)
-        for args in (("--approve",), ("--change", "x")):
-            self.assertIn("--json goes only with looking, not with --approve or --change",
+        self.assertNotEqual(self.factory("drawing", a, "--approve", "--mock").returncode, 0)
+        for args in (("--approve",), ("--change", "x"), ("--mock",)):
+            self.assertIn("--json goes only with looking, not with --approve, --change or --mock",
                           self.factory("drawing", a, "--json", *args).stderr)
         r = self.factory("drawing", a, "--approve", "--since", "2020-01-01T00:00:00Z")
         self.assertIn("changed since you looked", r.stderr)
@@ -1228,6 +1229,64 @@ class FactoryDrawingCliTest(_Decisions):
         self.assertEqual((entry["id"], entry["name"], entry["stage"], entry["stageSince"]),
                          (a, "Reset a password", "decide", SINCE))
         self.assertEqual(entry["drawing"]["headline"], WIREFRAME["headline"])
+
+    def drawings(self, mode):
+        cfg = factory_store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = mode
+        factory_store.save_config(self.path, cfg)
+
+    def test_a_mock_page_is_offered_asked_for_and_awaited(self):
+        self.drawings("on")
+        a = self.put([], wireframe=WIREFRAME)
+        command = f"  Ask for a mock page: factory drawing {self.path} {a} --mock --since {SINCE}"
+        text = self.ok("drawing", a)
+        self.assertIn("  A mock page shows how this could look. It is made only when you ask, and "
+                      "the drawing then comes back to you as it is.\n", text)
+        self.assertEqual(text.splitlines()[-1], command)
+        self.assertEqual(self.ok("drawing", a, "--mock", "--since", SINCE).strip(),
+                         f"{a}: a mock page is asked for, the drawing comes back to you with it")
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+        self.assertEqual(self.ok("drawing").strip(), "no drawing waits for you")
+        lines = self.ok("drawing", a).splitlines()
+        self.assertEqual(lines[-2:], [
+            "  You asked for a mock page of this drawing. The drawing comes back to you when it "
+            "is made, or when it could not be made.",
+            f"  Back without one: factory set-stage {self.path} {a} decide"])
+
+    def test_the_command_line_never_prints_a_page_or_its_file(self):
+        self.drawings("on")
+        run = "20261226T091000Z-wireframe-BL-001"
+        a = self.put([], wireframe=dict(WIREFRAME, mock={"state": "made", "at": SINCE,
+                                                         "run": run}))
+        self.assertEqual(a, "BL-001")
+        folder = factory_store.runs_dir(self.path) / run
+        self.assertIn("  The mock page is gone. One is kept for about a week, and only on the "
+                      "computer that made it. You can ask for one again.\n", self.ok("drawing", a))
+        folder.mkdir(parents=True)
+        (folder / "mock.html").write_text("<p>Sekret</p>")
+        text = self.ok("drawing", a) + self.ok("drawing", a, "--json")
+        self.assertIn("  The mock page you asked for is ready. It only guides how the result "
+                      "looks: what you approve is the drawing.\n  Open it in the Decisions tab.\n",
+                      text)
+        for words in ("Sekret", "mock.html", run, "--mock"):
+            self.assertNotIn(words, text)
+        self.assertIn("has a mock page of this drawing already",
+                      self.factory("drawing", a, "--mock").stderr)
+
+    def test_with_drawings_off_none_is_offered_and_one_awaited_is_explained(self):
+        a = self.put([], wireframe=WIREFRAME)
+        self.assertNotIn("mock", self.ok("drawing", a))
+        self.assertIn("nobody would make a mock page: nothing was changed",
+                      self.factory("drawing", a, "--mock").stderr)
+        self.drawings("on")
+        self.ok("drawing", a, "--mock")
+        self.drawings("off")
+        self.assertIn(f"drawings: {a} waits for a mock page, but drawings are switched off "
+                      "(stages.wireframe.mode); switch them on, or go back to its drawing: "
+                      f"factory set-stage {self.path} {a} decide\n", self.ok("status"))
+        self.assertEqual(factory.status(self.path)["drawings"]["paused"], [a])
+        self.ok("set-stage", a, "decide")
+        self.assertEqual(self.obj(a)["wireframe"], WIREFRAME)
 
     def test_a_hostile_row_forges_no_line(self):
         a = self.put([], wireframe=WIREFRAME)

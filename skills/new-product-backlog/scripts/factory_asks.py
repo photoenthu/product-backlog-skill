@@ -1309,7 +1309,29 @@ DRAWING_NOTES = {
               "ask for changes.",
     "approved": "You approved this drawing. The build follows it.",
     "closed": "This item is closed, so nothing is asked of you about its drawing.",
-    "elsewhere": "Nobody approved this drawing, and nothing is asked of you about it now."}
+    "elsewhere": "Nobody approved this drawing, and nothing is asked of you about it now.",
+    "mock": "You asked for a mock page of this drawing. The drawing comes back to you when it is "
+            "made, or when it could not be made."}
+MOCK_TEXTS = {
+    "offer": "A mock page shows how this could look. It is made only when you ask, and the "
+             "drawing then comes back to you as it is.",
+    "ready": "The mock page you asked for is ready. It only guides how the result looks: what "
+             "you approve is the drawing.",
+    "failed": "The mock page could not be made. The drawing is as it was.",
+    "gone": "The mock page is gone. One is kept for about a week, and only on the computer that "
+            "made it."}
+"""What a drawing's card says of its mock page, by factory_wireframe.mock_shown.
+"About a week" is factory.RUN_DIR_DAYS; a test keeps the two together."""
+MOCK_AGAIN = "You can ask for one again."
+MOCK_OPEN = "Open it in the Decisions tab."
+MOCK_NOT_SERVED = ("This mock page cannot be shown. It is gone, or it was made on another "
+                   "computer. You can ask for one again beside the drawing in the Decisions tab.")
+MOCK_NEWS = {"made": "the mock page you asked for is ready, in the Decisions tab.",
+             "failed": "the mock page you asked for could not be made. The drawing still waits "
+                       "for you."}
+"""What Telegram says when the drawing is back, after the item's name."""
+MOCK_NEWS_SHORT = {"made": "A mock page is ready on {item}.",
+                   "failed": "A mock page could not be made on {item}."}
 MOCK_REFUSED = {
     "off": "drawings are switched off in this project (stages.wireframe.mode), so nobody would "
            "make a mock page: nothing was changed",
@@ -1393,13 +1415,16 @@ def _drawn_screen(screen) -> dict:
             "file": _drawn_text(screen.get("file"), core.PATH_MAX)}
 
 
-def drawing_card(item, state) -> dict:
+def drawing_card(item, state, mock="", can_ask=False) -> dict:
     """The drawing on an item's row as it is shown, or None without one. All
     of it is cleaned here again (one line, no control character, within its
     limit): a row can arrive with a pull. `state` is what
     factory_wireframe.item_state says of the item; this module cannot ask, and it
     decides only whether the two answers are offered (`approve`) or a
-    sentence stands in their place (`note`). Never raises."""
+    sentence stands in their place (`note`). `mock` and `can_ask` are what
+    factory_wireframe.mock_shown says of its mock page: `mock` on the card is
+    the sentence on it, `mockAsk` whether one can be asked for now, `mockOpen`
+    whether there is one to open. Never raises."""
     record = _obj(item).get("wireframe")
     if not isinstance(record, dict):
         return None
@@ -1408,7 +1433,11 @@ def drawing_card(item, state) -> dict:
     asked = [text for text in (_drawn_text(note.get("text"), core.DRAWING_NOTE_MAX)
                                for note in _dicts(record.get("asked")))
              if text][-core.DRAWING_NOTES_MAX:]
-    return {"state": state if isinstance(state, str) else "",
+    said = MOCK_TEXTS.get(mock, "") if isinstance(mock, str) else ""
+    can_ask = can_ask is True and bool(said) and mock != "ready"
+    return {"mock": f"{said} {MOCK_AGAIN}" if can_ask and mock != "offer" else said,
+            "mockAsk": can_ask, "mockOpen": bool(said) and mock == "ready",
+            "state": state if isinstance(state, str) else "",
             "round": record["round"] if _whole(record.get("round")) else 1,
             "headline": (_drawn_text(record.get("headline"), core.DRAWING_HEADLINE_MAX)
                          or "A drawing for this item"),
@@ -1429,8 +1458,8 @@ def drawing_lines(card) -> list:
     title, when it has one) and a `row` for each row of parts, one area under
     the other, then `sub` with its `item` lines; then why, what else was
     considered and what the operator asked for; `detail`, the file of each
-    screen that names one; and last `approve` or `note`. Never raises: what
-    has a wrong shape is left
+    screen that names one; `mock`, what there is to say of its mock page; and
+    last `approve` or `note`. Never raises: what has a wrong shape is left
     out."""
     if not isinstance(card, dict):
         return []
@@ -1471,6 +1500,9 @@ def drawing_lines(card) -> list:
     listed(card.get("askedHead"), card.get("asked"))
     for screen in screens:
         add("detail", screen.get("file"), f"{_text(screen.get('title')) or 'A screen'}: ")
+    add("mock", card.get("mock"))
+    if card.get("mockOpen") is True:
+        add("mock", MOCK_OPEN)
     add("approve", card.get("approve"), "If you approve it: ")
     add("note", card.get("note"))
     return out

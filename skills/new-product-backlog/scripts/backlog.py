@@ -39,8 +39,9 @@ Subcommands:
   factory decide <path> <id> --assumption N --text TEXT [--note T] [--no-precedent]
   factory decide <path> <id> --continue
        [--since TIME]                  (answer a decision, dispute an assumption, or go on)
-  factory drawing <path> [<id>] [--approve | --change TEXT] [--since TIME] [--json]
-                                       (the drawing of a new screen: look, approve, ask for changes)
+  factory drawing <path> [<id>] [--approve | --change TEXT | --mock] [--since TIME] [--json]
+                                       (the drawing of a new screen: look, approve, ask for changes
+                                       or for a mock page)
   factory precedents <path> [--retire D-NNN] [--json]
   factory prs <path> [--full] [--json] (the pull requests at merge, who merges each and what to
                                        look at; --full adds the whole detail)
@@ -68,7 +69,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.8"
+__version__ = "1.9"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -224,14 +225,13 @@ def _drawing_status(status: dict, path) -> list:
     """The `drawings:` lines of `factory status`: how many wait for the
     operator, and each item that waits for a drawing nobody will make, in
     the sentence the tab shows too."""
-    from factory_wireframe import paused_text
     shown = status.get("drawings") or {}
     where = shlex.quote(str(path)) if path is not None else "<path>"
     lines = []
     if shown.get("waiting"):
         lines.append(f"drawings: {shown['waiting']} waiting for you; see: factory drawing {where}")
-    for item_id in shown.get("paused") or []:
-        lines.append("drawings: " + paused_text(item_id, where))
+    for _, said in zip(shown.get("paused") or [], shown.get("pausedText") or []):
+        lines.append("drawings: " + said.replace("<path>", where))
     return lines
 
 
@@ -706,7 +706,7 @@ def _decision_lines(item: dict, cfg: dict, now=None, stopped: bool = False,
 # What stands in front of each kind of line factory_asks.drawing_lines gives.
 DRAWING_INDENT = {"head": "  ", "says": "  ", "screen": "  ", "reach": "     ", "area": "      ",
                   "row": "        ", "sub": "  ", "item": "    - ", "detail": "  File: ",
-                  "approve": "  ", "note": "  "}
+                  "mock": "  ", "approve": "  ", "note": "  "}
 
 
 def _id_typed(item: dict) -> str:
@@ -725,7 +725,9 @@ def _row_shown(text: str) -> str:
 
 def _drawing_lines(item: dict, card: dict, path) -> list:
     """One drawing for `factory drawing <id>`: the item, the drawing, and
-    while it waits the two commands that answer it (`path` as it was typed).
+    while it waits the commands that answer it and, when one can be asked
+    for, the one that asks for a mock page (`path` as it was typed). While a
+    mock page is awaited, the command that takes the drawing back without it.
     Each names the drawing it was printed for (--since), so one pasted after
     the item was drawn again is refused. Every text of the backlog through
     _shown."""
@@ -733,11 +735,16 @@ def _drawing_lines(item: dict, card: dict, path) -> list:
     lines = [f"{_shown(item['id'])}  {_shown(item.get('name') or '(no name)')}"]
     lines += [DRAWING_INDENT[kind] + (_row_shown if kind == "row" else _shown)(text)
               for kind, text in factory_asks.drawing_lines(card)]
+    typed = f"{shlex.quote(str(path))} {_id_typed(item)}"
+    if card["state"] == "mock":
+        lines.append(f"  Back without one: factory set-stage {typed} decide")
     if card["approve"]:
-        command = f"factory drawing {shlex.quote(str(path))} {_id_typed(item)}"
+        command = f"factory drawing {typed}"
         since = "--since " + shlex.quote(_shown(item["factory"].get("stageSince")))
         lines += [f"  Approve: {command} --approve {since}",
                   f'  Ask for changes: {command} --change "..." {since}']
+        if card["mockAsk"]:
+            lines.append(f"  Ask for a mock page: {command} --mock {since}")
     return lines
 
 
@@ -931,19 +938,23 @@ def _factory(args, path: Path) -> int:
     if action == "drawing":
         import factory_stages
         import factory_wireframe
-        acts = args.approve or args.change is not None
+        acts = args.approve or args.mock or args.change is not None
         if acts and args.id is None:
             raise core.BacklogError("name the item: factory drawing <path> <id> --approve")
         if acts and args.json:
-            raise core.BacklogError("--json goes only with looking, not with --approve or --change")
+            raise core.BacklogError("--json goes only with looking, not with --approve, "
+                                    "--change or --mock")
         if args.since is not None and not acts:
-            raise core.BacklogError("--since goes only with --approve or --change")
+            raise core.BacklogError("--since goes only with --approve, --change or --mock")
         if acts:
             now = factory_store.now_utc()
             with core.write_lock(path):         # taken once: the functions take none
                 if args.approve:
                     result = factory_wireframe.approve(path, args.id, now, "cli",
                                                        since=args.since)
+                elif args.mock:
+                    result = factory_wireframe.ask_mock(path, args.id, now, "cli",
+                                                        since=args.since)
                 else:
                     result = factory_wireframe.ask_change(path, args.id, args.change, now, "cli",
                                                           since=args.since)
@@ -953,8 +964,10 @@ def _factory(args, path: Path) -> int:
         data = core.load(path)                  # reads, writes nothing, takes no lock
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
         root = factory_stages.project_root(path.resolve())
+        cfg = factory_store.load_config(path)
         found = [(item, card)
-                 for item, card in ((item, factory._drawing_ask(item, root)) for item in rows)
+                 for item, card in ((item, factory._drawing_ask(item, root, cfg, path.resolve()))
+                                    for item in rows)
                  if card is not None and isinstance(item.get("id"), str)
                  and (args.id is not None or card["state"] == "waits")]
         if args.json:
@@ -1233,7 +1246,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "item has moved since. Without it the answer applies to the item "
                          "as it is now")
     fp = fsub.add_parser(
-        "drawing", help="look at the drawing of a new screen, approve it or ask for changes",
+        "drawing", help="look at the drawing of a new screen, approve it, ask for changes or "
+                        "for a mock page",
         description="Without an item, list the drawings that wait for you. With one, print its "
                     "drawing. Nothing is built from a drawing before you approve it.")
     fp.add_argument("path")
@@ -1243,6 +1257,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="approve it: the build starts from this drawing")
     act.add_argument("--change", metavar="TEXT",
                      help="what to change (one line, at most 500 characters): it is drawn again")
+    act.add_argument("--mock", action="store_true",
+                     help="ask for a mock page: one page that shows how it could look, to open in "
+                          "the Decisions tab. The drawing then comes back to you as it is")
     fp.add_argument("--since", metavar="TIME",
                     help="the item's stageSince as you saw it (--json prints it); the action is "
                          "refused if the item has moved since. Without it the action applies to "

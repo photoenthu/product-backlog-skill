@@ -106,6 +106,24 @@ def item_state(item) -> str:
     return "closed" if found and item.get("status") in decisions.CLOSED else found
 
 
+def mock_shown(item, cfg, backlog_path) -> tuple:
+    """(what there is to say of the drawing's mock page, whether one can be
+    asked for now), for asks.drawing_card: "offer" while none was asked for,
+    "ready" while there is a page to open, "gone" when there is not (its run's
+    folder was cleaned up, another computer made it, or the file no longer
+    passes the check), "failed", or "". One can be asked for while the drawing
+    waits and drawings are on. Never raises."""
+    found, facts = item_state(item), mock_of(item.get("factory") if isinstance(item, dict) else 0)
+    can_ask = found == "waits" and store.drawings_on(cfg)
+    if found in ("waits", "open", "review", "approved") and facts.get("state") == "made":
+        if factory_mock.read(backlog_path, item) is not None:
+            return "ready", False
+        return ("gone" if found == "waits" else ""), can_ask
+    if found == "waits" and facts.get("state") == "failed":
+        return "failed", can_ask
+    return ("offer" if can_ask else ""), can_ask
+
+
 def target(obj, cfg) -> str:
     """Where an item bound for build goes: "wireframe" while drawings are on,
     triage said the item makes a new or reshaped screen, and the row has no
@@ -333,7 +351,7 @@ def ask_mock(backlog_path, item_id, now, via, since=None) -> dict:
     path, cfg, data, item, obj = _acting(backlog_path, item_id, via, since)
     if not store.drawings_on(cfg):
         raise core.BacklogError(asks.MOCK_REFUSED["off"])
-    if factory_mock.kept(path, item):
+    if factory_mock.read(path, item) is not None:
         raise core.BacklogError(asks.MOCK_REFUSED["there"].format(item=item_id))
     record = dict(obj["wireframe"], mock={"state": "asked", "at": store.iso(now)})
     obj = _entered(obj, "wireframe", {"wireframe": record}, now)
