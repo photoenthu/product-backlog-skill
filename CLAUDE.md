@@ -508,7 +508,8 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   its own check and leaves the older ones as they are.
 - **Jobs park nothing.** A job belongs to no item. Its failures count per UTC day in
   `state["daily"]`; at `maxAttempts` it gives up until tomorrow (`job-gave-up`) and the
-  day's selection goes ahead. A job has no suspect: an unexplained failure counts at once.
+  day's selection goes ahead. A job with a `gaveUp` is told then, and may wait longer by its own
+  record (the weekly note does). A job has no suspect: an unexplained failure counts at once.
   `finish` may set only `JOB_STATE_KEYS` and must be safe to apply twice (a tick can die
   after it saved and before the state did). A job may be `apart` and may have a `shortcut`
   (see "The weekly note").
@@ -2164,6 +2165,17 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   the write lock itself, once. One that raises is a failed attempt of the job. The note's own also
   finds out there that its file cannot be opened: that is a failed attempt before any run, never a
   paid run whose note cannot be stored.
+- **A look costs at most `maxAttempts` runs, then the note waits for next Monday or for the
+  operator.** `maxBudgetUsd` (2 dollars) is for one run, so one note costs at most 4 dollars with
+  the settings as they come. Two things hold it. When the job uses up its tries the engine calls its
+  `gaveUp` (`factory_jobs.give_up`, from every place that writes `job-gave-up`: with no lock held and
+  before the state is saved; what it raises goes onto that event's error and ends nothing), and the
+  note's (`_give_up`) records the week as looked at, drops the request and sets `gaveUp` in the
+  file. And the shortcut counts the note's failed runs in the log (`_failed_runs`: since the request,
+  or since Monday six o'clock), because the engine counts per UTC day and midnight can fall between
+  two tries. Why: the engine alone tried again every day, which was up to 14 paid runs a week. A run
+  that was stopped, interrupted or held is no try. A file that cannot be opened records nothing, so
+  that look, which is free, is tried again every day.
 - **Code counts, the model writes.** `cases`' docstring is the table of every kind counted, its
   event and its cause; `comparable` takes out what varies in an error (quoted words, paths, ids,
   numbers, the field's name) so that one trouble has one cause. A sign is a kind and a cause, its
@@ -2178,13 +2190,19 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   one or none, and every caller takes that. A count that is no whole number of at least 1 drops its
   suggestion (`_is_times`). Test events are built by the real emitter or `events.append`, which
   leaves out a field that is None: a hand-written event proved a rule the log never holds.
+- **What waited longest is counted from when it became the operator's** (`_waited`). A pull request's
+  wait begins at the `reviewed` with a `why` or the `pr-updated` that made it theirs, and, while
+  merge is not `on`, when it came to merge. It ends with their merge or send-back, with a parking
+  or a leave, and is dropped when the pull request is the factory's again. With merge `on`, one
+  whose beginning the log does not hold is left out.
 - **The sign `chance` errs on the side of silence** (`chances`), because it argues for less
   oversight: `CHANCE_LEAST` (10) pull requests of one class in a row that the operator merged as they
   were. For each class known of the item the row ends when it went back to be built again, was put
-  at a stage before `merge` or sent back after a passing review (such an item never counts later
-  either), was changed by someone else (`NOT_AS_IT_WAS`) or merged at another commit than the
-  record's (`otherCommit` on `pr-merged`), was closed, discarded, removed or left without a merge,
-  or has a passing review, no merge and no row any more (deleted by hand, which no event says).
+  at a stage before `merge` or sent back after a passing review, or was opened again after it was
+  done (`reopened`; such an item never counts later either), was changed by someone else
+  (`NOT_AS_IT_WAS`) or merged at another commit than the record's (`otherCommit` on `pr-merged`),
+  was closed, marked as shipped by hand, discarded, removed or left without a merge, or has a
+  passing review, no merge and no row any more (deleted by hand, which no event says).
   A new way for an item to leave the factory has to end the row too.
 - **Answering the factory's own question is no disagreement.** A send-back of a card with nothing
   to accept (`NOTHING_TO_ACCEPT`: every reason of `asks.CARDS` with no `accept` sentence) is not
@@ -2221,8 +2239,11 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   made on.
   Why: an act pressed while the next note is being written must hold in that note.
 - **The Monday is this computer's** (`_monday`, `MONDAY_HOUR`), unlike a job's day, which is UTC.
-  `week` is the Monday whose look was done; a week that went by is not made up for. Switched on
-  after a week's Monday, the first look is the next Monday's.
+  `week` is the Monday whose look was done or given up; a week that went by is not made up for. One
+  up to 7 days ahead counts as done and is never written over by an earlier one (`_week_done`): a
+  clock or a time zone that moves back over Monday would pay for the same days twice. Switched on
+  after a week's Monday, the first look is the next Monday's. A request older than `ASKED_DAYS` (7)
+  is as if never made (`_asked`).
 - **The file is git-ignored and may be lost** (`note.json` in `GITIGNORE`). It stops nothing but the
   note, and two kinds of damage are told apart. One that is not JSON: a reader shows a sentence, and
   a writer sets it aside (`note.json.<stamp>.bad`) and starts again, without the acts. One that
@@ -2252,10 +2273,14 @@ of the umbrella spec's auditor and is the last part of sub-project 6.
   groups the errors of a longer record well; the message on the real Telegram service; a note under
   the launchd job; the panel in the light theme or a browser other than Chrome. Stated limits: one
   cause worded in two ways is two signs; what the factory did not record is in no note; `chance`
-  reads 90 days of the log; a suggestion that was turned down can still be added from the command
-  line; a hold that the note's own run raises pauses the whole factory, as any run's does; "Open
-  BL-NNN" of an item added from the command line while the page is open finds it only after a
-  reload.
+  reads 90 days of the log, the compressed months too (`events.span(packed=True)`), and less when
+  `log.deleteAfterMonths` is below 5; after a hard delete of the highest id its `BL-NNN` is given out
+  again, and the two items' events are read as one; a tick that dies between writing `note.json` and
+  saving the state loses the `note-written` event (the note is there, and no second run is paid for);
+  "tomorrow" in a sentence about today's tries is the next UTC day; a suggestion that was turned
+  down can still be added from the command line; a hold that the note's own run raises pauses the
+  whole factory, as any run's does; "Open BL-NNN" of an item added from the command line while the
+  page is open finds it only after a reload.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

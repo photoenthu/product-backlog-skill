@@ -64,8 +64,8 @@ The period is the last seven days, or the time since the last note when that is 
 - It never holds up the day's work: items are selected, built and merged as if the job were not
   there. It is admitted by every check any run is (the stop, a hold, blackout windows, the
   budget, the machine's slot).
-- A run that fails is tried again as a job is, and given up until the next day after the usual
-  number of attempts. After a week without one the next Monday starts afresh.
+- A run that fails is tried once more (`maxAttempts`). Then the note is given up for the week: the
+  next try is the next Monday's, or the operator's request.
 
 ## 4. What the operator sees
 
@@ -99,9 +99,11 @@ be written, or its file is damaged, everything else goes on as before.
 
 ## 7. Cost and switch
 
-One run per note, at most 2 dollars, inside the budget limits every run has. `stages.note.mode`
-is `off` or `on`, and `off` where the block is missing. With `off` nothing is counted, written
-or shown but one line on how to switch it on, and a note that is there can still be read.
+One run per note, at most 2 dollars, inside the budget limits every run has. A run that fails is
+paid for and tried once more, so one note costs at most 4 dollars with the settings as they
+come. `stages.note.mode` is `off` or `on`, and `off` where the block is missing. With `off`
+nothing is counted, written or shown but one line on how to switch it on, and a note that is
+there can still be read.
 
 ## 8. Where it is kept
 
@@ -284,9 +286,10 @@ over all three.
     was closed or left without a merge, and one that went back or was changed never counts in a
     row.** The sign argues for less oversight, so it errs on the side of not being raised.
 32. **A row also ends when its item is discarded, removed from a review card, taken out of the
-    factory, put back at a stage before the merge, or deleted by hand after a passing review.** Each is
-    a way for the operator to say no to a change, and a deletion leaves no event, so `chances` is
-    handed the backlog.
+    factory, put back at a stage before the merge, opened again after it was done, marked as
+    shipped by hand without a merge, or deleted by hand after a passing review.** Each is a way for
+    the operator to say no to a change, and a deletion leaves no event, so `chances` is handed the
+    backlog.
 33. **A row ends too when what was merged is not the commit the factory's record names, and
     `pr-merged` says so in `otherCommit`.** Such a change was not merged as it was, and nothing else in
     the log told.
@@ -366,3 +369,26 @@ over all three.
 60. **The build's sandbox was measured again in the same release, on Claude Code 2.1.358.** Doctor
     asks for it after an upgrade of Claude Code, and the new release refuses a redirect into a
     protected file before it runs.
+
+**After the last review**
+
+61. **A note whose tries are used up waits for the next Monday, or for the operator to ask.** A job
+    may have one more key, `gaveUp`, which the engine calls when the tries are used up; the note's
+    records the week as looked at and drops the request. Trying again every UTC day could cost up to
+    14 paid runs a week, and what was agreed is one run a note and at most one more try. (Changes
+    entry 4 and section 3.)
+62. **The note counts its failed runs in the log as well, since the request or since Monday six
+    o'clock.** The engine counts per UTC day, so one failure before midnight and two after it were
+    three paid runs.
+63. **A recorded week up to seven days ahead counts as done, and an earlier one is never written over
+    it.** A computer that travels west over Monday morning would pay for the same days again.
+64. **A request older than seven days is dropped.** Made before the note was switched off, it would
+    start a run months later.
+65. **A pull request waits for the operator from when it became theirs, and no longer once it was
+    given up on or taken out.** Counted from its arrival at merge, the time in which it was the
+    factory's was said to be theirs. While merge is not `on` the two moments are one.
+66. **The note reads the compressed months of the log too.** With `log.compressAfterMonths` 1 a week
+    around the first of a month looked empty. Entry 14's 90 days are fewer only when
+    `log.deleteAfterMonths` is below 5.
+67. **An added item that was closed since is said to be closed.** "This is BL-012 in the backlog now"
+    left the operator looking for it among the open ones.
