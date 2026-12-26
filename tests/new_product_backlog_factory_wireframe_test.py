@@ -156,10 +156,18 @@ class TargetTest(unittest.TestCase):
                          "it waits for a drawing, and drawings are switched off "
                          "(stages.wireframe.mode)")
 
-    def test_a_note_is_kept_beside_an_approved_drawing_only(self):
+    def test_a_note_is_kept_beside_an_approved_drawing_or_other_notes(self):
         now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
-        for obj in (None, factory_object(), factory_object(wireframe=WIREFRAME)):
+        for obj in (None, factory_object(), factory_object(wireframe=WIREFRAME),
+                    factory_object(wireframe=dict(WIREFRAME, later=[None, {"text": 5}]))):
             self.assertIsNone(wireframe.kept_note(obj, "No heading.", now))
+        # The approval was lost and the notes stayed: without the newest an
+        # older one would be followed as the last word.
+        old = [{"at": "2026-12-25T11:30:00Z", "text": "Two buttons."}]
+        self.assertEqual(
+            wireframe.kept_note(factory_object(wireframe=dict(WIREFRAME, later=old)),
+                                "No heading.", now),
+            dict(WIREFRAME, later=old + [{"at": "2026-12-25T12:00:00Z", "text": "No heading."}]))
         obj = factory_object(wireframe=APPROVED)
         self.assertEqual(wireframe.kept_note(obj, "No heading.", now), dict(APPROVED, later=[
             {"at": "2026-12-25T12:00:00Z", "text": "No heading."}]))

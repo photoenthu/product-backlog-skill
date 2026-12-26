@@ -124,13 +124,17 @@ def operator_notes(obj) -> list:
 
 def kept_note(obj, text, now):
     """The row's record with `text`, the note of a send-back, as the newest
-    of `later` (the last core.DRAWING_LATER_MAX), a copy; or None when the
-    row has no approved drawing for a note to be later than."""
-    if approved(obj) is None:
+    of `later` (the last core.DRAWING_LATER_MAX), a copy. None when there is
+    nothing for a note to be later than: no drawing, or one nobody approved
+    beside which no note is kept. One whose approval was lost still holds
+    the notes of before, and without the newest a later build would follow
+    an old one as the last word."""
+    record = drawing(obj)
+    kept = _notes(record, "later")
+    if approved(obj) is None and not kept:
         return None
-    record = obj["wireframe"]
-    return dict(record, later=(_notes(record, "later")
-                               + [{"at": store.iso(now), "text": text}])[-core.DRAWING_LATER_MAX:])
+    return dict(record, later=(kept + [{"at": store.iso(now), "text": text}]
+                               )[-core.DRAWING_LATER_MAX:])
 
 
 def dropped(obj, why: str) -> list:

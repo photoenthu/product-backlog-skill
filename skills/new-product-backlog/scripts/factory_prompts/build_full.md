@@ -38,7 +38,9 @@ Your own account of what you did decides nothing.
    - `branch` and `base`: the branch you are on and the commit it starts from.
    - `evidence` and `evidenceFrom`: null on a first build. On a return to build, what an
      earlier build of this item failed on (a command's output, a reviewer's findings, the
-     operator's note, a conflict with the base branch) and where it came from.
+     operator's note, a conflict with the base branch) and where it came from. Evidence
+     whose `evidenceFrom` is `operator` is the operator's newest note: it wins over the
+     drawing as well, also when `operatorNotes` is empty.
    - `continues`: true when the earlier build's work is here. Either this clone holds it
      as one commit on top of `base` (`git show HEAD` shows it): fix it there, in new
      commits, and never amend or reset that commit. Or `lastPatch` names it (below).

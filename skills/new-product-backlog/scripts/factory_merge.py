@@ -1141,9 +1141,10 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
     rework = {count 0, from "operator", at, evidence}. The pull-request
     record is kept, so the rebuild goes back onto its own pull request,
     less what belonged to the head about to be replaced (_sent_back). On a
-    row with an approved drawing the note is kept there too
-    (`wireframe.later`), because it is later than the drawing and `rework`
-    keeps only the latest return. The
+    row with an approved drawing, or with notes beside one, the note is kept
+    there too (`wireframe.later`, factory_wireframe.kept_note), because it
+    is later than the drawing and `rework` keeps only the latest return; the
+    event says `notesDropped` when the row had no room for those notes. The
     caller holds core.write_lock. Returns {"item", "line", "events"} for the
     caller to write and commit."""
     from factory import _entered        # here: factory.py imports this module
@@ -1160,6 +1161,7 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
     rework = {"count": 0, "from": "operator", "at": store.iso(now), "evidence": note}
     records = {"rework": rework, "pr": _sent_back(obj)}
     noted = factory_wireframe.kept_note(obj, note, now)
+    said = {"item": item_id}
     try:
         core.set_factory(data, item_id, _entered(
             obj, "build", dict(records, wireframe=noted) if noted else records, now))
@@ -1173,9 +1175,10 @@ def send_back(backlog_path, item_id, note, now, since=None) -> dict:
         bare = {key: value for key, value in noted.items() if key != "later"}
         core.set_factory(data, item_id,
                          _entered(obj, "build", dict(records, wireframe=bare), now))
+        said["notesDropped"] = True
     core.save(path, data)
     return {"item": item_id, "line": f"factory: {item_id} sent back to build",
-            "events": [["pr-sent-back", {"item": item_id}]]}
+            "events": [["pr-sent-back", said]]}
 
 
 def pulls(data, cfg) -> list:

@@ -109,7 +109,9 @@ DRAWING = {
              "does": "Sends the email and says so."}]}],
         "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
 WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
-APPROVED = dict(WIREFRAME, approved={"at": "2026-12-25T11:00:00Z", "via": "tab"})
+APPROVED = dict(WIREFRAME, approved={"at": "2026-12-25T11:00:00Z", "via": "tab"},
+                asked=[{"at": "2026-12-25T10:30:00Z", "text": "One button.", "via": "tab"}],
+                later=[{"at": "2026-12-25T12:00:00Z", "text": "No heading."}])
 
 
 def direct(cfg):
@@ -5688,6 +5690,9 @@ class FullPromptTest(PromptTest):
                               "`operatorNotes`: what the operator wrote when they sent",
                               "later than the drawing and win where they differ",
                               "a later note wins over an earlier one",
+                              "Evidence whose `evidenceFrom` is `operator` is the operator's "
+                              "newest note: it wins over the drawing as well, also when "
+                              "`operatorNotes` is empty",
                               "an assumption, the drawing, the operator's notes, the evidence"):
                     self.assertIn(words, text)
 

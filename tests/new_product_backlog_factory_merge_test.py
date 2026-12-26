@@ -3602,6 +3602,20 @@ class SendBackTest(Rows):
             self.assertEqual(self.row()["factory"]["rework"]["evidence"], "a test failed")
             self.assertEqual(self.notes(), ["No heading after all."])
 
+    def test_the_newest_note_is_kept_when_the_approval_was_lost(self):
+        self.put(wireframe=APPROVED)
+        self.send(note="Note A.")
+        lost = factory._staged(self.row()["factory"], "groom", NOW)["wireframe"]
+        self.assertNotIn("approved", lost)
+        self.put(wireframe=lost)                    # built again and at merge again
+        self.send(note="Note B.", now=NOW + timedelta(minutes=5))
+        self.assertEqual(self.notes(), ["Note A.", "Note B."])
+        placed = build.back(self.row(), config(), "verify", "a test failed", NOW)
+        self.assertEqual(placed["stage"], "build")
+        after = factory._entered(self.row()["factory"], "build", placed["factory"], NOW)
+        self.assertEqual(after["rework"]["evidence"], "a test failed")
+        self.assertEqual(wireframe.operator_notes(after), ["Note A.", "Note B."])
+
     def test_the_sixth_note_drops_the_oldest(self):
         self.put(wireframe=dict(APPROVED, later=[
             {"at": at(NOW), "text": f"Note {n}."} for n in range(5)]))
@@ -3635,7 +3649,8 @@ class SendBackTest(Rows):
         core.set_factory(data, "BL-001", obj)
         core.save(self.backlog, data)
         done = self.send(note="z" * 1000)
-        self.assertEqual(done["events"], [["pr-sent-back", {"item": "BL-001"}]])
+        self.assertEqual(done["events"], [["pr-sent-back", {"item": "BL-001",
+                                                            "notesDropped": True}]])
         obj = self.row()["factory"]
         self.assertEqual((obj["stage"], obj["rework"]["evidence"]), ("build", "z" * 1000))
         self.assertEqual(obj["wireframe"], APPROVED)        # the drawing and its approval stay
