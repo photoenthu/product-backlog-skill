@@ -1519,8 +1519,9 @@ def groom_next(item, result, ctx) -> dict:
     description, added dependencies, one notes line, and for a done the
     shipped status with its commit); everything else waits in the record's
     pending. Mode report applies nothing. The concern, the four decision
-    records (questions, decisions, assumptions, confirmedAt) and the four
-    execution records (build, verify, reviewed, rework) are cleared;
+    records (questions, decisions, assumptions, confirmedAt), the drawing
+    (wireframe) and the four execution records (build, verify, reviewed,
+    rework) are cleared;
     tooVague and pr stay. Runs inside core.write_lock: no git, no lock, no slow
     work. What the groom wrote for the operator (`ask`) is kept part by part
     on the record, and the event says how many parts were left out.
@@ -1583,10 +1584,14 @@ def groom_next(item, result, ctx) -> dict:
     # A groomed-again item is asked afresh: its earlier answers come back as
     # precedents. tooVague stays, so a second too-vague screen reaches the operator.
     placed["factory"].update(groom=record, concern=None, questions=None, decisions=None,
-                             assumptions=None, confirmedAt=None)
+                             assumptions=None, confirmedAt=None, wireframe=None)
     # So do the execution records: a rebuilt item starts afresh. pr stays, so
     # it goes back onto its own pull request.
     placed["factory"].update(build=None, verify=None, reviewed=None, rework=None)
+    import factory_wireframe        # here: this module loads it at its end
+    gone = factory_wireframe.dropped(item.get("factory"), "groomed-again")
+    if gone:
+        placed["events"] = list(placed.get("events") or []) + gone
     dropped = 0
     if "ask" in result:
         kept, dropped = _kept_ask(item, record, placed["factory"], result["ask"])

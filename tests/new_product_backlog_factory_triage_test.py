@@ -665,6 +665,13 @@ class NextTest(Backlog):
         self.assertEqual(len(placed["factory"]["concern"]), core.CONCERN_MAX)
         self.apply(placed)
 
+    def test_a_new_result_leads_to_the_drawing_too(self):
+        self.at_triage()
+        ctx = self.ctx(cfg=config(triage="on", wireframe="on"))
+        placed = stages.STAGES["triage"]["next"](self.item(), answer(screens="new"), ctx)
+        self.assertEqual(placed["stage"], "wireframe")
+        self.assertEqual(placed["factory"]["triage"]["screens"], "new")
+
     def test_the_second_send_back_goes_to_the_operator(self):
         self.at_triage(sentBack=1)
         placed = self.next(answer(checkable=0))
@@ -848,6 +855,25 @@ class PlaceTest(Backlog):
         self.assertEqual(self.place(triage_record(), mode="report"), {
             "stage": "decide",
             "factory": {"review": {"since": at(NOW), "reasons": ["triage-report"]}}})
+
+    def test_a_new_screen_is_drawn_before_it_is_built(self):
+        for route in ("hands-off", "operator-merges"):
+            for drawings, stage in (("on", "wireframe"), ("off", "build")):
+                with self.subTest(route=route, drawings=drawings):
+                    record = dict(triage_record(route=route), screens="new")
+                    placed = self.place(record, cfg=config(triage="on", wireframe=drawings))
+                    self.assertEqual(placed, {"stage": stage, "factory": {}})
+        for drawings in ("on", "off"):
+            with self.subTest(route="needs-decisions", drawings=drawings):
+                record = dict(triage_record(route="needs-decisions", questions=["Which?"]),
+                              screens="new")
+                placed = self.place(record, cfg=config(triage="on", wireframe=drawings))
+                self.assertEqual(placed, {"stage": "questions", "factory": {}})
+
+    def test_a_small_change_to_a_screen_goes_to_build(self):
+        placed = self.place(dict(triage_record(), screens="small"),
+                            cfg=config(triage="on", wireframe="on"))
+        self.assertEqual(placed["stage"], "build")
 
     def test_a_route_the_operator_confirmed_is_not_reviewed_again(self):
         record = triage_record(route="needs-decisions", confirmed_by="operator")

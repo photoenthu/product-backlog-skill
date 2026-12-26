@@ -161,6 +161,32 @@ class TargetTest(unittest.TestCase):
             self.assertEqual(wireframe.operator_notes(odd), [])
 
 
+BUILD_BY_NAME = {("factory_build", "back"), ("factory_merge", "send_back"),
+                 ("factory_merge", "_apply")}
+
+
+class PlacementNamesTest(unittest.TestCase):
+    def test_no_other_function_sends_an_item_to_build_by_name(self):
+        """A function that moves an item to build must ask target(). The ones
+        named above return an item to a build that already ran."""
+        found = set()
+        for path in sorted(SCRIPTS.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Call) and len(node.args) > 1:
+                        name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                        hit = name in ("_entered", "_staged") and node.args[1]
+                    elif isinstance(node, ast.Dict):
+                        hit = next((v for k, v in zip(node.keys, node.values)
+                                    if isinstance(k, ast.Constant) and k.value == "stage"), None)
+                    else:
+                        continue
+                    if isinstance(hit, ast.Constant) and hit.value == "build":
+                        found.add((path.stem, fn.name))
+        self.assertEqual(found, BUILD_BY_NAME)
+
+
 class Project(unittest.TestCase):
     """One item of a temporary project."""
 

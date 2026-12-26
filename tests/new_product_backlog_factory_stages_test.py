@@ -2607,6 +2607,25 @@ class GroomNextTest(GroomRepo):
                     self.assertNotIn(key, obj)
                 self.assertEqual(obj["pr"], records["pr"])
 
+    def test_a_regroom_clears_the_drawing_and_says_so(self):
+        drawing = {
+            "at": at(GNOW), "run": "r-w", "round": 2, "headline": "One new screen",
+            "changes": "A reader can export.", "why": "One button is enough.",
+            "screens": [{"name": "Export", "state": "new", "reach": "From the menu.", "areas": [
+                {"place": "main", "parts": [{"kind": "button", "label": "Go", "new": True}]}]}],
+            "asked": [{"at": at(GNOW), "text": "Make it smaller.", "via": "tab"}]}
+        for mode in ("on", "report"):
+            with self.subTest(mode=mode):
+                self.at_groom(wireframe=drawing)
+                answer = self.next(stands(), mode=mode)
+                self.assertIn("wireframe", answer["factory"])
+                self.assertIsNone(answer["factory"]["wireframe"])
+                self.assertEqual(answer["events"],
+                                 [["wireframe-dropped", {"why": "groomed-again"}]])
+                self.assertNotIn("wireframe", self.apply(answer)["factory"])
+                self.at_groom()
+                self.assertNotIn("events", self.next(stands(), mode=mode))
+
     def test_a_regroom_strips_the_briefs_decisions_and_assumptions(self):
         block = stages.brief_block(BRIEF, "2026-12-18")
         clean = "Export the weekly report.\n\n" + block

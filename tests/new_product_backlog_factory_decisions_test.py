@@ -614,6 +614,24 @@ class SectionsTest(unittest.TestCase):
 
 # ----------------------------------------------------- place_after_screen ----
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+APPROVED = dict(WIREFRAME, approved={"at": RAISED, "via": "tab"})
+
+
 class PlaceTest(unittest.TestCase):
     """place_after_screen, and the answer written as the engine writes it."""
 
@@ -661,7 +679,8 @@ class PlaceTest(unittest.TestCase):
                 self.assertEqual(placed["stage"], "groom")
                 self.assertEqual(placed["factory"], {
                     "tooVague": 1, "concern": concern[:core.CONCERN_MAX], "questions": None,
-                    "decisions": None, "assumptions": None, "confirmedAt": None})
+                    "decisions": None, "assumptions": None, "confirmedAt": None,
+                    "wireframe": None})
                 self.assertNotIn("edits", placed)
                 self.assertEqual(placed["events"][0][0], "questions-screened")
                 self.assertEqual(placed["events"][0][1]["tooMany"], 6)
@@ -688,7 +707,8 @@ class PlaceTest(unittest.TestCase):
                     "review": {"since": RAISED, "reasons": ["too-many-questions"]},
                     "questions": dict(self.record(asked=6, answered=1),
                                       tooMany=[e["question"] for e in entries[:6]]),
-                    "decisions": None, "assumptions": None, "confirmedAt": None})
+                    "decisions": None, "assumptions": None, "confirmedAt": None,
+                    "wireframe": None})
                 obj = self.apply(it, placed)["factory"]
                 self.assertEqual((obj["stage"], obj["tooVague"]), ("decide", 1))
                 self.assertEqual(obj["review"]["reasons"], ["too-many-questions"])
@@ -702,7 +722,7 @@ class PlaceTest(unittest.TestCase):
         self.assertEqual(placed["stage"], "build")
         f = placed["factory"]
         self.assertEqual(set(f), {"tooVague", "questions", "decisions", "assumptions",
-                                  "confirmedAt"})
+                                  "confirmedAt", "wireframe"})
         self.assertIsNone(f["tooVague"])
         self.assertIsNone(f["confirmedAt"])
         self.assertEqual(f["questions"], self.record(answered=2, assumed=1))
@@ -775,6 +795,24 @@ class PlaceTest(unittest.TestCase):
                 self.assertEqual(self.apply(it, placed)["description"],
                                  "Export the weekly report.")
 
+    def test_a_fresh_screen_drops_the_old_drawing_and_asks_for_a_new_one(self):
+        cfg = config("on")
+        obj = {"stage": "screen", "stageSince": SINCE, "attempts": {}, "wireframe": APPROVED,
+               "triage": {"route": "hands-off", "screens": "new"}, "questions": {"at": LISTED_AT}}
+        built = {"decisions": [], "assumptions": [], "tooMany": [], "events": [],
+                 "counts": {"asked": 0, "assumed": 0, "answered": 0, "dropped": 0}}
+        for many in ([], ["Which?"] * 6):
+            for mode in ("on", "off"):
+                with self.subTest(many=len(many), drawings=mode):
+                    cfg["stages"]["wireframe"]["mode"] = mode
+                    placed = decisions.place_after_screen(
+                        {"id": "BL-001", "description": "", "factory": obj},
+                        dict(built, tooMany=many), cfg, NOW, SRUN)
+                    self.assertIsNone(placed["factory"]["wireframe"])
+                    self.assertIn(["wireframe-dropped", {"why": "asked-again"}], placed["events"])
+                    self.assertEqual(placed["stage"], "groom" if many
+                                     else "wireframe" if mode == "on" else "build")
+
 
 # ------------------------------------------------- settling, on disk ----
 
@@ -839,14 +877,16 @@ class Disk(unittest.TestCase):
             os.environ[machine.ENV] = self._machine
         self._dir.cleanup()
 
-    def set_mode(self, mode):
+    def set_mode(self, mode, drawings=None):
         cfg = store.load_config(self.path)
         cfg["stages"]["questions"]["mode"] = mode
+        if drawings is not None:
+            cfg["stages"]["wireframe"]["mode"] = drawings
         store.save_config(self.path, cfg)
 
     def put(self, decided=(), assumed=(ASSUMED,), stage="decide", review=None,
             confirmed=None, description="Export the weekly report.", status="new",
-            screened=True, door=None):
+            screened=True, door=None, triage=None, wireframe=None):
         data = core.load(self.path)
         item = core.add_item(data, name="Export the report", description=description)
         questions = {"at": LISTED_AT, "run": QRUN, "asked": len(decided), "assumed": 1,
@@ -864,6 +904,11 @@ class Disk(unittest.TestCase):
         if door is not None:
             obj["triage"] = {"at": LISTED_AT, "run": "r-triage", "route": "needs-decisions",
                              "door": copy.deepcopy(door)}
+        if triage is not None:
+            obj["triage"] = dict({"at": LISTED_AT, "run": "r-triage",
+                                  "route": "hands-off"}, **triage)
+        if wireframe is not None:
+            obj["wireframe"] = copy.deepcopy(wireframe)
         core.set_factory(data, item["id"], obj)
         if status != "new":
             core.edit_item(data, item["id"], status=status)
@@ -1958,6 +2003,136 @@ class TickStepTest(Disk):
         self.assertEqual(len(fields["error"]), 300)
         self.assertTrue(fields["error"].startswith("x yyy"))
         self.assertIs(core.set_factory, real)
+
+
+NEW_SCREEN = {"screens": "new"}
+
+
+class DrawingBeforeBuildTest(Disk):
+    """Every way out of decide asks factory_wireframe.target, and none passes
+    a drawing that waits."""
+
+    def moves(self):
+        return [(e["type"], e.get("stage"), e.get("to"), e.get("why")) for e in self.logged()
+                if e["type"] in ("stage-advanced", "wireframe-dropped")]
+
+    def test_the_last_answer_leads_to_a_drawing(self):
+        self.set_mode("report", "on")
+        a = self.put([waiting_decision(1)], triage=NEW_SCREEN)
+        result = self.answer(a, option="a", precedent=False)
+        self.assertEqual((self.obj(a)["stage"], result["stage"]), ("wireframe", "wireframe"))
+        self.assertEqual(result["summary"], "Q1 answered, a drawing comes before the build")
+        self.assertEqual(self.moves(), [("stage-advanced", "decide", "wireframe", None)])
+        self.assertIn("Decisions:", self.item(a)["description"])
+
+    def test_continue_leads_to_a_drawing(self):
+        self.set_mode("report", "on")
+        a = self.put([], triage=NEW_SCREEN)
+        self.assertEqual(self.confirm(a)["summary"],
+                         "confirmed, a drawing comes before the build")
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+
+    def test_the_tick_leads_to_a_drawing(self):
+        self.set_mode("on", "on")
+        a = self.put([], triage=NEW_SCREEN)
+        found = decisions.tick_step(self.path, store.load_config(self.path), {}, NOW)
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+        self.assertEqual(found["events"], [["stage-advanced", {
+            "item": a, "stage": "decide", "to": "wireframe"}]])
+        self.assertEqual(found["line"], f"factory: {a} decide -> drawing")
+
+    def test_switched_off_everything_goes_to_build_as_before(self):
+        self.set_mode("report", "off")
+        a = self.put([waiting_decision(1)], triage=NEW_SCREEN)
+        self.assertEqual(self.answer(a, option="a", precedent=False)["summary"],
+                         "Q1 answered, now at build")
+
+    def test_a_drawing_that_waits_holds_the_item_in_every_mode(self):
+        for mode in ("off", "report", "on"):
+            with self.subTest(mode=mode):
+                self.set_mode(mode, "on")
+                a = self.put([], triage=NEW_SCREEN, wireframe=WIREFRAME, confirmed=RAISED)
+                self.assertFalse(decisions.ready_to_leave(self.obj(a), mode))
+                decisions.tick_step(self.path, store.load_config(self.path), {}, NOW)
+                self.assertEqual(self.obj(a)["stage"], "decide")
+                self.refused(lambda: self.confirm(a), "has a drawing that waits for you: approve "
+                                                      "it or ask for changes first")
+
+    def test_it_still_waits_when_drawings_are_switched_off(self):
+        self.set_mode("on", "off")
+        a = self.put([], triage=NEW_SCREEN, wireframe=WIREFRAME, confirmed=RAISED)
+        decisions.tick_step(self.path, store.load_config(self.path), {}, NOW)
+        self.assertEqual(self.obj(a)["stage"], "decide")
+
+    def test_an_answer_changed_after_the_approval_asks_for_a_new_drawing(self):
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        for mode, words in (("on", "a drawing comes before the build"),
+                            ("off", "it waits for a drawing, and drawings are switched off "
+                                    "(stages.wireframe.mode)")):
+            with self.subTest(mode=mode):
+                self.set_mode("report", mode)
+                a = self.put([answered], stage="build", triage=NEW_SCREEN, wireframe=APPROVED,
+                             confirmed=RAISED)
+                result = self.answer(a, option="b", precedent=False)
+                obj = self.obj(a)
+                self.assertEqual(result["summary"], f"Q1 answer changed, {words}")
+                self.assertEqual(obj["stage"], "wireframe")
+                self.assertEqual(obj["wireframe"], WIREFRAME)      # kept, without the approval
+                self.assertEqual(self.moves()[-2:], [
+                    ("stage-advanced", "build", "wireframe", None),
+                    ("wireframe-dropped", None, None, "answer-changed")])
+
+    def test_a_disputed_assumption_does_the_same(self):
+        self.set_mode("report", "on")
+        a = self.put([], stage="build", triage=NEW_SCREEN, wireframe=APPROVED, confirmed=RAISED)
+        self.dispute(a, precedent=False)
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+
+    def test_an_answer_at_decide_with_a_drawing_leads_to_a_new_one(self):
+        self.set_mode("report", "on")
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        a = self.put([answered, waiting_decision(2)], triage=NEW_SCREEN, wireframe=WIREFRAME)
+        self.answer(a, option="b", precedent=False)
+        self.assertEqual(self.obj(a)["stage"], "decide")           # Q2 is still open
+        self.answer(a, "Q2", option="a", precedent=False)
+        self.assertEqual(self.obj(a)["stage"], "wireframe")
+
+    def test_a_review_that_waits_comes_before_the_new_drawing(self):
+        self.set_mode("on", "on")
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        a = self.put([answered], triage=NEW_SCREEN, wireframe=WIREFRAME,
+                     review="triage-report")
+        self.assertEqual(self.answer(a, option="b", precedent=False)["summary"],
+                         "Q1 answer changed, now at decide")
+        self.assertEqual(self.obj(a)["stage"], "decide")
+        self.assertEqual(self.moves(), [])
+
+    def test_a_row_core_refuses_at_the_tick_is_left_as_it_was(self):
+        self.set_mode("on", "on")
+        a = self.put([], triage=NEW_SCREEN)
+        before = self.obj(a)
+        with mock.patch.object(core, "set_factory", side_effect=core.BacklogError("full")):
+            found = decisions.tick_step(self.path, store.load_config(self.path), {}, NOW)
+        self.assertEqual([e[0] for e in found["events"]], ["decision-skipped"])
+        self.assertEqual(self.obj(a), before)
+
+    def test_put_at_build_by_hand_without_an_approval_an_answer_leaves_it_there(self):
+        self.set_mode("report", "on")
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        a = self.put([answered], stage="build", triage=NEW_SCREEN, wireframe=WIREFRAME)
+        self.answer(a, option="b", precedent=False)
+        self.assertEqual(self.obj(a)["stage"], "build")
+
+    def test_an_answer_is_refused_while_the_drawing_is_made(self):
+        self.set_mode("report", "on")
+        a = self.put([waiting_decision(1)], stage="wireframe", triage=NEW_SCREEN)
+        self.refused(lambda: self.answer(a, option="a"),
+                     f"{a} is at drawing: decisions are answered only while it is at decide or "
+                     "build")
 
 
 class DoorGainedTest(Disk):

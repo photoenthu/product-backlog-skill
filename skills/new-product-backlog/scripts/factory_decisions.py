@@ -33,8 +33,8 @@ tick's code step (tick_step) settles reversible decisions at their deadline
 in mode on and moves on every item ready to leave decide; it takes the
 write lock itself, as intake.close_finished does.
 
-This module must not import factory.py, factory_questions.py or
-factory_intake.py at load: factory_questions and factory_intake import it,
+This module must not import factory.py, factory_questions.py,
+factory_intake.py or factory_wireframe.py at load: the last three import it,
 and factory.py imports them. _entered, Changed and PartlyDone are taken
 inside the functions that need them.
 """
@@ -407,11 +407,13 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
     reason is kept.
 
     Too many asks the first time: back to groom, tooVague 1, the questions
-    in the concern, the four records cleared. A second time: to decide, with
+    in the concern, the four records and the drawing cleared. A second time: to decide, with
     a review card (too-many-questions) and the questions kept in
     questions.tooMany. Otherwise the records are written (questions with
-    counts, without entries) and tooVague cleared; in mode on with nothing
-    open the item goes to build with the brief's sections, else to decide."""
+    counts, without entries), tooVague and the drawing cleared; in mode on
+    with nothing open the item goes on (factory_wireframe.target) with the
+    brief's sections, else to decide."""
+    import factory_wireframe                # here: it imports this module
     obj = item.get("factory") or {}
     listed = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
     counts = dict(built["counts"])
@@ -425,7 +427,9 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
         fields["verdicts"] = [{"entry": v.get("id"), "verdict": v.get("verdict"),
                                "reason": v.get("reason")} for v in verdicts]
     events = [["questions-screened", fields]] + [list(e) for e in built["events"]]
-    cleared = {"questions": None, "decisions": None, "assumptions": None, "confirmedAt": None}
+    events += factory_wireframe.dropped(obj, "asked-again")
+    cleared = {"questions": None, "decisions": None, "assumptions": None, "confirmedAt": None,
+               "wireframe": None}
     # Sections an earlier stay wrote go with the records they came from.
     described = item.get("description") or ""
     stripped = stages.without_sections(described)
@@ -443,10 +447,13 @@ def place_after_screen(item: dict, built: dict, cfg: dict, now, run, verdicts=No
                      "events": events}, **strip)
     written = {"tooVague": None, "questions": record,
                "decisions": copy.deepcopy(built["decisions"]),
-               "assumptions": copy.deepcopy(built["assumptions"]), "confirmedAt": None}
+               "assumptions": copy.deepcopy(built["assumptions"]), "confirmedAt": None,
+               "wireframe": None}
     if store.stage_mode(cfg, "questions") == "on" and not open_ones(written):
-        placed = {"stage": "build", "factory": written, "events": events}
-        edits = brief_edit(dict(item, factory=dict(obj, **written)), store.iso(now)[:10])
+        after = {k: v for k, v in dict(obj, **written).items() if v is not None}
+        placed = {"stage": factory_wireframe.target(after, cfg), "factory": written,
+                  "events": events}
+        edits = brief_edit(dict(item, factory=after), store.iso(now)[:10])
         if edits:
             placed["edits"] = edits
         return placed
@@ -486,10 +493,14 @@ def ready_to_leave(obj: dict, mode: str) -> bool:
     decision, and either the operator confirmed it in this stay
     (confirmedAt, which a stage the operator sets drops) or the mode is on
     and the screen itself placed it there. An item put at decide by hand
-    waits for Continue in every mode."""
+    waits for Continue in every mode. A drawing nobody approved holds the
+    item in every mode: approving it is the operator's own act
+    (factory_wireframe.approve), and it does not come through here."""
+    import factory_wireframe                # here: it imports this module
     questions = obj.get("questions") if isinstance(obj.get("questions"), dict) else {}
     return (obj.get("stage") == "decide" and bool(questions.get("screenedAt"))
             and not obj.get("review") and not open_ones(obj)
+            and not factory_wireframe.drawing_waits(obj)
             and (bool(obj.get("confirmedAt")) or (mode == "on" and _screened_here(obj))))
 
 
@@ -548,14 +559,15 @@ def _loaded(path, item_id, since):
     if not obj:
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
-        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
-                      f"since {obj.get('stageSince')}); look at it again before you answer")
+        raise Changed(f"{item_id} changed since you looked (it is now at "
+                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      "at it again before you answer")
     if item.get("status") in CLOSED:
         raise core.BacklogError(f"{item_id} is already {item['status']}: its decisions are no "
                                 "longer asked")
     if obj.get("stage") not in SETTLE_STAGES:
-        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: decisions are answered "
-                                "only while it is at decide or build")
+        raise core.BacklogError(f"{item_id} is at {asks.stage_name(obj.get('stage'))}: "
+                                "decisions are answered only while it is at decide or build")
     if obj.get("stage") == "build":
         import factory_build                # here: factory_stages loads it after this module
         if factory_build.started(item, path):
@@ -574,20 +586,36 @@ def _find(obj: dict, item_id, decision_id) -> dict:
     raise core.BacklogError(f"{item_id} has no decision {decision_id}")
 
 
-def _prepared(data, item, obj, cfg, now) -> tuple:
+def _prepared(data, item, obj, cfg, now, answered=False) -> tuple:
     """Write `obj` (the item's factory object after an operator's action)
     into a copy of `data`, without saving it: confirmedAt once nothing is
-    open, the move to build of an item ready to leave, and the brief's
-    sections of an item at build. Raises BacklogError when core refuses the
-    row. Returns (the copy, stage, moved); the caller saves it once."""
+    open, the move of an item ready to leave (to build, or to a drawing
+    first: factory_wireframe.target), and the brief's sections of an item
+    that moves on or is at build. `answered` says an answer or an assumption
+    changed: a drawing made before it no longer counts. Its approval goes,
+    and the item goes to `wireframe` for a new one: at once from build, and
+    at decide once nothing is open and no review waits. An item put at build
+    by hand without an approval stays there. Raises BacklogError when core
+    refuses the row. Returns (the copy, stage, moved: the stage it went to,
+    or None); the caller saves it once."""
     from factory import _entered            # here: factory.py imports this module
+    import factory_wireframe                # here: it imports this module
     data, obj = copy.deepcopy(data), copy.deepcopy(obj)
     if not open_ones(obj) and not obj.get("confirmedAt"):
         obj["confirmedAt"] = store.iso(now)
-    moved = ready_to_leave(obj, store.stage_mode(cfg, "questions"))
+    moved = None
+    if answered and factory_wireframe.drawing(obj) is not None:
+        was = factory_wireframe.approved(obj) is not None
+        obj["wireframe"] = factory_wireframe.unapproved(obj["wireframe"])
+        if obj.get("stage") == "build":
+            moved = "wireframe" if was else None
+        elif not obj.get("review") and not open_ones(obj):
+            moved = "wireframe"
+    elif ready_to_leave(obj, store.stage_mode(cfg, "questions")):
+        moved = factory_wireframe.target(obj, cfg)
     if moved:
-        obj = _entered(obj, "build", {}, now)
-    if obj.get("stage") == "build":
+        obj = _entered(obj, moved, {}, now)
+    if moved or obj.get("stage") == "build":
         edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
         if edits:
             core.edit_item(data, item["id"], **edits)
@@ -681,18 +709,20 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
     `subject` is how the summary names what was answered (the decision's
     id by default; a dispute names the assumption it was)."""
     from factory_intake import PartlyDone  # here: factory_intake imports this module
+    import factory_wireframe               # here: it imports this module
     changed = "answer" in decision
     decision["answer"] = new
     if plan["wanted"] and plan["doc"] is not None:
         # The trial row carries the id the precedent will take, so a row
         # within a few bytes of its size limit is refused here too.
         new["precedent"] = precedents.next_id(plan["doc"])
-    _prepared(data, item, obj, cfg, now)    # a row core refuses raises here, before the file
+    # A row core refuses raises here, before the file.
+    _prepared(data, item, obj, cfg, now, answered=True)
     _reserve(path, plan)
     new.pop("precedent", None)
     if plan["pid"] is not None:
         new["precedent"] = plan["pid"]
-    written, stage, moved = _prepared(data, item, obj, cfg, now)
+    written, stage, moved = _prepared(data, item, obj, cfg, now, answered=True)
     core.save(path, written)
     kept, found, problems = _keep(path, now, via, item_id, decision["id"], plan,
                                   decision["question"], words, new.get("note"))
@@ -705,9 +735,11 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
     for type_, more in found:
         _event(path, now, type_, **more)
     if moved:
-        _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
+        _event(path, now, "stage-advanced", item=item_id, stage=obj["stage"], to=moved, by=via)
+        if factory_wireframe.drawing(obj) is not None:
+            _event(path, now, "wireframe-dropped", item=item_id, why="answer-changed", by=via)
     summary = (f"{subject or decision['id']} {'answer changed' if changed else 'answered'}, "
-               f"now at {stage}")
+               f"{factory_wireframe.where(stage, cfg)}")
     line = f"factory: {item_id} {summary}"
     if problems:
         raise PartlyDone(f"{item_id} {decision['id']}: the answer is saved, but "
@@ -731,9 +763,10 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
 
     With `precedent`, the answer is kept as a precedent after the backlog is
     saved; a failure there raises PartlyDone, the answer saved. Once nothing
-    is open the item is confirmed, and an item ready to leave goes to build
-    with the brief's sections; an item at build has them rewritten. Returns
-    {item, decision, stage, summary, line}."""
+    is open the item is confirmed, and an item ready to leave goes to build,
+    or to a drawing first, with the brief's sections; an item at build has
+    them rewritten. An answer given after the item was drawn asks for a new
+    drawing (_prepared). Returns {item, decision, stage, summary, line}."""
     path = Path(backlog_path).resolve()
     _check_via(via)
     _check_flags(since, precedent)
@@ -799,8 +832,9 @@ def already_answered_text(item_id, decision: dict) -> str:
 def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     """"Continue": the operator confirms an item at decide whose questions
     were screened, with no review waiting and nothing open. It is confirmed
-    (confirmedAt) and goes to build with the brief's sections. Returns
-    {item, stage, summary, line}."""
+    (confirmedAt) and goes to build, or to a drawing first, with the brief's
+    sections. A drawing that waits is not confirmed here: it is approved.
+    Returns {item, stage, summary, line}."""
     path = Path(backlog_path).resolve()
     _check_via(via)
     _check_flags(since)
@@ -808,6 +842,10 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     if obj.get("stage") != "decide":
         raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: Continue is for an item "
                                 "waiting at decide")
+    import factory_wireframe                # here: it imports this module
+    if factory_wireframe.state(obj) == "waits":
+        raise core.BacklogError(f"{item_id} has a drawing that waits for you: approve it or "
+                                "ask for changes first")
     if not screened(obj):
         raise core.BacklogError(f"{item_id} has not been screened for questions yet: put it at "
                                 f"questions to have it screened, or at build: `factory "
@@ -823,8 +861,8 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     written, stage, moved = _prepared(data, item, obj, cfg, now)
     core.save(path, written)
     if moved:
-        _event(path, now, "stage-advanced", item=item_id, stage="decide", to="build", by=via)
-    summary = f"confirmed, now at {stage}"
+        _event(path, now, "stage-advanced", item=item_id, stage="decide", to=moved, by=via)
+    summary = f"confirmed, {factory_wireframe.where(stage, cfg)}"
     return {"item": item_id, "stage": stage, "summary": summary,
             "line": f"factory: {item_id} {summary}"}
 
@@ -1042,20 +1080,22 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
     `cfg` today become one-way (_close_doors), and no default is applied to
     it or to an item put at decide by hand (_takes_defaults); in mode on,
     every other due decision takes its recommended option;
-    then every item ready to leave goes to build with the brief's sections.
+    then every item ready to leave goes to build, or to a drawing first
+    (factory_wireframe.target), with the brief's sections.
     An item whose write core refuses (a row at its size limit, say) is left
     as it was and listed in "skipped", so one bad row cannot fail every
     tick. Returns {"defaults": [(item, decision, option)], "doors": [(item,
-    decision, door)], "moved": [id], "skipped": [(id, stageSince,
+    decision, door)], "moved": [(id, stage)], "skipped": [(id, stageSince,
     error)]}."""
     from factory import _entered            # here: factory.py imports this module
+    import factory_wireframe                # here: it imports this module
     defaults, doored, moved, skipped = [], [], [], []
     for n in range(len(data["items"])):
         item = data["items"][n]
         if not _at_decide(item):
             continue
         obj = copy.deepcopy(item["factory"])
-        mine, leaves = [], False
+        mine, leaves = [], None
         closed = [(item["id"], qid, name) for qid, name in _close_doors(item, obj, cfg)]
         if mode == "on" and _takes_defaults(item, cfg):
             for decision in open_ones(obj):
@@ -1065,11 +1105,11 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
                     mine.append((item["id"], decision["id"], decision["recommended"]))
         try:
             if ready_to_leave(obj, mode):
-                obj = _entered(obj, "build", {}, now)
+                leaves = factory_wireframe.target(obj, cfg)
+                obj = _entered(obj, leaves, {}, now)
                 edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
                 if edits:
                     core.edit_item(data, item["id"], **edits)
-                leaves = True
             if mine or closed or leaves:
                 core.set_factory(data, item["id"], obj)
         except core.BacklogError as e:
@@ -1080,7 +1120,7 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
         defaults += mine
         doored += closed
         if leaves:
-            moved.append(item["id"])
+            moved.append((item["id"], leaves))
     return {"defaults": defaults, "doors": doored, "moved": moved, "skipped": skipped}
 
 
@@ -1092,10 +1132,10 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     config since the screen, or an edit) has its open reversible decisions
     made one-way, with one decision-door event each, and takes no default.
     Mode on: every other open, reversible decision past its deadline takes
-    its recommended option; then every item ready to leave goes to build.
-    Mode report: nothing is applied; a decision-due event the first time each
+    its recommended option; then every item ready to leave goes to build,
+    or to a drawing first. Mode report: nothing is applied; a decision-due event the first time each
     passed deadline is seen, and a confirmed item with nothing open goes to
-    build. Mode off: nothing. An item core refuses to write is skipped, with
+    build, or to a drawing first. Mode off: nothing. An item core refuses to write is skipped, with
     one decision-skipped event, and the others go ahead.
 
     state["dueNoted"] (changed in place, only once the save succeeded or
@@ -1139,8 +1179,8 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     for item_id, decision_id, option in done["defaults"]:
         found.append(["decision-settled", {"item": item_id, "decision": decision_id,
                                            "by": "default", "option": option}])
-    for item_id in done["moved"]:
-        found.append(["stage-advanced", {"item": item_id, "stage": "decide", "to": "build"}])
+    for item_id, to in done["moved"]:
+        found.append(["stage-advanced", {"item": item_id, "stage": "decide", "to": to}])
     for item_id, since, error in done["skipped"]:
         key = f"{SKIPPED_PREFIX}{item_id}:{since}"
         keys.append(key)
@@ -1155,7 +1195,7 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
               for (item_id, door), ids in by_item.items()]
     if done["defaults"]:
         parts.append(f"{len(done['defaults'])} decision(s) settled at their deadline")
-    parts += [f"{item_id} decide -> build" for item_id in done["moved"]]
+    parts += [f"{item_id} decide -> {asks.stage_name(to)}" for item_id, to in done["moved"]]
     return {"events": found, "line": "factory: " + "; ".join(parts) if parts else None}
 
 

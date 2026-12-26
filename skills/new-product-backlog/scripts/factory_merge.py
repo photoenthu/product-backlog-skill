@@ -1049,9 +1049,9 @@ def record_pushed(backlog_path, item_id, facts, now, since=None) -> dict:
             "events": [["pr-opened", {"item": item_id, "number": facts["number"],
                                       "stage": stage}]],
             "moved": store.one_line(
-                f"{named}, but {item_id} has moved since (it is now at {stage} since "
-                f"{obj.get('stageSince')}): the pull request is recorded on it there and the "
-                "item was not moved; look at it again", 1000)}
+                f"{named}, but {item_id} has moved since (it is now at "
+                f"{asks.stage_name(stage)} since {obj.get('stageSince')}): the pull request is "
+                "recorded on it there and the item was not moved; look at it again", 1000)}
 
 
 # ------------------------------------------------- the operator's actions ----
@@ -1068,8 +1068,8 @@ def _operators_row(data, item_id, since, what):
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise intake.Changed(f"{item_id} changed since you looked (it is now at "
-                             f"{obj.get('stage')} since {obj.get('stageSince')}); look at it "
-                             f"again before you {what}")
+                             f"{asks.stage_name(obj.get('stage'))} since "
+                             f"{obj.get('stageSince')}); look at it again before you {what}")
     if row.get("status") in ("shipped", "discarded"):
         raise core.BacklogError(f"{item_id} is already {row['status']}")
     return row, obj

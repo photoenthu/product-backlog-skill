@@ -454,6 +454,24 @@ class SigtermTest(Project):
         self.assertEqual(self.item(a)["factory"]["attempts"], {})
 
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+APPROVED = dict(WIREFRAME, approved={"at": "2026-12-25T11:00:00Z", "via": "tab"})
+
+
 class StageTest(Project):
     def test_set_stage_enters_moves_and_unparks(self):
         a = self.add("A")
@@ -486,6 +504,21 @@ class StageTest(Project):
             "selectedAt": "2026-12-14T00:00:00Z", "groom": GROOM, "triage": TRIAGE,
             "sentBack": 1})
         self.assertEqual(self.item(a)["factory"], item["factory"])
+
+    def test_a_stage_before_build_takes_the_approval_and_keeps_the_drawing(self):
+        a = self.add("A")
+        for stage, kept in (("decide", False), ("wireframe", False), ("triage", False),
+                            ("build", True)):
+            with self.subTest(stage=stage):
+                data = core.load(self.path)
+                core.set_factory(data, a, {"stage": "build", "stageSince": "2026-12-25T10:00:00Z",
+                                           "attempts": {}, "wireframe": dict(
+                                               APPROVED, later=[{"at": "t", "text": "x"}])})
+                core.save(self.path, data)
+                obj = factory.set_stage(self.path, a, stage)["factory"]
+                self.assertEqual("approved" in obj["wireframe"], kept)
+                self.assertEqual(obj["wireframe"]["headline"], APPROVED["headline"])
+                self.assertEqual(obj["wireframe"]["later"], [{"at": "t", "text": "x"}])
 
     def test_bad_requests_change_nothing(self):
         a = self.add("A")

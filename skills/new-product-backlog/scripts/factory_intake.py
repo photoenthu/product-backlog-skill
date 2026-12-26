@@ -37,6 +37,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import core
+import factory_asks as asks
 import factory_decisions as decisions
 import factory_doors as doors
 import factory_events as events
@@ -571,8 +572,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     if not obj:
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
-        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
-                      f"since {obj.get('stageSince')}); look at it again before you decide")
+        raise Changed(f"{item_id} changed since you looked (it is now at "
+                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      "at it again before you decide")
     closed = item.get("status") in CLOSED_STATUSES
     if closed and action != "remove" and obj.get("stage") == "done":
         raise core.BacklogError(f"{item_id} is already {item['status']} and at done: remove "
@@ -588,6 +590,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     trial = copy.deepcopy(data)
     gone = None
     if action == "accept":
+        import factory_wireframe        # here: factory_stages loads it
         done = _accept(trial, item, cfg, now, by, route, groom, stages.project_root(backlog_path))
         fields.update(groomVerdict=done["verdict"], groomApplied=groom,
                       routeProposed=done["proposed"], routeChosen=done["route"],
@@ -601,9 +604,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         elif done["stage"] is None:
             summary = "accepted, discarded, left the factory"
         elif done["route"] is None:
-            summary = f"accepted, shipped, now at {done['stage']}"
+            summary = f"accepted, shipped, {factory_wireframe.where(done['stage'], cfg)}"
         else:
-            summary = f"accepted, route {done['route']}, now at {done['stage']}"
+            summary = (f"accepted, route {done['route']}, "
+                       f"{factory_wireframe.where(done['stage'], cfg)}")
             if done["lowered"]:
                 summary += " (hands-off was lowered: the groom changes were not applied)"
         stage, chosen = done["stage"], done["route"]
@@ -835,7 +839,8 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             fresh["triage"]["door"] = copy.deepcopy(door)  # every later placement sees it
         placed = triage_stage.place_after_triage(dict(after, factory=fresh), cfg, now)
         result.update(route=chosen, door=door["name"] if door else None)
-    if placed is None or placed["stage"] not in ("questions", "build", "done"):
+    if placed is None or placed["stage"] not in ("questions", "wireframe", "build",
+                                                    "done"):
         raise core.BacklogError(f"{item_id}: its records do not lead anywhere an accept can "
                                 "put it; send it back or remove it")
     from factory import _entered        # here: factory.py imports this module
@@ -1278,9 +1283,9 @@ def _door_row(data, item_id: str, since):
     if not obj:
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
-        raise Changed(f"{item_id} changed since you looked (it is now at {obj.get('stage')} "
-                      f"since {obj.get('stageSince')}); look at it again before you clear "
-                      "its door")
+        raise Changed(f"{item_id} changed since you looked (it is now at "
+                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      "at it again before you clear its door")
     if item.get("status") in CLOSED_STATUSES:
         raise core.BacklogError(f"{item_id} is already {item['status']}")
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else None

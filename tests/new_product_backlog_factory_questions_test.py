@@ -649,6 +649,23 @@ class InputTest(Backlog):
 
 # ------------------------------------------------------------------- next ----
 
+DRAWING = {
+    "headline": "Password reset: one new screen",
+    "changes": "Somebody who forgot a password can ask for a new one.",
+    "why": "One field is all it needs.",
+    "considered": "A box on top of the sign-in page: it hides the error text.",
+    "screens": [{
+        "name": "Reset password", "state": "new", "reach": "The link under the sign-in form.",
+        "file": "src/app.py",
+        "areas": [{"place": "main", "parts": [
+            {"kind": "heading", "label": "Reset your password", "new": True},
+            {"kind": "field", "label": "Email", "new": True},
+            {"kind": "button", "label": "Send link", "new": True, "beside": True,
+             "does": "Sends the email and says so."}]}],
+        "states": [{"when": "No account", "shows": "The same message, so nobody learns more."}]}]}
+WIREFRAME = dict(DRAWING, at="2026-12-25T10:00:00Z", run="r-wireframe", round=1)
+
+
 class NextTest(Backlog):
     RUN = "20261220T150000Z-questions-BL-001"
 
@@ -673,10 +690,11 @@ class NextTest(Backlog):
                    answered_entry(3, ref="src/report.py:12"),
                    answered_entry(4, kind="item", ref=self.b)]
         placed = self.next({"entries": copy.deepcopy(entries)})
-        self.assertEqual(set(placed), {"stage", "factory", "event"})
+        self.assertEqual(set(placed), {"stage", "factory", "event", "events"})
+        self.assertEqual(placed["events"], [])             # no drawing to drop
         self.assertEqual(placed["stage"], "screen")
         record = placed["factory"]["questions"]
-        self.assertEqual(set(placed["factory"]), {"questions"})
+        self.assertEqual(set(placed["factory"]), {"questions", "wireframe"})
         self.assertEqual((record["at"], record["run"]), (at(NOW), self.RUN))
         entries[2]["source"]["ref"] = "src/report.py"        # the path as checked
         self.assertEqual(record["entries"], entries)
@@ -685,6 +703,19 @@ class NextTest(Backlog):
         item = self.apply(placed)
         self.assertEqual(item["factory"]["stage"], "screen")
         self.assertEqual(item["factory"]["questions"], record)
+
+    def test_questions_asked_again_drop_the_drawing(self):
+        self.at_questions(wireframe=copy.deepcopy(WIREFRAME))
+        screened = self.next({"entries": [open_entry(1)]})
+        placed = self.next({"entries": [answered_entry(1, ref="src/report.py:3")]})
+        for answer, stage in ((screened, "screen"), (placed, "build")):
+            with self.subTest(stage=stage):
+                self.assertEqual(answer["stage"], stage)
+                self.assertIn("wireframe", answer["factory"])
+                self.assertIsNone(answer["factory"]["wireframe"])
+                self.assertEqual([e for e in answer["events"] if e[0] == "wireframe-dropped"],
+                                 [["wireframe-dropped", {"why": "asked-again"}]])
+        self.assertNotIn("wireframe", self.apply(screened)["factory"])
 
     def test_a_precedent_citation_alone_is_screened(self):
         self.at_questions()

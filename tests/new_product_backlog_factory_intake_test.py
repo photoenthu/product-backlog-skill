@@ -911,6 +911,17 @@ class AcceptTest(Review):
         self.assertIsNone(intake.stale(item, self.cfg, self.data(), self.root,
                                        NOW + timedelta(days=30)))
 
+    def test_an_accept_on_a_new_screen_leads_to_a_drawing(self):
+        cfg = store.load_config(self.path)
+        cfg["stages"]["wireframe"]["mode"] = "on"
+        store.save_config(self.path, cfg)
+        a = self.waiting(triage=dict(triage_record(), screens="new"))
+        result = self.review(a, "accept")
+        self.assertEqual((self.item(a)["factory"]["stage"], result["stage"]),
+                         ("wireframe", "wireframe"))
+        self.assertTrue(result["summary"].endswith("a drawing comes before the build"),
+                        result["summary"])
+
     def test_accept_applies_every_revised_field_and_ignores_planted_markers(self):
         a = self.waiting(verdict="revise", deps=[self.b], pending={
             "brief": copy.deepcopy(BRIEF), "notes": NOTE_LINE,

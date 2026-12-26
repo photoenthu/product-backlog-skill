@@ -376,8 +376,9 @@ def place_after_triage(item: dict, cfg: dict, now=None):
     the groom ran in mode report or left changes waiting, when triage is in
     mode report, or for the table's two review rows. Otherwise a first send
     back returns the item to groom with sentBack one more and the reason as
-    the concern (selectedAt is left alone), and a route moves it to
-    questions or build. A route the operator confirmed is placed as it is."""
+    the concern (selectedAt is left alone). A route the operator confirmed
+    is placed as it is, and a route moves it to questions, to build, or to
+    a drawing first (factory_wireframe.target)."""
     found = decision(item, cfg)
     if found is None:
         return None
@@ -399,7 +400,11 @@ def place_after_triage(item: dict, cfg: dict, now=None):
     if kind == "groom":
         return {"stage": "groom", "factory": {"sentBack": _count(obj.get("sentBack")) + 1,
                                               "concern": _concern(value, record)}}
-    return {"stage": STAGE_OF_ROUTE[value], "factory": {}}
+    to = STAGE_OF_ROUTE[value]
+    if to == "build":
+        import factory_wireframe    # here: it imports this module
+        to = factory_wireframe.target(obj, cfg)
+    return {"stage": to, "factory": {}}
 
 
 # ---- the handler

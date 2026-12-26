@@ -11,9 +11,9 @@ code that a test can drive with a fake.
   3. refuse if the factory is switched off or stopped; then, in code, move
      shipped items to done and let discarded ones leave (factory_intake.py);
      settle decisions past their deadline (mode on) and move items ready
-     to leave decide to build (factory_decisions.py); open, watch and
-     merge pull requests and bring local main up to date (factory_merge.py,
-     in every build mode); forget a commit failure once nothing owned is
+     to leave decide to build, or to a drawing first (factory_decisions.py);
+     open, watch and merge pull requests and bring local main up to date
+     (factory_merge.py, in every build mode); forget a commit failure once nothing owned is
      left to commit
   4. find work: the login probe when it is due (daily, on a hold's schedule,
      to read a stale meter before an item runs, or to judge an item run that
@@ -88,6 +88,7 @@ import factory_runner
 import factory_stages
 import factory_store as store
 import factory_windows as windows
+import factory_wireframe
 import factory_workspace
 
 PROBE_PROMPT = "Reply with exactly: OK"
@@ -751,7 +752,8 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
             events.append(path, type_, now=now, **fields)
         _commit(path, [intake.closed_line(closed)], state, now)
     # Then, in code: decisions past their deadline settle (mode on) and items
-    # ready to leave decide go to build. A failure fails the tick.
+    # ready to leave decide go to build, or to a drawing first. A failure
+    # fails the tick.
     step = decisions.tick_step(path, cfg, state, now)
     for type_, fields in step["events"]:
         events.append(path, type_, now=now, **fields)
@@ -2764,7 +2766,8 @@ def _staged(old: dict, stage: str, now) -> dict:
     record kept, what belonged to the stage left, the review, the concern
     and confirmedAt cleared, the deadline of every open decision cleared,
     every attempt count started again. At a stage before build the build,
-    verify, reviewed and rework records go too (pr stays). set_stage, the
+    verify, reviewed and rework records and a drawing's approval go too (pr
+    stays, and so do the drawing and its notes). set_stage, the
     review's send-back and the reopening of a done item all use it."""
     # confirmedAt goes too: a confirmation belongs to the stay it was given
     # in, so an item put back at decide waits for Continue again.
@@ -2775,6 +2778,10 @@ def _staged(old: dict, stage: str, now) -> dict:
     # onto its own pull request.
     if _before_build(stage):
         state = {k: v for k, v in state.items() if k not in REBUILT_KEYS}
+        # So does the operator's approval of a drawing: it was given for a
+        # build that will not happen now. The drawing and the notes stay.
+        if isinstance(state.get("wireframe"), dict):
+            state["wireframe"] = factory_wireframe.unapproved(state["wireframe"])
     # So does a deadline: a default is applied only in the stay the screen
     # raised it in (decisions._takes_defaults), and with the deadline gone
     # Telegram, `factory decisions` and the tab all say the decision waits.

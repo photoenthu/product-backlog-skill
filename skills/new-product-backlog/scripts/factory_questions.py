@@ -394,6 +394,7 @@ def questions_next(item, result, ctx) -> dict:
     and fits the row (_stored_entries); the event's "dropped" says how many of
     them were left out, when any was. When no entry needs a verdict there is nothing to
     screen: the item is placed at once, as after a screen with no verdicts.
+    Either way a drawing made for the earlier questions is cleared.
     Runs inside core.write_lock: no git, no lock, no slow work (the
     precedents file is read when the item is placed at once)."""
     entries = copy.deepcopy(result["entries"])
@@ -411,7 +412,10 @@ def questions_next(item, result, ctx) -> dict:
     if dropped:
         listed[1]["dropped"] = dropped
     if any(map(decisions.needs_verdict, entries)):
-        return {"stage": "screen", "factory": {"questions": record}, "event": listed}
+        import factory_wireframe    # here: factory_stages loads it after this module
+        return {"stage": "screen", "factory": {"questions": record, "wireframe": None},
+                "event": listed,
+                "events": factory_wireframe.dropped(item.get("factory"), "asked-again")}
     view = dict(item, factory=dict(item.get("factory") or {}, questions=record))
     built = decisions.build(entries, [], view, ctx["cfg"],
                             _precedents_doc(ctx["backlog_path"]), ctx["now"])
