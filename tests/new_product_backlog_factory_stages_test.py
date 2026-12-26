@@ -54,7 +54,7 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(list(stages.STAGES),
                          ["groom", "triage", "questions", "screen", "wireframe", "build",
                           "verify", "review"])
-        self.assertEqual(list(stages.JOBS), ["prioritize"])
+        self.assertEqual(list(stages.JOBS), ["prioritize", "note"])
         self.assertIs(factory.JOBS, stages.JOBS)
         self.assertIs(factory.STAGES, stages.STAGES)
         self.assertIs(factory.stage_spec, stages.stage_spec)
@@ -3376,7 +3376,7 @@ class VoiceTest(unittest.TestCase):
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
             if VOICE in stages.prompt(name).split("\n")]
-        self.assertEqual(carriers, ["groom", "questions", "review", "wireframe"])
+        self.assertEqual(carriers, ["groom", "note", "questions", "review", "wireframe"])
         for name in carriers:
             for mode in store.INSTRUCTION_MODES:
                 with self.subTest(prompt=name, mode=mode):

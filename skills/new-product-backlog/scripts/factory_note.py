@@ -11,21 +11,32 @@ it is not worth it, or copies it.
 The note only tells. Nothing here changes an item, a stage or a setting, and
 nothing reads a suggestion to decide anything. Every number shown is code's.
 
-The signs and the figures of the period are pure functions of the events,
-the rows, what the operator did with a sign before, and the clock.
+What is where:
+- the signs and the figures of the period are pure functions of the events,
+  the rows, the stored acts and the clock (signs, figures, period);
+- the note's file is <backlog dir>/factory/note.json, git-ignored: the last
+  note, the week that was looked at, a request for a note, and what the
+  operator did with each sign (load, _open);
+- the job is registered as factory_stages.JOBS["note"], a job "apart"
+  (factory_jobs): the day's work never waits for it.
 
 The words are factory_asks', as every ready-made sentence is. This module
-must not import factory.py or factory_jobs.py.
+must not import factory.py or factory_jobs.py: both import factory_stages,
+which loads this module at its end.
 """
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import core
 import factory_asks as asks
+import factory_events as events
 import factory_git as fgit
+import factory_stages as stages
 import factory_store as store
 
 # ------------------------------------------------------------- the signs ----
@@ -433,3 +444,340 @@ def period(now, last=None) -> datetime:
     if last is not None and last < start:
         start = max(last, now - timedelta(days=PERIOD_MOST))
     return start
+
+
+# ------------------------------------------------------------ the note's file ----
+#
+# {"version": 1,
+#  "asked":  when the operator asked for a note, or None,
+#  "week":   the Monday (YYYY-MM-DD) of the week whose look was done, or None,
+#  "looked": when code last looked, or None,
+#  "note":   the last note, or None: {"at", "from", "to", "run" (or None),
+#            "signs" (how many there were), "dropped", "figures",
+#            "suggestions": [{"key", "kind", "about", "keeps", "do", "name"?,
+#            "description"?, "count", "items", "costUsd"}]},
+#  "acts":   {sign key: {"act": "added" or "dismissed", "at", "note" (the
+#            note's "at"), "count", "item"?, "createdAt"?}}}
+#
+# Written only inside core.write_lock: the tick, the editor and the command
+# line are three processes.
+
+ABOUT = ("project", "factory", "settings")
+SUGGESTIONS_MAX = 5
+KEEPS_MAX = 200
+DO_MAX = 300
+NAME_MAX = 120
+DESCRIPTION_MAX = 1000
+ACTS_MAX = 200                  # the newest are kept
+MONDAY_HOUR = 6                 # on this computer's clock
+
+
+def _is_time(value) -> bool:
+    return isinstance(value, str) and _day(value) is not None
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _is_times(value) -> bool:
+    """Whether `value` says how often a sign happened. A suggestion without
+    that is never shown: the line under it would say it happened 0 times."""
+    return _is_count(value) and value >= 1
+
+
+def _clean_suggestion(value):
+    """One stored suggestion as this module wrote it, or None."""
+    if not (isinstance(value, dict) and value.get("about") in ABOUT
+            and all(isinstance(value.get(k), str) and value[k]
+                    for k in ("key", "kind", "keeps", "do"))
+            and _is_times(value.get("count")) and isinstance(value.get("items"), list)):
+        return None
+    kept = {k: value[k] for k in ("key", "kind", "about", "keeps", "do", "count")}
+    kept["items"] = [i for i in value["items"] if isinstance(i, str)]
+    kept["costUsd"] = _cost(value)
+    if all(isinstance(value.get(k), str) and value[k].strip() for k in ("name", "description")):
+        kept.update(name=value["name"], description=value["description"])
+    return kept
+
+
+def _clean(value) -> dict:
+    """The file's record with everything that is not as this module wrote it
+    left out. Never raises."""
+    value = value if isinstance(value, dict) else {}
+    out = {"version": 1, "asked": None, "week": None, "looked": None, "note": None, "acts": {}}
+    for key in ("asked", "looked"):
+        if _is_time(value.get(key)):
+            out[key] = value[key]
+    if isinstance(value.get("week"), str) and re.fullmatch(r"\d{4}-\d\d-\d\d", value["week"]):
+        out["week"] = value["week"]
+    note = value.get("note")
+    if isinstance(note, dict) and all(_is_time(note.get(k)) for k in ("at", "from", "to")):
+        found = note.get("suggestions") if isinstance(note.get("suggestions"), list) else []
+        out["note"] = {
+            "at": note["at"], "from": note["from"], "to": note["to"], "run": _text(note, "run"),
+            "signs": note["signs"] if _is_count(note.get("signs")) else 0,
+            "dropped": note["dropped"] if _is_count(note.get("dropped")) else 0,
+            "figures": note["figures"] if isinstance(note.get("figures"), dict) else {},
+            "suggestions": [s for s in map(_clean_suggestion, found[:SUGGESTIONS_MAX]) if s]}
+    acts = value.get("acts") if isinstance(value.get("acts"), dict) else {}
+    for key, act in acts.items():
+        if isinstance(act, dict) and act.get("act") in ("added", "dismissed") \
+                and _is_time(act.get("at")) and _is_count(act.get("count")):
+            out["acts"][key] = act
+    return out
+
+
+def load(backlog_path):
+    """(the note file's record, whether the file is damaged), for a reader. A
+    missing file is an empty record. A file that cannot be read, or that is
+    not a JSON object, is an empty record and True. Never raises."""
+    try:
+        value = json.loads(store.note_path(backlog_path).read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return _clean(None), False
+    except (OSError, ValueError, RecursionError):
+        return _clean(None), True
+    return _clean(value), not isinstance(value, dict)
+
+
+def _open(backlog_path) -> dict:
+    """The record, for a writer, inside core.write_lock. A file that is not a
+    JSON object is set aside first (note.json.<stamp>.bad), so what the
+    operator did with a sign is lost and nothing else is. One that cannot be
+    read at all raises: writing over it could lose what it holds."""
+    path = store.note_path(backlog_path)
+    try:
+        value = json.loads(path.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return _clean(None)
+    except OSError as e:
+        raise core.BacklogError(f"could not read the weekly note's file: "
+                                f"{e.strerror or type(e).__name__}")
+    except (ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        store._set_aside(path)
+    return _clean(value)
+
+
+def _save(backlog_path, record: dict) -> None:
+    acts = sorted(record["acts"].items(), key=lambda pair: pair[1]["at"])
+    store.ensure_dir(backlog_path)
+    store.write_json(store.note_path(backlog_path),
+                     dict(record, acts=dict(acts[-ACTS_MAX:])))
+
+
+# ------------------------------------------------------------------- the job ----
+
+NOTE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["suggestions"],
+    "properties": {"suggestions": {"type": "array", "items": {
+        "type": "object",
+        "properties": {key: {"type": "string"}
+                       for key in ("sign", "about", "keeps", "do", "name", "description")}}}},
+}
+"""The run's --json-schema. A suggestion has no limit, no required field and
+no closed list in it: the CLI enforces what it is given, and a note must not
+be lost over the length of a sentence. The prompt names the limits and `kept`
+applies them."""
+
+
+def _monday(now):
+    """(the Monday of this week, when its look opens), on this computer's
+    clock."""
+    today = now.astimezone().date()
+    monday = today - timedelta(days=today.weekday())
+    opens = datetime(monday.year, monday.month, monday.day, MONDAY_HOUR).astimezone()
+    return monday, opens
+
+
+def _look_done(record: dict, now) -> None:
+    """Note on `record` that code looked. Before Monday's hour it was not
+    this week's look, which is still to come."""
+    monday, opens = _monday(now)
+    record["looked"] = store.iso(now)
+    if now >= opens:
+        record["week"] = monday.isoformat()
+
+
+def _due(cfg, data, state, now, backlog_path):
+    """None when a look is due: the operator asked for a note, or this week's
+    look is still to be done and its Monday, from six in the morning, has
+    come. A computer that was off is caught up with later in the week; a week
+    that went by is not."""
+    record, _ = load(backlog_path)
+    monday, opens = _monday(now)
+    if record["asked"]:
+        return None
+    if record["week"] == monday.isoformat():
+        return "this week's look was done"
+    return None if now >= opens else "it is not Monday morning yet"
+
+
+def _look(backlog_path, cfg, data, now, record):
+    """(when the period began, the log, its signs)."""
+    last = store.parse_iso(record["note"]["to"]) if record["note"] else None
+    start = period(now, last)
+    log = events.span(backlog_path, now - timedelta(days=LOG_DAYS), now + timedelta(seconds=1))
+    return start, log, signs(log, cfg, data, record["acts"], start, now)
+
+
+def _shortcut(cfg, data, state, now, backlog_path):
+    """What needs no run: the first week the note is switched on, unless that
+    day is a Monday (the first look is on the next Monday); and a look that
+    found no sign. On a Monday that leaves no note and says nothing; when the
+    operator asked, a note that says so in code's words. None: write one."""
+    record, _ = load(backlog_path)
+    asked = record["asked"]
+    first = not asked and record["week"] is None and now.astimezone().weekday() != 0
+    start, log, found = (None, [], []) if first else _look(backlog_path, cfg, data, now, record)
+    if found:
+        return None
+    with core.write_lock(backlog_path):
+        record = _open(backlog_path)
+        _look_done(record, now)
+        if first:
+            record["looked"] = None         # nothing was looked at
+        if asked:
+            record["asked"] = None
+            record["note"] = _new_note(now, store.iso(start), store.iso(now), None,
+                                       figures(log, data, start, now), 0, [], 0)
+        _save(backlog_path, record)
+    return {"events": [["note-written", {"signs": 0, "suggestions": 0}]] if asked else []}
+
+
+def _new_note(now, start, end, run, counted, how_many, suggestions, dropped) -> dict:
+    return {"at": store.iso(now), "from": start, "to": end, "run": run, "signs": how_many,
+            "dropped": dropped, "figures": counted, "suggestions": suggestions}
+
+
+def _row_texts(sign, row) -> list:
+    """What the row itself records about the trouble, when it still does."""
+    obj = row.get("factory") if isinstance(row.get("factory"), dict) else {}
+    cause = sign["cause"].partition(":")[0]
+    if sign["kind"] == UNSEEN:
+        reviewed = obj.get("reviewed") if isinstance(obj.get("reviewed"), dict) else {}
+        found = reviewed.get("withheld")
+        return [asks.withheld_words(t) for t in found] if isinstance(found, list) else []
+    if sign["kind"] == SENT_BACK:
+        rework = obj.get("rework") if isinstance(obj.get("rework"), dict) else {}
+        return [rework.get("evidence")] if rework.get("from") == cause else []
+    if sign["kind"] == PARKED:
+        return [obj.get("parkedReason")]
+    if sign["kind"] == DISAGREED and cause == "card":
+        return [obj.get("concern")]
+    return []
+
+
+def _input(cfg, data, backlog_path, context) -> dict:
+    """What the run reads: the signs in code's words with what was recorded,
+    the figures of the period, and the settings a suggestion may be about."""
+    now = context["now"]
+    record, _ = load(backlog_path)
+    start, log, found = _look(backlog_path, cfg, data, now, record)
+    rows = {row.get("id"): row for row in data["items"]}
+    given = []
+    for at, sign in enumerate(found, 1):
+        of = [rows[i] for i in reversed(sign["items"]) if i in rows]    # the newest first
+        given.append({
+            "id": f"S{at}", "key": sign["key"], "kind": sign["kind"],
+            "what": asks.sign_words(sign["kind"], sign["cause"],
+                                    sign["texts"][0] if sign["texts"] else ""),
+            "count": sign["count"], "costUsd": sign["costUsd"],
+            "items": [{"id": i, "name": fgit.clean(rows[i].get("name"), NAME_MAX)
+                       if i in rows else ""} for i in sign["items"]],
+            "recorded": _some([*sign["texts"], *(t for row in of for t in _row_texts(sign, row))])})
+    merge = cfg.get("merge") or {}
+    return {"from": store.iso(start), "to": store.iso(now), "signs": given,
+            "figures": figures(log, data, start, now),
+            "settings": {"merges": store.stage_mode(cfg, "merge") == "on",
+                         "mergesAlone": list(merge.get("auto") or [])}}
+
+
+def _spec(cfg, result_path) -> dict:
+    text = stages.voiced("note").replace("{input}", str(Path(result_path).parent / "input.json"))
+    return stages.stage_spec(cfg, "note", text, jsonSchema=NOTE_SCHEMA)
+
+
+def _validate(result, data) -> list:
+    """Only a result with no list of suggestions is thrown away; what is
+    wrong inside one costs that suggestion, or a part of it (kept)."""
+    if isinstance(result, dict) and isinstance(result.get("suggestions"), list):
+        return []
+    return ["suggestions: must be a list"]
+
+
+def _said(value, most) -> str:
+    """A model's text as it is stored: one plain line, no absolute path, no
+    code fence, cut at a word to `most`; "" when a reader would see nothing."""
+    text = stages.without_fences(fgit.clean(value, 20_000) if isinstance(value, str) else "")
+    text = asks._start(text, most)
+    return text if asks._plain(text, most) else ""
+
+
+def kept(result, given) -> tuple:
+    """(the suggestions as they are stored, how many were dropped) from the
+    run's result and the signs it was given (input.json's). A suggestion is
+    dropped when it is about no sign that was given, about one without a count
+    of at least 1, about one an earlier one is about, says nothing to do, or
+    comes after SUGGESTIONS_MAX good ones. A
+    part that is unusable is left out: without `keeps` the sign's own sentence
+    stands; an `about` nobody knows is the factory; one about the project
+    without a name and a description can be copied and not added. Every number
+    is the sign's."""
+    known = {s["id"]: s for s in given if _is_times(s.get("count"))}
+    out, used, found = [], set(), result["suggestions"]
+    for entry in found:
+        entry = entry if isinstance(entry, dict) else {}
+        sign = known.get(entry["sign"]) if isinstance(entry.get("sign"), str) else None
+        do = _said(entry.get("do"), DO_MAX)
+        if sign is None or sign["id"] in used or not do or len(out) == SUGGESTIONS_MAX:
+            continue
+        used.add(sign["id"])
+        about = entry.get("about") if entry.get("about") in ABOUT else "factory"
+        one = {"key": sign["key"], "kind": sign["kind"],
+               "about": "settings" if sign["kind"] == CHANCE else about,
+               "keeps": _said(entry.get("keeps"), KEEPS_MAX) or sign["what"], "do": do,
+               "count": sign["count"], "items": [i["id"] for i in sign["items"]],
+               "costUsd": sign["costUsd"]}
+        name = _said(entry.get("name"), NAME_MAX)
+        description = _said(entry.get("description"), DESCRIPTION_MAX)
+        if one["about"] == "project" and name and description:
+            one.update(name=name, description=description)
+        out.append(one)
+    return out, len(found) - len(out)
+
+
+def _finish(backlog_path, cfg, result, now, run_id) -> dict:
+    """Store the note. Inside core.write_lock, which the engine holds. The
+    signs and the figures are those the run was given (its input.json). Safe
+    to apply twice: the second writes the same note."""
+    try:
+        seen = json.loads(stages.input_path(backlog_path, run_id).read_text(encoding="utf-8"))
+        given, counted, start, end = (seen[k] for k in ("signs", "figures", "from", "to"))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise core.BacklogError(f"could not read the run's input.json: {type(e).__name__}")
+    suggestions, dropped = kept(result, given)
+    record = _open(backlog_path)
+    _look_done(record, now)
+    record["asked"] = None
+    record["note"] = _new_note(now, start, end, run_id, counted, len(given), suggestions, dropped)
+    _save(backlog_path, record)
+    return {"events": [["note-written", {"run": run_id, "signs": len(given),
+                                         "suggestions": len(suggestions), "dropped": dropped}]]}
+
+
+stages.JOBS["note"] = {
+    "apart": True,
+    "context": True,
+    "due": _due,
+    "shortcut": _shortcut,
+    "input": _input,
+    "spec": _spec,
+    "result": "structured",
+    "validate": _validate,
+    "finish": _finish,
+}

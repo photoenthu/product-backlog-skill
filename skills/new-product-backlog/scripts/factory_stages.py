@@ -8,7 +8,8 @@ for nothing. The triage stage is factory_triage.py, the questions stage
 factory_questions.py, the drawing stage factory_wireframe.py and the build
 stage factory_build.py, all loaded at the end of this module, which register
 STAGES["triage"], STAGES["questions"] (and "screen"), STAGES["wireframe"] and
-STAGES["build"]. Each run's instructions are a prompt file in
+STAGES["build"]. The weekly note is a job in factory_note.py, loaded there
+too, which registers JOBS["note"]. Each run's instructions are a prompt file in
 factory_prompts/ beside this module. This module must not import factory.py:
 factory.py imports it.
 """
@@ -1726,6 +1727,11 @@ import factory_verify  # noqa: E402,F401
 # registers STAGES["review"] when it loads.
 
 import factory_review  # noqa: E402,F401
+
+# The weekly note, a job, likewise in its own module, which registers
+# JOBS["note"] when it loads.
+
+import factory_note  # noqa: E402,F401
 
 TRIAGE_NAMES = ("TRIAGE_SCHEMA", "triage_input", "route", "place_after_triage")
 
