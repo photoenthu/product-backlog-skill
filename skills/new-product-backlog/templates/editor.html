@@ -2780,6 +2780,40 @@ function dxDrawingRows(areas) {
 }
 // </dxDrawingRows>
 
+// <dxDrawable>
+/* Whether a drawing's card has the shape the server gives it
+   (factory_asks.drawing_card): every text a text, every list a list of its
+   kind. One that has not is drawn as one line, so it never empties the tab. */
+function dxDrawable(ask) {
+  const isObj = function (v) { return !!v && typeof v === "object" && !Array.isArray(v); };
+  const isText = function (v) { return typeof v === "string"; };
+  const has = function (o, keys) { return isObj(o) && keys.every(function (k) { return isText(o[k]); }); };
+  const listOf = function (list, test) { return Array.isArray(list) && list.every(test); };
+  const isPart = function (p) { return has(p, ["kind", "label", "word"]) && typeof p.new === "boolean"; };
+  const isArea = function (a) {
+    return has(a, ["place", "title"]) && listOf(a.rows, function (row) { return listOf(row, isPart); });
+  };
+  return has(ask, ["headline", "changes", "note", "approve", "whyHead", "why", "consideredHead", "considered", "askedHead"]) &&
+    listOf(ask.asked, isText) && listOf(ask.screens, function (s) {
+      return has(s, ["title", "tag", "reach", "file", "actionsHead", "casesHead"]) &&
+        listOf(s.actions, isText) && listOf(s.cases, isText) && listOf(s.areas, isArea);
+    });
+}
+// </dxDrawable>
+
+// <dxRefusedText>
+/* A refusal of an action in the Decisions tab, with what was typed when its
+   box may be gone, so the text can still be copied: a dispute's always, and
+   the change asked for in a drawing when the item has no drawing card any
+   more (hasDrawing false). */
+function dxRefusedText(message, body, hasDrawing) {
+  const typed = typeof body.assumption === "number" ? body.text
+    : body.action === "change" && !hasDrawing ? body.note : null;
+  if (typeof typed !== "string") return message;
+  return message + (/[.!?]$/.test(message) ? " " : ". ") + "What you wrote was not sent: " + typed;
+}
+// </dxRefusedText>
+
 // <fxStageName>
 /* A stage's name as the operator reads it, as factory_asks.stage_name says it. */
 function fxStageName(stage) {
@@ -5250,8 +5284,9 @@ function dxSettledText(settled, id) {
    tab reloads: a refusal can come after part of the action was saved (an
    answer kept, its precedent not). A 409 means the item moved since it was
    drawn: it is said at the top. Any other refusal is said where the action
-   was taken. A refused dispute repeats what was typed: its box may be gone
-   once the assumptions moved, and the text can still be copied from here. */
+   was taken. A refusal repeats what was typed when its box may be gone
+   (dxRefusedText); a change to a drawing that has no card any more is then
+   forgotten, or it would wait unseen for the item's next drawing. */
 async function dxSend(id, url, body, ui, forget) {
   if (dxUI.busy[id]) return;
   dxUI.busy[id] = true;
@@ -5263,11 +5298,10 @@ async function dxSend(id, url, body, ui, forget) {
   } catch (e) {
     delete dxUI.busy[id];
     ui.busy(false);
-    const text = typeof body.assumption === "number" && typeof body.text === "string"
-      ? e.message + (/[.!?]$/.test(e.message) ? " " : ". ") + "What you wrote was not sent: " + body.text
-      : e.message;
     await fxFetch();
-    dxSay(id, "error", text, state.fx, e.status === 409 ? null : ui.where);
+    const hasDrawing = dxDrawings(state.fx && state.fx.board).some(function (d) { return d.id === id; });
+    if (body.action === "change" && !hasDrawing && forget) dxForget(forget);
+    dxSay(id, "error", dxRefusedText(e.message, body, hasDrawing), state.fx, e.status === 409 ? null : ui.where);
     if (state.view === "decisions") renderDecisions();
     return;
   }
@@ -5526,8 +5560,15 @@ function dxScreenEl(screen) {
 /* A drawing that waits: what changes, each screen as boxes, why, and the two
    answers. The answers are there only when the server says so (ask.approve):
    else ask.note stands in their place. Both name the stageSince the card was
-   drawn from, so a drawing made since then is never approved unseen. */
+   drawn from, so a drawing made since then is never approved unseen. A card
+   of a wrong shape is one line that says where to see the drawing. */
 function dxDrawingEl(d) {
+  if (!dxDrawable(d.ask)) {
+    return h("div", { class: "fx-card dx-card dx-drawing-card", "data-id": d.id, "data-dx-item": d.id },
+      h("div", null, h("strong", { class: "fx-card-title" }, d.id + " " + d.name),
+        " This drawing cannot be shown here. See it with: factory drawing <path> " +
+        (/^[\w-]+$/.test(d.id) ? d.id : "<id>")));
+  }
   const ask = d.ask, key = "drawing:" + d.id;
   const err = dxCardError(d.id, key);
   const ui = fxActionUI(err.say, []);

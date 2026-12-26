@@ -46,6 +46,8 @@ const dxAskLines = extract("dxAskLines");
 const dxCount = extract("dxCount");
 const dxDrawings = extract("dxDrawings");
 const dxDrawingRows = extract("dxDrawingRows");
+const dxDrawable = extract("dxDrawable");
+const dxRefusedText = extract("dxRefusedText");
 const fxStageName = extract("fxStageName");
 const dxShareText = extract("dxShareText");
 const dxPrecedentRows = extract("dxPrecedentRows");
@@ -104,7 +106,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
                     "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
-                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows",
+                    "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows", "dxDrawable", "dxRefusedText",
                     "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
@@ -1608,6 +1610,41 @@ assert.deepEqual(dxDrawingRows([alone]), [{ kind: "alone", areas: [alone] }]);
 assert.deepEqual(dxDrawingRows([place("over")]).map((r) => r.kind), ["over"]);
 for (const odd of [undefined, null, "x", {}, [null, 5, { place: "main" }]]) {
   assert.deepEqual(dxDrawingRows(odd), [], JSON.stringify(odd));
+}
+
+/* ---------- dxDrawable: a card of a wrong shape is one line, never an empty tab ---------- */
+const wholeCard = () => ({ state: "waits", round: 1, headline: "One new screen", changes: "", note: "",
+  approve: "The build starts from this drawing.", whyHead: "Why", why: "Because.", consideredHead: "", considered: "",
+  askedHead: "", asked: [],
+  screens: [{ title: "Reset", tag: "New screen", reach: "", file: "", actionsHead: "What happens", actions: ["Send: it sends"],
+    casesHead: "", cases: [], areas: [{ place: "main", title: "",
+      rows: [[{ kind: "button", label: "Send", word: "", new: false }]] }] }] });
+assert.equal(dxDrawable(wholeCard()), true);
+assert.equal(dxDrawable(Object.assign(wholeCard(), { screens: [] })), true);
+for (const odd of [undefined, null, 5, "x", [], {}]) assert.equal(dxDrawable(odd), false, JSON.stringify(odd));
+// Every value of the card but the two the page does not draw, with each of a few wrong ones in its place.
+const spots = (value, path) => value && typeof value === "object"
+  ? [path].concat(...Object.keys(value).map((k) => spots(value[k], path.concat(k)))) : [path];
+for (const path of spots(wholeCard(), []).filter((p) => p.length && ["state", "round"].indexOf(p[0]) < 0)) {
+  for (const wrong of [undefined, null, 7, {}, [null], [7]]) {
+    const card = wholeCard();
+    path.slice(0, -1).reduce((o, k) => o[k], card)[path[path.length - 1]] = wrong;
+    assert.equal(dxDrawable(card), false, path.join(".") + " = " + JSON.stringify(wrong));
+  }
+}
+
+/* ---------- dxRefusedText: what was typed is not lost with its box ---------- */
+const moved = "BL-012 changed since you looked", again = " What you wrote was not sent: ";
+const aNote = { id: "BL-012", since: "t", action: "change", note: "Bigger button " + IMG };
+assert.equal(dxRefusedText(moved, aNote, false), moved + "." + again + aNote.note);
+assert.equal(dxRefusedText(moved + ".", aNote, false), moved + "." + again + aNote.note);
+assert.equal(dxRefusedText(moved, aNote, true), moved);                        // the box still holds it
+assert.equal(dxRefusedText(moved, { id: "BL-012", action: "approve" }, false), moved);
+const aDispute = { id: "BL-012", action: "dispute", assumption: 1, question: "Q", text: "The other way." };
+for (const card of [true, false]) assert.equal(dxRefusedText(moved, aDispute, card), moved + "." + again + "The other way.");
+// Nothing else is repeated: its box is still there.
+for (const body of [{ action: "send-back", note: "n" }, { action: "answer", text: "t", note: "n" }]) {
+  assert.equal(dxRefusedText(moved, body, false), moved, body.action);
 }
 
 assert.equal(fxStageName("wireframe"), "drawing");

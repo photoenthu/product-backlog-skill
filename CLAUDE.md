@@ -1960,7 +1960,9 @@ and oversight (the auditor).
   operator approves. Everything else on the board goes through `cut_paths` as before.
 - **The page holds no words of a drawing** but its buttons, the field's label and the marks: the
   server sends the card ready-made (`drawingAsk`). It draws boxes with `h()`; a part of a drawing
-  is never a control. No event, no Telegram message and no commit line holds a drawing's text or
+  is never a control. A card of a wrong shape (`dxDrawable`) is one line that names the command,
+  and never empties the tab. A change that was refused is repeated in the message when the item
+  has no drawing card any more (`dxRefusedText`). No event, no Telegram message and no commit line holds a drawing's text or
   a note.
 - **What is measured and what is not.** Seen while building: the card in headless Chrome on a
   temporary project, wide and narrow, with hostile text and a refused stale approval; and the
