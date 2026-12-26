@@ -2083,6 +2083,70 @@ class DrawingBeforeBuildTest(Disk):
                     ("stage-advanced", "build", "wireframe", None),
                     ("wireframe-dropped", None, None, "answer-changed")])
 
+    def test_the_same_answer_again_is_no_change(self):
+        self.set_mode("report", "on")
+        by_option = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                                "at": RAISED, "note": "Sales."})
+        written = waiting_decision(1, answer={"text": "Both.", "by": "operator", "via": "tab",
+                                              "at": RAISED})
+        for decision, given in ((by_option, {"option": "a", "note": "Sales."}),
+                                (written, {"text": " Both. "})):
+            for stage, record in (("build", APPROVED), ("decide", WIREFRAME)):
+                with self.subTest(given=given, stage=stage):
+                    a = self.put([decision], stage=stage, triage=NEW_SCREEN, wireframe=record,
+                                 confirmed=RAISED)
+                    before = self.moves()
+                    result = self.answer(a, precedent=False, **given)
+                    self.assertEqual(result["summary"], f"Q1 answered as before, now at {stage}")
+                    self.assertEqual((self.obj(a)["stage"], self.obj(a)["stageSince"]),
+                                     (stage, SINCE))
+                    self.assertEqual(self.obj(a)["wireframe"], record)
+                    self.assertEqual(self.moves(), before)
+
+    def test_the_same_option_with_another_note_is_a_change(self):
+        self.set_mode("report", "on")
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED, "note": "Sales."})
+        for stage, record in (("build", APPROVED), ("decide", WIREFRAME)):
+            for note in ("Finance.", None):
+                with self.subTest(stage=stage, note=note):
+                    a = self.put([answered], stage=stage, triage=NEW_SCREEN, wireframe=record,
+                                 confirmed=RAISED)
+                    self.answer(a, option="a", note=note, precedent=False)
+                    self.assertEqual(self.obj(a)["stage"], "wireframe")
+                    self.assertNotIn("approved", self.obj(a)["wireframe"])
+
+    def test_an_approval_removed_where_the_item_stays_is_said(self):
+        """A build that stopped on a question: the item is at decide with its
+        review and its approved drawing, and stays there."""
+        self.set_mode("report", "on")
+        answered = waiting_decision(1, answer={"option": "a", "by": "operator", "via": "tab",
+                                               "at": RAISED})
+        a = self.put([answered], triage=NEW_SCREEN, wireframe=APPROVED, review="build-blocked")
+        self.answer(a, option="b", precedent=False)
+        self.assertEqual((self.obj(a)["stage"], self.obj(a)["wireframe"]), ("decide", WIREFRAME))
+        self.assertEqual(self.moves(), [("wireframe-dropped", None, None, "answer-changed")])
+
+    def test_a_drawn_item_takes_no_default(self):
+        """The questions came before the drawing: with a screenedAt that
+        equals stageSince the stay would else look like the screen's own."""
+        self.set_mode("on", "on")
+        cfg = store.load_config(self.path)
+        late = store.parse_iso(waiting_decision(1)["deadline"]) + timedelta(days=1)
+        for record in (None, WIREFRAME):
+            with self.subTest(drawn=record is not None):
+                a = self.put([waiting_decision(1)], triage=NEW_SCREEN, wireframe=record)
+                data = core.load(self.path)
+                obj = core.get_item(data, a)["factory"]
+                obj["questions"]["screenedAt"] = obj["stageSince"]
+                core.save(self.path, data)
+                item = self.item(a)
+                self.assertIs(decisions._takes_defaults(item, cfg), record is None)
+                waits = decisions.waits_text(item, item["factory"]["decisions"][0], cfg, late, "")
+                self.assertEqual(waits["key"] == "waits", record is not None)
+                decisions.tick_step(self.path, cfg, {}, late)
+                self.assertEqual("answer" in self.obj(a)["decisions"][0], record is None)
+
     def test_a_disputed_assumption_does_the_same(self):
         self.set_mode("report", "on")
         a = self.put([], stage="build", triage=NEW_SCREEN, wireframe=APPROVED, confirmed=RAISED)

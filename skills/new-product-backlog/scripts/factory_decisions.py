@@ -560,7 +560,7 @@ def _loaded(path, item_id, since):
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at "
-                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      f"{asks.stage_since(obj)}); look "
                       "at it again before you answer")
     if item.get("status") in CLOSED:
         raise core.BacklogError(f"{item_id} is already {item['status']}: its decisions are no "
@@ -702,27 +702,37 @@ def _keep(path, now, via, item_id, decision_id, plan, question, words, note) -> 
     return kept, found, problems
 
 
+def _same_answer(old, new: dict) -> bool:
+    """Whether `new` says what the answer `old` said: the same option, the
+    same text and the same note, whoever gave it. Another note is another
+    answer: the note can say how the choice is meant."""
+    return isinstance(old, dict) and all(old.get(key) == new.get(key)
+                                         for key in ("option", "text", "note"))
+
+
 def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision, new, plan,
                         words, extra, subject=None) -> dict:
     """Save `new` as the answer of `decision` (inside `obj`), then keep the
     precedent and write the events. The shared end of answer and dispute.
     `subject` is how the summary names what was answered (the decision's
-    id by default; a dispute names the assumption it was)."""
+    id by default; a dispute names the assumption it was). The answer the
+    decision had, given again (_same_answer), is saved as the operator's
+    newest word but changes nothing about a drawing."""
     from factory_intake import PartlyDone  # here: factory_intake imports this module
     import factory_wireframe               # here: it imports this module
-    changed = "answer" in decision
+    changed, again = "answer" in decision, _same_answer(decision.get("answer"), new)
     decision["answer"] = new
     if plan["wanted"] and plan["doc"] is not None:
         # The trial row carries the id the precedent will take, so a row
         # within a few bytes of its size limit is refused here too.
         new["precedent"] = precedents.next_id(plan["doc"])
     # A row core refuses raises here, before the file.
-    _prepared(data, item, obj, cfg, now, answered=True)
+    _prepared(data, item, obj, cfg, now, answered=not again)
     _reserve(path, plan)
     new.pop("precedent", None)
     if plan["pid"] is not None:
         new["precedent"] = plan["pid"]
-    written, stage, moved = _prepared(data, item, obj, cfg, now, answered=True)
+    written, stage, moved = _prepared(data, item, obj, cfg, now, answered=not again)
     core.save(path, written)
     kept, found, problems = _keep(path, now, via, item_id, decision["id"], plan,
                                   decision["question"], words, new.get("note"))
@@ -736,9 +746,13 @@ def _settle_by_operator(path, now, via, item_id, cfg, data, item, obj, decision,
         _event(path, now, type_, **more)
     if moved:
         _event(path, now, "stage-advanced", item=item_id, stage=obj["stage"], to=moved, by=via)
-        if factory_wireframe.drawing(obj) is not None:
-            _event(path, now, "wireframe-dropped", item=item_id, why="answer-changed", by=via)
-    summary = (f"{subject or decision['id']} {'answer changed' if changed else 'answered'}, "
+    # `obj` is the row before _prepared: an approval it holds is gone now,
+    # also where the item stayed (at decide, behind a review or a question).
+    if not again and (factory_wireframe.approved(obj) is not None
+                      or (moved and factory_wireframe.drawing(obj) is not None)):
+        _event(path, now, "wireframe-dropped", item=item_id, why="answer-changed", by=via)
+    did = "answered as before" if again else "answer changed" if changed else "answered"
+    summary = (f"{subject or decision['id']} {did}, "
                f"{factory_wireframe.where(stage, cfg)}")
     line = f"factory: {item_id} {summary}"
     if problems:
@@ -766,7 +780,8 @@ def answer(backlog_path, item_id, decision_id, now, via, option=None, text=None,
     is open the item is confirmed, and an item ready to leave goes to build,
     or to a drawing first, with the brief's sections; an item at build has
     them rewritten. An answer given after the item was drawn asks for a new
-    drawing (_prepared). Returns {item, decision, stage, summary, line}."""
+    drawing (_prepared), unless it is the one the decision had. Returns
+    {item, decision, stage, summary, line}."""
     path = Path(backlog_path).resolve()
     _check_via(via)
     _check_flags(since, precedent)
@@ -840,8 +855,8 @@ def confirm(backlog_path, item_id, now, via, since=None) -> dict:
     _check_flags(since)
     cfg, data, item, obj = _loaded(path, item_id, since)
     if obj.get("stage") != "decide":
-        raise core.BacklogError(f"{item_id} is at {obj.get('stage')}: Continue is for an item "
-                                "waiting at decide")
+        raise core.BacklogError(f"{item_id} is at {asks.stage_name(obj.get('stage'))}: Continue "
+                                "is for an item waiting at decide")
     import factory_wireframe                # here: it imports this module
     if factory_wireframe.state(obj) == "waits":
         raise core.BacklogError(f"{item_id} has a drawing that waits for you: approve it or "
@@ -981,9 +996,13 @@ def _default_due(decision: dict, now) -> bool:
 def _takes_defaults(item: dict, cfg) -> bool:
     """Whether an item at decide may take deadline defaults: no door under
     `cfg` today (item_door_record), and the screen placed it there in this
-    stay (_screened_here). An item put at decide by hand waits for the
-    operator, whatever deadline an earlier stay left on its decisions."""
-    return item_door_record(item, cfg) is None and _screened_here(item["factory"])
+    stay (_screened_here) and not the drawing stage, which comes later: an
+    item with a drawing is there for the operator to look at. An item put at
+    decide by hand waits for the operator, whatever deadline an earlier stay
+    left on its decisions."""
+    import factory_wireframe                # here: it imports this module
+    return (item_door_record(item, cfg) is None and _screened_here(item["factory"])
+            and factory_wireframe.drawing(item["factory"]) is None)
 
 
 def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) -> dict:
@@ -1000,6 +1019,7 @@ def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) 
     refresh, and an item that gained a door is closed by the next tick
     (_close_doors). The flag's cause is the row's own record, and only when
     that is the flag the decision names. Never raises."""
+    import factory_wireframe                # here: it imports this module
     obj = item.get("factory") if isinstance(item, dict) else None
     obj = obj if isinstance(obj, dict) else {}
     decision = decision if isinstance(decision, dict) else {}
@@ -1018,7 +1038,7 @@ def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) 
         if recorded and store.one_line(recorded["matched"]):
             return said("door", door=recorded)
         return said("door-plain")
-    if not here:
+    if not here or factory_wireframe.drawing(obj) is not None:
         return said("waits")
     if doubted(decision):
         return said("doubted")

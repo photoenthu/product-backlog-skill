@@ -1000,9 +1000,91 @@ class FactoryDrawingCliTest(_Decisions):
                       "  1. Reset password (New screen)", "      Main part",
                       "        Email [________]   [ Send link ]",
                       "  If you approve it: The build starts from this drawing.",
-                      f"  Approve: factory drawing {self.path} {a} --approve",
-                      f'  Ask for changes: factory drawing {self.path} {a} --change "..."'):
+                      f"  Approve: factory drawing {self.path} {a} --approve --since {SINCE}",
+                      f'  Ask for changes: factory drawing {self.path} {a} --change "..." '
+                      f"--since {SINCE}"):
             self.assertIn(words + "\n", text + "\n")
+
+    def test_a_pasted_approval_is_refused_once_the_drawing_was_made_again(self):
+        a = self.put([], wireframe=WIREFRAME)
+        text = self.ok("drawing", a)
+        [command] = [line for line in text.splitlines() if line.startswith("  Approve: ")]
+        words = shlex.split(command.split(": ", 1)[1])
+        self.assertEqual(words[:4], ["factory", "drawing", str(self.path), a])
+        data = core.load(self.path)
+        core.set_factory(data, a, dict(self.obj(a), stageSince="2026-12-18T11:00:00Z",
+                                       wireframe=dict(WIREFRAME, round=2)))
+        core.save(self.path, data)
+        r = _run(*words, env=self.env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("changed since you looked", r.stderr)
+        self.assertEqual(self.obj(a)["stage"], "decide")
+
+    def test_a_closed_item_is_not_listed_and_shows_no_command(self):
+        a = self.put([], wireframe=WIREFRAME)
+        data = core.load(self.path)
+        core.edit_item(data, a, status="shipped")
+        core.save(self.path, data)
+        self.assertEqual(self.ok("drawing").strip(), "no drawing waits for you")
+        self.assertEqual(json.loads(self.ok("drawing", "--json")), [])
+        text = self.ok("drawing", a)
+        self.assertIn("  This item is closed, so nothing is asked of you about its drawing.\n",
+                      text)
+        self.assertNotIn("--approve", text)
+        [entry] = json.loads(self.ok("drawing", a, "--json"))
+        self.assertEqual((entry["drawing"]["state"], entry["drawing"]["approve"]), ("closed", ""))
+
+    def damage(self, item_id, change):
+        """The file as a pull could bring it: core.load checks nothing."""
+        data = json.loads(self.path.read_text())
+        change(next(i for i in data["items"] if i["id"] == item_id))
+        self.path.write_text(json.dumps(data))
+
+    def test_a_damaged_row_gives_no_traceback(self):
+        for words, change in (("no name", lambda row: row.pop("name")),
+                              ("decisions", lambda row: row["factory"].update(decisions=5)),
+                              ("factory", lambda row: row.update(factory=[1]))):
+            with self.subTest(words=words):
+                self.path.unlink()
+                core.init(self.path)
+                a = self.put([], wireframe=WIREFRAME)
+                self.damage(a, change)
+                before = self.path.read_bytes()
+                for args in ((), ("--json",), (a,), (a, "--json")):
+                    self.ok("drawing", *args)
+                for args in (("--approve",), ("--change", "Bigger.")):
+                    r = self.factory("drawing", a, *args)
+                    self.assertEqual((r.returncode, r.stderr.count("\n")), (1, 1), r.stderr)
+                    self.assertTrue(r.stderr.startswith("error: "), r.stderr)
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_refusal_of_a_hostile_stage_is_one_clean_line(self):
+        a = self.put([a_decision(1)], wireframe=WIREFRAME)
+        bad = "x\x1b[2J\nerror: forged"
+        self.damage(a, lambda row: row["factory"].update(stage=bad, stageSince=bad))
+        for since in ((), ("--since", SINCE)):
+            for args in (("drawing", a, "--approve"), ("drawing", a, "--change", "x"),
+                         ("decide", a, "Q1", "--option", "a"), ("review", a, "--accept"),
+                         ("clear-door", a)):
+                if args[0] == "clear-door" and not since:
+                    continue                    # names the stage only for a stale since
+                with self.subTest(args=args, since=since):
+                    r = self.factory(*args, *since)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("x [2J error: forged", r.stderr)
+                    self.assertNotIn("\x1b", r.stderr)
+                    self.assertEqual(r.stderr.count("\n"), 1, r.stderr)
+
+    def test_an_id_in_a_printed_command_is_quoted(self):
+        a = self.put([], wireframe=WIREFRAME)
+        b = self.put([], name="Nothing to ask")
+        self.damage(a, lambda row: row.update(id="BL-1; rm x"))
+        self.damage(b, lambda row: row.update(id="BL-2; rm y"))
+        text = self.ok("drawing") + self.ok("drawing", "BL-1; rm x") + self.ok("decisions")
+        commands = [line for line in text.splitlines() if "factory d" in line]
+        self.assertEqual(len(commands), 6, text)
+        for line in commands:
+            self.assertRegex(line, r"'BL-[12]; rm [xy]'")
 
     def test_a_drawing_that_cannot_be_acted_on_shows_no_command(self):
         a = self.put([a_decision(1)], wireframe=WIREFRAME)
@@ -1033,6 +1115,12 @@ class FactoryDrawingCliTest(_Decisions):
         r = self.factory("drawing", "--approve")
         self.assertIn("name the item", r.stderr)
         self.assertNotEqual(self.factory("drawing", a, "--approve", "--change", "x").returncode, 0)
+        for args in (("--since", SINCE), (a, "--since", SINCE)):
+            self.assertIn("--since goes only with --approve or --change",
+                          self.factory("drawing", *args).stderr)
+        for args in (("--approve",), ("--change", "x")):
+            self.assertIn("--json goes only with looking, not with --approve or --change",
+                          self.factory("drawing", a, "--json", *args).stderr)
         r = self.factory("drawing", a, "--approve", "--since", "2020-01-01T00:00:00Z")
         self.assertIn("changed since you looked", r.stderr)
         self.assertEqual(self.obj(a)["stage"], "decide")

@@ -1237,6 +1237,7 @@ DRAWING_NOTES = {
     "review": "Settle the suggestion on this item first. Then you can approve this drawing or "
               "ask for changes.",
     "approved": "You approved this drawing. The build follows it.",
+    "closed": "This item is closed, so nothing is asked of you about its drawing.",
     "elsewhere": "Nobody approved this drawing, and nothing is asked of you about it now."}
 DRAWING_HEADS = {
     "actions": "What happens", "cases": "When it is empty or something goes wrong",
@@ -1312,7 +1313,7 @@ def drawing_card(item, state) -> dict:
     """The drawing on an item's row as it is shown, or None without one. All
     of it is cleaned here again (one line, no control character, within its
     limit): a row can arrive with a pull. `state` is what
-    factory_wireframe.state says of the row; this module cannot ask, and it
+    factory_wireframe.item_state says of the item; this module cannot ask, and it
     decides only whether the two answers are offered (`approve`) or a
     sentence stands in their place (`note`). Never raises."""
     record = _obj(item).get("wireframe")
@@ -1707,9 +1708,19 @@ STAGE_NAMES = {"wireframe": "drawing"}
 
 def stage_name(stage) -> str:
     """A stage's name in a line an operator reads ("now at drawing"). Every
-    stage but those of STAGE_NAMES is called what it is in code. Never
+    stage but those of STAGE_NAMES is called what it is in code. What a row
+    holds can arrive with a pull, so it is made one plain line. Never
     raises."""
-    return STAGE_NAMES.get(stage, stage) if isinstance(stage, str) else str(stage)
+    return store.one_line(STAGE_NAMES.get(stage, stage) if isinstance(stage, str) else str(stage))
+
+
+def stage_since(obj) -> str:
+    """Where an item is and since when, as a refusal says it: "drawing since
+    2026-12-25T10:00:00Z". Both are read from the row, so each is one plain
+    line, as in stage_name. Never raises."""
+    obj = obj if isinstance(obj, dict) else {}
+    since = store.one_line(obj.get("stageSince")) or "an unknown time"
+    return f"{stage_name(obj.get('stage'))} since {since}"
 
 
 NOT_NOW_WORDS = {"build": "Nothing is being built", "verify": "Nothing is being tested",

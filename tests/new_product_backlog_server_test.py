@@ -1473,6 +1473,33 @@ class FactoryDrawingRouteTest(_Waiting):
         self.assertEqual((status, body["settled"]["action"]), (200, "change"), body)
         self.assertEqual(self.obj(a)["stage"], "wireframe")
 
+    def test_a_save_that_fails_is_a_400_and_no_commit_line(self):
+        a = self.drawn()
+        before = self.path.read_bytes()
+        for error in (core.BacklogError("the row is full"), OSError("read-only")):
+            for body in ({"action": "approve"}, {"action": "change", "note": "Bigger."}):
+                with self.subTest(error=str(error), body=body), \
+                        mock.patch.object(core, "save", side_effect=error):
+                    status, answer = self.post(dict(body, id=a, since=DECIDE_SINCE))
+                self.assertEqual((status, answer), (400, {"error": str(error)}))
+        self.assertEqual((self.path.read_bytes(), self.committer.lines), (before, []))
+
+    def test_a_damaged_row_is_a_400(self):
+        for words, change in (("no name", lambda row: row.pop("name")),
+                              ("decisions", lambda row: row["factory"].update(decisions=5)),
+                              ("factory", lambda row: row.update(factory=[1]))):
+            with self.subTest(words=words):
+                self.path.unlink()
+                core.init(self.path)
+                a = self.drawn()
+                data = json.loads(self.path.read_text())
+                change(data["items"][0])
+                self.path.write_text(json.dumps(data))
+                status, body = self.post({"id": a, "since": DECIDE_SINCE, "action": "approve"})
+                self.assertEqual(status, 400, body)
+                self.assertNotIn("\n", body["error"])
+        self.assertEqual(self.committer.lines, [])
+
     def test_a_stale_card_gets_409_and_changes_nothing(self):
         a = self.drawn()
         before = self.path.read_bytes()

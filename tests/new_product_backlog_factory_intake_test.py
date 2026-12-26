@@ -1202,6 +1202,8 @@ class AcceptTest(Review):
         self.refused(a, "accept", f"{a} is not waiting for review (it is at build)")
         d = self.add("D", stage="decide")
         self.refused(d, "accept", f"{d} is not waiting for review (it is at decide)")
+        w = self.add("W", stage="wireframe")        # the word the operator reads
+        self.refused(w, "accept", f"{w} is not waiting for review (it is at drawing)")
 
     def test_a_too_vague_card_cannot_be_accepted_only_sent_back_or_removed(self):
         a = self.waiting(reasons=("too-many-questions",), pending={})

@@ -671,9 +671,9 @@ def _decision_lines(item: dict, cfg: dict, now=None, stopped: bool = False,
     if path is not None and not full and card is not None and (
             card["user"] or card["engineering"] or any(d["detail"] for d in card["open"])):
         lines.append(f"  Full detail: factory decisions {shlex.quote(str(path))} "
-                     f"{_shown(item['id'])} --full")
+                     f"{_id_typed(item)} --full")
     if _awaits_continue(obj):
-        lines.append(f'  nothing to ask: run "factory decide <path> {_shown(item["id"])} '
+        lines.append(f'  nothing to ask: run "factory decide <path> {_id_typed(item)} '
                      '--continue"')
     return lines
 
@@ -684,12 +684,18 @@ DRAWING_INDENT = {"head": "  ", "says": "  ", "screen": "  ", "reach": "     ", 
                   "approve": "  ", "note": "  "}
 
 
+def _id_typed(item: dict) -> str:
+    """An item's id in a command the operator can paste: one plain line,
+    quoted for the shell. A row can arrive with a pull."""
+    return shlex.quote(_shown(item["id"]))
+
+
 def _drawing(item: dict):
     """The item's drawing card, as factory.status builds a board entry's
     `drawingAsk`, or None without a drawing."""
     import factory_asks
     import factory_wireframe
-    return factory_asks.drawing_card(item, factory_wireframe.state(item.get("factory")))
+    return factory_asks.drawing_card(item, factory_wireframe.item_state(item))
 
 
 def _row_shown(text: str) -> str:
@@ -703,15 +709,18 @@ def _row_shown(text: str) -> str:
 def _drawing_lines(item: dict, card: dict, path) -> list:
     """One drawing for `factory drawing <id>`: the item, the drawing, and
     while it waits the two commands that answer it (`path` as it was typed).
-    Every text of the backlog through _shown."""
+    Each names the drawing it was printed for (--since), so one pasted after
+    the item was drawn again is refused. Every text of the backlog through
+    _shown."""
     import factory_asks
-    lines = [f"{_shown(item['id'])}  {_shown(item.get('name'))}"]
+    lines = [f"{_shown(item['id'])}  {_shown(item.get('name') or '(no name)')}"]
     lines += [DRAWING_INDENT[kind] + (_row_shown if kind == "row" else _shown)(text)
               for kind, text in factory_asks.drawing_lines(card)]
     if card["approve"]:
-        command = f"factory drawing {shlex.quote(str(path))} {_shown(item['id'])}"
-        lines += [f"  Approve: {command} --approve",
-                  f'  Ask for changes: {command} --change "..."']
+        command = f"factory drawing {shlex.quote(str(path))} {_id_typed(item)}"
+        since = "--since " + shlex.quote(_shown(item["factory"].get("stageSince")))
+        lines += [f"  Approve: {command} --approve {since}",
+                  f'  Ask for changes: {command} --change "..." {since}']
     return lines
 
 
@@ -907,6 +916,10 @@ def _factory(args, path: Path) -> int:
         acts = args.approve or args.change is not None
         if acts and args.id is None:
             raise core.BacklogError("name the item: factory drawing <path> <id> --approve")
+        if acts and args.json:
+            raise core.BacklogError("--json goes only with looking, not with --approve or --change")
+        if args.since is not None and not acts:
+            raise core.BacklogError("--since goes only with --approve or --change")
         if acts:
             now = factory_store.now_utc()
             with core.write_lock(path):         # taken once: the functions take none
@@ -922,10 +935,11 @@ def _factory(args, path: Path) -> int:
         data = core.load(path)                  # reads, writes nothing, takes no lock
         rows = [core.get_item(data, args.id)] if args.id is not None else data["items"]
         found = [(item, card) for item, card in ((item, _drawing(item)) for item in rows)
-                 if card is not None and (args.id is not None or card["state"] == "waits")]
+                 if card is not None and isinstance(item.get("id"), str)
+                 and (args.id is not None or card["state"] == "waits")]
         if args.json:
-            print(json.dumps([{"id": item["id"], "name": item["name"],
-                               "stage": item["factory"]["stage"],
+            print(json.dumps([{"id": item["id"], "name": item.get("name"),
+                               "stage": item["factory"].get("stage"),
                                "stageSince": item["factory"].get("stageSince"), "drawing": card}
                               for item, card in found], indent=2))
         elif not found:
@@ -935,8 +949,9 @@ def _factory(args, path: Path) -> int:
             print("\n".join(_drawing_lines(*found[0], path)))
         else:
             for item, card in found:
-                print(f"{_shown(item['id'])}  {_shown(item['name'])}: {_shown(card['headline'])}")
-                print(f"  See it: factory drawing {shlex.quote(str(path))} {_shown(item['id'])}")
+                print(f"{_shown(item['id'])}  {_shown(item.get('name') or '(no name)')}: "
+                      f"{_shown(card['headline'])}")
+                print(f"  See it: factory drawing {shlex.quote(str(path))} {_id_typed(item)}")
         return 0
 
     if action == "precedents":

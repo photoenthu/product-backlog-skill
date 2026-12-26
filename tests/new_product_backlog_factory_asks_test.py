@@ -2037,6 +2037,17 @@ class AlertTest(unittest.TestCase):
         for odd in (None, 5, [], {}):
             self.assertEqual(asks.stage_name(odd), str(odd))
 
+    def test_where_an_item_is_is_one_clean_line_whatever_the_row_holds(self):
+        since = "2026-12-25T10:00:00Z"
+        self.assertEqual(asks.stage_since({"stage": "wireframe", "stageSince": since}),
+                         f"drawing since {since}")
+        bad = "x\x1b[2J\nerror: forged"
+        self.assertEqual(asks.stage_name(bad), "x [2J error: forged")
+        self.assertEqual(asks.stage_since({"stage": bad, "stageSince": bad}),
+                         "x [2J error: forged since x [2J error: forged")
+        for odd in (None, 5, [1], {}, {"stage": [1], "stageSince": 5}):
+            self.assertIn(" since an unknown time", asks.stage_since(odd))
+
     def test_a_pause_an_items_run_raised_names_the_item_and_the_way_out(self):
         hold = dict(PAUSE, kind="login", model="opus", item="BL-007", stage="review")
         self.assertEqual(asks.alert("hold-login", asks.hold_facts(hold)), LOGIN + AGAIN +

@@ -573,7 +573,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at "
-                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      f"{asks.stage_since(obj)}); look "
                       "at it again before you decide")
     closed = item.get("status") in CLOSED_STATUSES
     if closed and action != "remove" and obj.get("stage") == "done":
@@ -752,7 +752,7 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
     item_id, obj = item["id"], item["factory"]
     if not _waiting(obj):
         raise core.BacklogError(f"{item_id} is not waiting for review (it is at "
-                                f"{obj.get('stage')})")
+                                f"{asks.stage_name(obj.get('stage'))})")
     if decisions.TOO_MANY in (obj["review"].get("reasons") or []):
         raise core.BacklogError(f"{item_id}: this item needs a rewrite: send it back with a "
                                 "note, or remove it")
@@ -1284,7 +1284,7 @@ def _door_row(data, item_id: str, since):
         raise core.BacklogError(f"{item_id} is not in the factory")
     if since is not None and since != obj.get("stageSince"):
         raise Changed(f"{item_id} changed since you looked (it is now at "
-                      f"{asks.stage_name(obj.get('stage'))} since {obj.get('stageSince')}); look "
+                      f"{asks.stage_since(obj)}); look "
                       "at it again before you clear its door")
     if item.get("status") in CLOSED_STATUSES:
         raise core.BacklogError(f"{item_id} is already {item['status']}")

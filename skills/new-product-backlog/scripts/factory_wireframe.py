@@ -79,6 +79,16 @@ def state(obj) -> str:
     return "open" if asked else "waits"
 
 
+def item_state(item) -> str:
+    """state of an item's row, and "closed" for one that is shipped or
+    discarded and has a drawing: nothing is asked about it any more, whatever
+    its row says. What shows or counts a drawing asks this, not state alone.
+    Never raises."""
+    item = item if isinstance(item, dict) else {}
+    found = state(item.get("factory"))
+    return "closed" if found and item.get("status") in decisions.CLOSED else found
+
+
 def target(obj, cfg) -> str:
     """Where an item bound for build goes: "wireframe" while drawings are on,
     triage said the item makes a new or reshaped screen, and the row has no
@@ -146,8 +156,11 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
     written: an item that moved since the operator saw it (intake.Changed,
     409 in the tab), one that is closed, one with no drawing or an approved
     one, one not at decide, and one with a suggestion or a question that
-    comes first. The mode of the stage has no say: a drawing that waits is
-    answered in any mode."""
+    comes first; and last a row core would refuse, which can arrive with a
+    pull (core.load checks nothing), so that nothing after this meets a
+    value of a wrong shape. What a refusal says of the row is one plain line.
+    The mode of the stage has no say: a drawing that waits is answered in any
+    mode."""
     from factory_intake import Changed      # here: factory_intake imports this module's callers
     if via not in core.DRAWING_VIA:
         raise core.BacklogError("via must be one of " + ", ".join(core.DRAWING_VIA))
@@ -158,12 +171,12 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
     data = core.load(path)
     item = core.get_item(data, item_id)
     obj = item.get("factory")
-    if not obj:
+    if not (isinstance(obj, dict) and obj):
         raise core.BacklogError(f"{item_id} is not in the factory")
     at = asks.stage_name(obj.get("stage"))
     if since is not None and since != obj.get("stageSince"):
-        raise Changed(f"{item_id} changed since you looked (it is now at {at} since "
-                      f"{obj.get('stageSince')}); look at the drawing again before you answer")
+        raise Changed(f"{item_id} changed since you looked (it is now at "
+                      f"{asks.stage_since(obj)}); look at the drawing again before you answer")
     if item.get("status") in decisions.CLOSED:
         raise core.BacklogError(f"{item_id} is already {item['status']}: its drawing is no "
                                 "longer asked about")
@@ -179,6 +192,10 @@ def _acting(backlog_path, item_id, via, since) -> tuple:
         raise core.BacklogError(f"{item_id} has a suggestion that waits for you: settle it first")
     if found == "open":
         raise core.BacklogError(f"{item_id} has an open question: answer it first")
+    problems = core.validate(data)
+    if problems:
+        raise core.BacklogError(f"{item_id}: the backlog file is damaged, so nothing was changed: "
+                                + store.one_line(problems[0], 300))
     return path, cfg, data, item, copy.deepcopy(obj)
 
 

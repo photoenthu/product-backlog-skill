@@ -128,6 +128,19 @@ class TargetTest(unittest.TestCase):
                 self.assertEqual(wireframe.state(factory_object(wireframe=WIREFRAME,
                                                                 decisions=odd)), "waits")
 
+    def test_a_closed_item_is_not_asked_about_its_drawing(self):
+        def of(status, **over):
+            return wireframe.item_state({"id": "BL-001", "status": status,
+                                         "factory": factory_object(**over)})
+
+        self.assertEqual(of("new", wireframe=WIREFRAME), "waits")
+        for status in ("shipped", "discarded"):
+            for record in (WIREFRAME, APPROVED):
+                self.assertEqual(of(status, wireframe=record), "closed")
+            self.assertEqual(of(status), "")            # no drawing: nothing to say of one
+        for odd in (None, 5, [], {}, {"factory": [1]}, {"status": [1], "factory": 5}):
+            self.assertEqual(wireframe.item_state(odd), "")
+
     def test_the_small_ones(self):
         self.assertNotIn("approved", wireframe.unapproved(APPROVED))
         self.assertIn("approved", APPROVED)
@@ -184,20 +197,39 @@ class PlacementNamesTest(unittest.TestCase):
         operator's approval of its drawing."""
         found = set()
         for path in sorted(SCRIPTS.glob("*.py")):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-                for node in ast.walk(fn):
-                    if isinstance(node, ast.Call) and len(node.args) > 1:
-                        name = getattr(node.func, "id", getattr(node.func, "attr", ""))
-                        hit = name in ("_entered", "_staged") and node.args[1]
-                    elif isinstance(node, ast.Dict):
-                        hit = next((v for k, v in zip(node.keys, node.values)
-                                    if isinstance(k, ast.Constant) and k.value == "stage"), None)
-                    else:
-                        continue
-                    if isinstance(hit, ast.Constant) and hit.value == "build":
-                        found.add((path.stem, fn.name))
+            found |= {(path.stem, name) for name in self.named(path.read_text(encoding="utf-8"))}
         self.assertEqual(found, BUILD_BY_NAME)
+
+    @staticmethod
+    def named(source) -> set:
+        """The functions of `source` that write the stage build by name."""
+        found = set()
+        for fn in [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)]:
+            for node in ast.walk(fn):
+                hits = []
+                if isinstance(node, ast.Call):
+                    name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                    if name in ("_entered", "_staged"):
+                        hits = node.args[1:2]
+                    elif name in ("dict", "update"):
+                        hits = [k.value for k in node.keywords if k.arg == "stage"]
+                elif isinstance(node, ast.Dict):
+                    hits = [v for k, v in zip(node.keys, node.values)
+                            if isinstance(k, ast.Constant) and k.value == "stage"]
+                if any(isinstance(hit, ast.Constant) and hit.value == "build" for hit in hits):
+                    found.add(fn.name)
+        return found
+
+    def test_every_way_to_write_the_stage_is_seen(self):
+        for body in ('_entered(obj, "build", {}, now)', 'factory._staged(obj, "build", now)',
+                     '{"stage": "build"}', 'obj.update(stage="build")',
+                     'obj.update({"stage": "build"})', 'dict(obj, stage="build")'):
+            with self.subTest(body=body):
+                self.assertEqual(self.named(f"def f(obj, now):\n    return {body}\n"), {"f"})
+        for body in ('dict(obj, stage=target)', '_entered(obj, target, {}, now)',
+                     'dict(obj, to="build")', 'note(stage="build")'):
+            with self.subTest(body=body):
+                self.assertEqual(self.named(f"def f(obj, now):\n    return {body}\n"), set())
 
 
 class Project(unittest.TestCase):
@@ -452,17 +484,42 @@ class ActionTest(Project):
         self.assertEqual((len(asked), asked[0]["text"], asked[-1]["text"]),
                          (10, "Note 1.", "The newest."))
 
-    def test_damaged_notes_on_the_row_are_left_behind(self):
-        """core.load checks nothing, so a row can arrive so with a pull."""
-        for odd in (5, "x", [None, {"text": 5}]):
-            with self.subTest(asked=odd):
-                self.put()
-                data = json.loads(self.path.read_text())
-                data["items"][0]["factory"]["wireframe"]["asked"] = odd
-                self.path.write_text(json.dumps(data))
-                self.change()
-                self.assertEqual([n["text"] for n in self.obj()["wireframe"]["asked"]],
-                                 ["Bigger button."])
+    def damaged(self, change):
+        """The file as a pull could bring it: core.load checks nothing."""
+        if hasattr(self, "sound"):
+            self.path.write_text(self.sound)    # undo the damage of the case before
+        self.put()
+        self.sound = self.path.read_text()
+        data = json.loads(self.path.read_text())
+        change(data["items"][0])
+        self.path.write_text(json.dumps(data))
+
+    def test_a_damaged_row_is_refused_and_never_raises(self):
+        for words, change in (
+                ("decisions", lambda row: row["factory"].update(decisions=5)),
+                ("half a decision", lambda row: row["factory"].update(
+                    decisions=[{"id": "Q1", "answer": 5}])),
+                ("asked", lambda row: row["factory"]["wireframe"].update(asked=5)),
+                ("attempts", lambda row: row["factory"].update(attempts=5)),
+                ("no name", lambda row: row.pop("name"))):
+            with self.subTest(words=words):
+                self.damaged(change)
+                self.refused("the backlog file is damaged, so nothing was changed: ")
+        self.damaged(lambda row: row.update(factory=[1]))
+        self.refused("is not in the factory")
+
+    def test_a_refusal_forges_no_line(self):
+        bad = "x\x1b[2J\nerror: forged"
+        self.damaged(lambda row: row["factory"].update(stage=bad, stageSince=bad))
+        for error, since in ((core.BacklogError, None), (intake.Changed, "t")):
+            for call in (self.approve, self.change):
+                with self.assertRaises(error) as caught:
+                    call(since=since)
+                self.assertIn("is at x [2J error: forged" if since is None else
+                              "at x [2J error: forged since x [2J error: forged",
+                              str(caught.exception))
+                self.assertEqual(store.one_line(str(caught.exception), 2000),
+                                 str(caught.exception))
 
     def test_a_note_is_one_plain_line_within_its_limit(self):
         self.put()
