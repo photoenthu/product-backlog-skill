@@ -656,7 +656,8 @@ class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "config", "counts",
-                                          "daily", "days", "decisions", "main", "mergeError",
+                                          "daily", "days", "decisions", "drawings", "main",
+                                          "mergeError",
                                           "notNow", "now", "precedents", "prs", "recent",
                                           "review", "state", "stopped", "stoppedEverywhere",
                                           "telegram"])
@@ -676,6 +677,9 @@ class StatusTest(Project):
             "mode": "off", "open": 0, "overdue": 0,
             "shares": {"recommended": {"agreed": 0, "total": 0},
                        "precedent": {"agreed": 0, "total": 0}}})
+        # Drawings are off by default: nothing waits for one, and nothing is said.
+        self.assertEqual(status["config"]["stages"]["wireframe"]["mode"], "off")
+        self.assertEqual(status["drawings"], {"waiting": 0, "paused": [], "pausedText": []})
         self.assertEqual(status["precedents"], [])
         self.assertIsNone(status["daily"])
         self.assertEqual(status["budget"]["windows"], [])
@@ -757,7 +761,7 @@ class StatusTest(Project):
                                               "next": "2026-12-15T14:30:00Z"})
         self.assertEqual(status["stopped"]["by"], "editor")
         self.assertEqual(status["board"]["groom"], [{
-            "id": a, "name": "A", "priority": "critical",
+            "id": a, "name": "A", "status": "new", "priority": "critical",
             "stageSince": "2026-12-14T15:00:00Z", "attempts": {}, "lastError": None,
             "parkedFrom": None, "parkedReason": None}])
         self.assertEqual([entry["id"] for entry in status["board"]["parked"]], [b])
@@ -775,7 +779,8 @@ class StatusTest(Project):
         core.save(self.path, data)
         board = factory.status(self.path, NOW)["board"]
         self.assertEqual(board["decide"], [dict(record, **{
-            "id": a, "name": "A", "priority": "medium", "stageSince": "s", "attempts": {},
+            "id": a, "name": "A", "status": "new", "priority": "medium", "stageSince": "s",
+            "attempts": {},
             "lastError": None, "parkedFrom": None, "parkedReason": None, "stale": None,
             # A review with a reason nobody knows: code's own headline, and no promise.
             "ask": {"headline": "This item needs your decision before the factory goes on.",
@@ -784,7 +789,7 @@ class StatusTest(Project):
                     "target": None}})])
         self.assertEqual(sorted(board["groom"][0]), [
             "attempts", "id", "lastError", "name", "parkedFrom", "parkedReason", "priority",
-            "stageSince"])
+            "stageSince", "status"])
 
     def test_every_entry_carries_the_stage_since_a_review_action_sends_back(self):
         # The tab sends an entry's stageSince as `since` with every action.
@@ -871,7 +876,7 @@ class ExecutionStatusTest(Project):
             "review": "pass", "withheld": False, "withheldWhat": [],
             "wouldMerge": False, "canPush": False, "method": "direct",
             "docNotes": [], "leftOut": [], "unfinished": [],
-            "instructions": [], "instructionWords": [], "notPlain": [],
+            "instructions": [], "instructionWords": [], "notPlain": [], "drawingWords": [],
             "ask": asks.pull_ask(core.get_item(core.load(self.path), a),
                                  store.load_config(self.path)),
         "detailSections": []}])
