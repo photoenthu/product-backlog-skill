@@ -28,7 +28,8 @@ import factory_triage as triage  # noqa: E402
 import factory_merge as merge  # noqa: E402
 import factory_doors as doors  # noqa: E402
 import new_product_backlog_factory_merge_test as merge_fixtures  # noqa: E402  (records only)
-from support import fixture_git, git_project, plumbed_commit  # noqa: E402
+from support import (fixture_git, git_project, plumbed_commit,  # noqa: E402
+                     temporary_work_dir)
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
 TODAY = date(2026, 12, 14)
@@ -1386,6 +1387,69 @@ class OneClickTest(Review):
                                    {"name": "Two", "description": "Second."}])
         result = self.review(a, "accept")
         self.assertEqual(self.item(result["split"][0])["description"], "First.")
+
+    def steps(self, item_id, *found):
+        """Give the item the operator's steps (when, text), the last one done."""
+        data = self.data()
+        core.edit_item(data, item_id, your_steps=[
+            dict({"id": n, "when": when, "text": text, "by": "operator", "at": "2026-12-13T09:00:00Z"},
+                 **({"closed": {"how": "done", "at": "2026-12-13T09:00:00Z"}} if n == len(found) else {}))
+            for n, (when, text) in enumerate(found, 1)])
+        core.save(self.path, data)
+
+    def held_by(self, item_id):
+        return [(s["id"], s["when"], s["text"]) for s in self.item(item_id).get("yourSteps", [])]
+
+    STEPS = (("before", "Check the live log"), ("after", "Tell the team"), ("before", "Done already"))
+
+    def test_every_part_of_a_split_gets_the_open_steps_of_the_operator(self):
+        a = self.split_card()
+        self.steps(a, *self.STEPS)
+        for part in self.review(a, "accept")["split"]:
+            self.assertEqual(self.held_by(part), [(1, "before", "Check the live log"),
+                                                  (2, "after", "Tell the team")])
+        self.assertEqual(len(self.held_by(a)), 3)       # its own stay as they were
+
+    def test_the_target_of_a_merge_gets_the_open_steps_of_the_operator(self):
+        # Nothing can come before a build that has started, so there it is for after.
+        temporary_work_dir(self)
+        sent_back = {"stage": "build", "rework": {"count": 1, "at": "2026-12-13T00:00:00Z",
+                                                  "from": "verify", "evidence": "It failed."}}
+        for more, when in (({}, "before"), (sent_back, "after")):
+            with self.subTest(when=when):
+                target = self.add("Export every report " + when, priority="high", **more)
+                a = self.merge_card(target)
+                self.steps(a, *self.STEPS)
+                self.steps(target, ("after", "tell  THE team"), ("after", "Old one"))
+                self.review(a, "accept")
+                self.assertEqual(self.held_by(target), [
+                    (1, "after", "tell  THE team"), (2, "after", "Old one"),
+                    (3, when, "Check the live log")])
+
+    def test_a_first_build_that_is_running_has_started_too(self):
+        temporary_work_dir(self)
+        target = self.add("Export every report", stage="build")
+        store.item_work_dir(self.path, target).mkdir(parents=True)
+        a = self.merge_card(target)
+        self.steps(a, *self.STEPS)
+        self.review(a, "accept")
+        self.assertEqual([when for _, when, _ in self.held_by(target)], ["after", "after"])
+
+    def test_the_steps_are_added_where_the_changes_are_refused_and_only_there(self):
+        for edited, wanted in ((True, [(1, "before", "Order it")]), (False, [])):
+            a = self.waiting(name=f"Export it {edited}", verdict="revise", pending={
+                "notes": NOTE_LINE, "at": "2026-12-10T10:00:00Z",
+                "steps": [{"when": "before", "text": "Order it"}],
+                "changes": {"description": "Another text."}})
+            if edited:
+                data = self.data()
+                core.edit_item(data, a, description="My own words.")
+                core.save(self.path, data)
+                shown = asks.card(self.item(a), stale="the item changed")
+                self.assertIn("It adds a step for you before the build: Order it", shown["notes"])
+            self.review(a, "accept", groom=False)
+            self.assertEqual(self.held_by(a), wanted)
+            self.assertNotEqual(self.item(a)["description"], "Another text.")
 
     def test_a_split_or_merge_still_waits_for_the_operator_in_groom_mode_on(self):
         self.cfg["stages"]["groom"]["mode"] = "on"

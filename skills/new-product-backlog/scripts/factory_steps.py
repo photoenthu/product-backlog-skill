@@ -91,11 +91,13 @@ def holds(item) -> bool:
 
 
 def held(item) -> bool:
-    """Whether the item is at build and its build waits for a step. No build
-    starts then, and the item counts neither as waiting nor as in flight."""
+    """Whether the item is at build and its build waits for a step, or it is
+    all the operator's (one whose build had started stays in the factory:
+    settle). No build starts then, and the item counts neither as waiting nor
+    as in flight."""
     obj = item.get("factory") if isinstance(item, dict) else None
     return (isinstance(obj, dict) and obj.get("stage") == "build"
-            and item.get("status") in OPEN_STATUSES and (_damaged(item) or bool(before(item))))
+            and item.get("status") in OPEN_STATUSES and holds(item))
 
 
 def _waiting(item) -> list:
@@ -106,13 +108,15 @@ def _waiting(item) -> list:
     return found
 
 
-def given(item) -> list:
+def given(item, waiting=True) -> list:
     """The item's steps as a run is told of them, the closed ones too: what
     was found when one was done can change what is built. Those a groom
     proposed and that wait for the operator are told as open, as the later
-    runs see the item with its other waiting changes."""
+    runs see the item with its other waiting changes. Not to another groom
+    (`waiting` False): its record takes the place of the one they stand in,
+    so it has to name them again."""
     told = []
-    waiting = [dict(entry, id=0) for entry in kept(_waiting(item), item)[0]]
+    waiting = [dict(entry, id=0) for entry in kept(_waiting(item), item)[0]] if waiting else []
     for step in on_item(item) + waiting:
         entry = {"when": step["when"], "text": step["text"]}
         if "why" in step:
@@ -126,10 +130,10 @@ def given(item) -> list:
     return told
 
 
-def told(payload: dict, item) -> dict:
+def told(payload: dict, item, waiting=True) -> dict:
     """A run's input with the item's steps, when it has any. Without any the
     input is what it was before there were steps."""
-    steps = given(item)
+    steps = given(item, waiting)
     if steps:
         payload[FIELD] = steps
     return payload
@@ -219,10 +223,18 @@ def carried(item, target, target_started, now) -> list:
     """The steps of `target` with the open ones of `item`, which is merged
     into it or whose part it is. A step comes after merging when the build of
     `target` has started, and so does one that was all of `item`: it is not
-    all of `target`."""
+    all of `target`. One the target has with the same words comes before its
+    build when either does. Raises BacklogError when one does not fit."""
     steps = on_item(target)
     for step in open_steps(item):
         when = "before" if step["when"] == "before" and not target_started else "after"
+        key = text_key(step["text"])
+        if key not in _taken(steps) and len(steps) >= core.STEPS_MAX:
+            raise core.BacklogError(f"{target.get('id')} has {core.STEPS_MAX} steps of yours, so "
+                                    f"there is no room for those of {item.get('id')}")
+        if when == "before":
+            steps = [dict(s, when="before") if s["when"] == "after" and "closed" not in s
+                     and text_key(s["text"]) == key else s for s in steps]
         steps = made(steps, when, step["text"], step.get("why"), step["by"], now)
     return steps
 
@@ -293,6 +305,8 @@ def add(path, item_id, when, text, why, now) -> dict:
              "after": ("You can do it now." if status == "shipped"
                        else "It is listed for you once {item} has shipped."),
              "all": "{item} is yours to do: the factory leaves it alone."}[when]
+    if when == "before" and whole(item) is not None:
+        after = "All of {item} is yours to do, so no build waits for it."
     return _said(path, item_id, f"Step {number} is added to {item_id}. " + after.format(
         item=item_id), "step-added", {"step": number, "when": when, "from": "operator"})
 
@@ -303,8 +317,10 @@ def new(wanted, status, now) -> list:
     steps = []
     for when, text in wanted:
         when, text, _ = checked(when, text)
-        if when != "after" and status in ("shipped", "discarded"):
-            raise core.BacklogError(f"an item that is {status} has nothing left to build: a step "
+        if status == "discarded":
+            raise core.BacklogError("an item that is discarded has nothing left to do")
+        if when != "after" and status == "shipped":
+            raise core.BacklogError("an item that is shipped has nothing left to build: a step "
                                     "for it comes after merging")
         more = made(steps, when, text, None, "operator", now)
         if more is steps:
@@ -342,7 +358,10 @@ def close(path, item_id, number, how, note, now, via, text=None) -> dict:
     core.save(path, data)
     said = f"Step {number} of {item_id} is " + ("done." if how == "done" else "not needed.")
     if step["when"] == "all":
-        said = f"The factory can take {item_id} again."
+        said = f"The factory can take {item_id} again"
+        left = len(before(row))
+        said += (f", once the {left} step{'' if left == 1 else 's'} before its build "
+                 f"{'is' if left == 1 else 'are'} done." if left else ".")
     elif was_held and not held(row):
         said += " Its build can start now."
     elif before(row):

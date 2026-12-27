@@ -685,7 +685,7 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
         lines = [said_so if minimal else _prefixed(project, said_so)]
         if not minimal:
             lines += [f"- {plain(text, core.STEP_TEXT_MAX)}" for text in wait["steps"]]
-        found[wait["key"]] = "\n".join(lines + [asks.STEPS["tick off"]])
+        found[wait["key"]] = cut_units("\n".join(lines + [asks.STEPS["tick off"]]), MESSAGE_MAX)
     error = state.get("mergeError")
     if isinstance(error, dict) and isinstance(error.get("since"), str):
         key = f"merge:{error['since']}"

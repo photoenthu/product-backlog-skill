@@ -521,9 +521,11 @@ AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 instruction files (build.docNotes)."""
 
 LEFT_NOTES = "Add {notes} from the build to {files}."
-LEFT_NOTES_WHY = "A build may not write that file here. The words are in the item: factory.build.docNotes."
+LEFT_NOTES_WHY = ("The build left this for you to add. The pull request holds the words, "
+                  "under For you to add.")
 """The same once the item has shipped, as a step of the operator's
-(left_to_do): the pull request with its detail is gone by then."""
+(left_to_do). Why the build did not add them itself depends on the settings
+of that day, so nothing is said of it."""
 
 STEPS = {
     "held": "{item} needs one thing from you before it can be built.",
@@ -533,6 +535,7 @@ STEPS = {
     "count, several": "{n} things only you can do",
     "card, before": "It adds a step for you before the build: {text}",
     "card, after": "It adds a step for you after merging: {text}",
+    "accept, all": "{id} becomes yours to do, and the factory leaves it alone.",
     "card, all": "It says all of this is yours to do, and the factory would leave it alone: {text}",
     "yours": "{item} is yours to do: only you can do it, so the factory leaves it alone.",
 }
@@ -1954,10 +1957,14 @@ def card(item, plan=None, stale=None, target=None):
         marks = _target_marks(marks, target)
     if refused is not None:
         notes.append(_said(CARD_NOTES[refused], marks))
-    if refused is None and verdict in ("stands", "revise"):
-        notes += step_lines(factory_steps.kept(_rec(groom, "pending").get("steps"), item)[0])
     can = refused is None and not plan.get("refusal")
     accept = CARDS[reason]["accept"] if reason else None
+    if refused in (None, "changed-text", "no-basis") and verdict in ("stands", "revise"):
+        # Where the changes are refused the steps are added all the same (_accept).
+        steps = factory_steps.kept(_rec(groom, "pending").get("steps"), item)[0]
+        notes += step_lines(steps)
+        if accept and can and any(step["when"] == "all" for step in steps):
+            accept = STEPS["accept, all"]       # it is not built, whatever is chosen below
     # A rewrite alone is refused: the same button works without the changes.
     without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
     offer = not plan.get("refusal") and (without or (can and (reason is None or accept is not None)))

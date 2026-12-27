@@ -887,7 +887,8 @@ def _forget_not_now(path, state, stages) -> None:
         return
     data = core.load(path)
     waiting = {item["factory"]["stage"] for item in data["items"]
-               if item.get("factory") and item.get("status") not in ("shipped", "discarded")}
+               if item.get("factory") and item.get("status") not in ("shipped", "discarded")
+               and not factory_steps.held(item)}        # that one is not asked for either
     for stage in list(state["notNow"]):
         if stage not in stages or stage not in waiting or stage in SKIP_STAGES:
             del state["notNow"][stage]
@@ -1638,7 +1639,10 @@ def _begin(path, cfg, state, clock, work, now):
     order: a noted SIGTERM ends the tick (_safe_point); the stop switch (the
     project's and the machine's, failing closed) refuses it as "stopped";
     a blackout window the run would now reach refuses it as "blackout".
-    Either refusal removes the run folder and counts no attempt."""
+    Either refusal removes the run folder and counts no attempt. So does a
+    step of the operator's that was added meanwhile and comes before this
+    build (factory_steps.held): they were told that the build waits. Once the
+    prepare has made the work folder no such step can be added any more."""
     spec = dict(work["spec"])
     settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
     agents_json = spec.pop("agentsJson", None)         # the same way: the runner gets a path
@@ -1682,6 +1686,9 @@ def _begin(path, cfg, state, clock, work, now):
             # it yet.
             shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
             return None, refused
+        if factory_steps.held(core.get_item(core.load(path), work["item"])):
+            shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
+            return None, {"outcome": "idle"}
     _safe_point()                       # before the run starts: nothing of it is written yet
     _admitted(state, work)
     if is_item or is_job:

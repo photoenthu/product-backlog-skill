@@ -609,7 +609,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     gone = None
     if action == "accept":
         import factory_wireframe        # here: factory_stages loads it
-        done = _accept(trial, item, cfg, now, by, route, groom, stages.project_root(backlog_path))
+        done = _accept(trial, item, cfg, now, by, route, groom, backlog_path)
         fields.update(groomVerdict=done["verdict"], groomApplied=groom,
                       routeProposed=done["proposed"], routeChosen=done["route"],
                       door=done["door"], agreed=groom and done["route"] == done["proposed"])
@@ -770,8 +770,11 @@ def _settled_event(path, now, fields) -> None:
         print(f"factory: the review-settled event was not written: {e}", file=sys.stderr)
 
 
-def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
+def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
     """Write an accepted review into `data`, a copy the caller saves.
+    Accepted without the groom's changes, its steps for the operator are left
+    out with them, but not where the changes are refused: the operator then
+    has no other way to accept, and a step replaces none of their text.
     Returns {stage, route, proposed, door, verdict}. Raises BacklogError for
     anything that cannot be accepted; `data` is then not to be saved."""
     item_id, obj = item["id"], item["factory"]
@@ -807,18 +810,21 @@ def _accept(data, item, cfg, now, by, route, groom, root) -> dict:
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     if verdict in ONE_CLICK:
         plan = one_click_plan(item, cfg)
-        carried = (_split if verdict == "split" else _merge)(data, item, record, now, plan)
+        carried = (_split(data, item, record, now, plan) if verdict == "split"
+                   else _merge(data, item, record, now, plan, path))
         door = plan["door"] if plan else None
         return dict({"stage": None, "route": None, "proposed": None,
                      "door": store.one_line(door["name"], store.DOOR_TEXT_MAX) if door else None,
                      "verdict": verdict, "lowered": False}, **carried)
     before = stages.basis_hashes(item, data)
-    if groom and _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]:
+    refused = _rewrites(record, item) and (record.get("basis") or {}).get("item") != before[0]
+    if groom and refused:
         raise core.BacklogError(
             f"{item_id}: the item's text changed since the groom read it, and the groom's "
             "rewrite of the name or description would replace that change; accept without "
             "the groom changes (--no-groom), or send it back to be groomed on the new text")
-    edits = _groom_edits(item, record, root) if groom else {}
+    edits = (_groom_edits(item, record, stages.project_root(path)) if groom
+             else stages.step_edits(item, _pending_of(record)) if refused else {})
     if edits:
         try:
             core.edit_item(data, item_id, **edits)
@@ -1108,7 +1114,7 @@ def _split(data, item, record, now, plan) -> dict:
     return {"split": ids}
 
 
-def _merge(data, item, record, now, plan) -> dict:
+def _merge(data, item, record, now, plan, path) -> dict:
     """Carry out a merge in `data`: the item is discarded with its notes
     line and leaves the factory, as a retire does; the item it duplicates
     (the target) gets one notes line and nothing else; every other item that
@@ -1120,7 +1126,8 @@ def _merge(data, item, record, now, plan) -> dict:
     triage record that holds no door gets the card's door there too (the
     merge gate reads the records, not the notes). Refused when the target
     is the item itself, or no longer exists or is open, and then when a
-    door cannot be carried. Returns {"mergedInto": the target}."""
+    door cannot be carried or the target has no room for a step. Returns {"mergedInto": the target}."""
+    import factory_build                # here: it loads the stages that load this module
     item_id = item["id"]
     target = _pending_of(record).get("duplicateOf")
     if not (isinstance(target, str) and core.ID_RE.match(target)):
@@ -1143,8 +1150,9 @@ def _merge(data, item, record, now, plan) -> dict:
         core.edit_item(data, target, notes=_noted(
             core.get_item(data, target),
             f"Also covers {item_id} ({name}), merged into it on {day}.{carries}"))
-        obj = rows[target].get("factory") or {}
-        moved = steps_of.carried(item, rows[target], "build" in obj or "rework" in obj, now)
+        # Whether its build started is asked only where it matters: a look at the disk.
+        late = bool(steps_of.before(item)) and factory_build.started(rows[target], path)
+        moved = steps_of.carried(item, rows[target], late, now)
         if moved != steps_of.on_item(rows[target]):
             core.edit_item(data, target, your_steps=moved)
         if plan is not None:

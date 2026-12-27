@@ -182,9 +182,17 @@ def _item_steps_lines(item: dict) -> list:
     import factory_steps
     titles = {"before": "before the build", "after": "after merging", "all": "all of the item"}
     lines = [f"{_shown(item['id'])}  {_shown(item['name'])}"]
+    to_do = factory_steps.open_steps(item)
     for step in factory_steps.on_item(item):
         closed = step.get("closed")
-        state = "to do" if closed is None else ("done" if closed["how"] == "done" else "not needed")
+        if closed is not None:
+            state = "done" if closed["how"] == "done" else "not needed"
+        elif step in to_do:
+            state = "to do"
+        elif item["status"] == "discarded":
+            state = "not needed any more"
+        else:
+            state = "done" if step["when"] == "all" else "never ticked off"
         lines.append(f"  step {step['id']} ({titles[step['when']]}, {state}): "
                      f"{_shown(step['text'])}")
         if step.get("why"):

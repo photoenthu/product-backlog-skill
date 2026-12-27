@@ -952,7 +952,7 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
     if concern:
         payload["concern"] = concern
     payload.update(previous_problem(item))
-    return factory_steps.told(payload, item)
+    return factory_steps.told(payload, item, waiting=False)
 
 
 def previous_problem(item) -> dict:
@@ -1524,13 +1524,23 @@ def groom_edits(item, changes, day: str) -> dict:
             {"label": "Shipped in", "url": changes["commit"]}]
     elif changes.get("status") == "discarded":
         edits["status"] = "discarded"
-    # Judged again against the row: the operator may have added one meanwhile.
-    steps = factory_steps.kept(changes.get("steps"), item)[0]
-    if steps:
-        found = factory_steps.with_entries(item, steps, "groom", store.parse_iso(changes["at"]))
-        if found != factory_steps.on_item(item):
-            edits["your_steps"] = found
+    edits.update(step_edits(item, changes))
     return edits
+
+
+def step_edits(item, changes) -> dict:
+    """The edit that adds a groom's steps for the operator (the `steps` of
+    `changes`), or {}. Judged again against the row: the operator may have
+    added one meanwhile."""
+    steps = factory_steps.kept(changes.get("steps"), item)[0]
+    if not steps:
+        return {}
+    try:
+        at = store.parse_iso(changes["at"])
+    except (KeyError, TypeError, ValueError):
+        raise core.BacklogError("the waiting steps are damaged: they hold no time") from None
+    found = factory_steps.with_entries(item, steps, "groom", at)
+    return {"your_steps": found} if found != factory_steps.on_item(item) else {}
 
 
 def notes_line(day: str, summary: str) -> str:
@@ -1583,6 +1593,9 @@ free, or it is not stored: the next stages write to the same row, and a groom
 that fits without the ask must not fail because of it."""
 
 
+STEPS_ROOM = 512        # bytes left free beside a groom's waiting steps: the stage and its counts
+
+
 def _kept_ask(item, record, factory, ask) -> tuple:
     """(the ask to store or None, how many parts were left out) of what a
     groom wrote for the operator. `factory` is what the groom writes to the
@@ -1590,13 +1603,17 @@ def _kept_ask(item, record, factory, ask) -> tuple:
     kept, dropped = asks.kept_groom(ask)
     if kept is None:
         return None, dropped
-    obj = dict(item.get("factory") or {}, **factory)
-    obj = {k: v for k, v in dict(obj, groom=dict(record, ask=kept)).items() if v is not None}
-    size = len(store.plain_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
-               .encode("utf-8"))
-    if size > core.FACTORY_MAX_BYTES - ASK_ROOM:
+    if _row_size(item, factory, dict(record, ask=kept)) > core.FACTORY_MAX_BYTES - ASK_ROOM:
         return None, dropped + len(kept)
     return kept, dropped
+
+
+def _row_size(item, factory, record) -> int:
+    """The bytes the item's row takes with `factory` and the groom `record`."""
+    obj = dict(item.get("factory") or {}, **factory)
+    obj = {k: v for k, v in dict(obj, groom=record).items() if v is not None}
+    return len(store.plain_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+               .encode("utf-8"))
 
 
 DROPPED_NOTE = (" Discarded without asking, because the factory had proposed it itself. To keep it, "
@@ -1733,6 +1750,11 @@ def groom_next(item, result, ctx) -> dict:
         if verdict == "merge":
             said["duplicateOf"] = result["duplicateOf"]
         placed["events"] = list(placed.get("events") or []) + [["noticed-dropped", said]]
+    if "steps" in pending and (_row_size(item, placed["factory"], record)
+                               > core.FACTORY_MAX_BYTES - STEPS_ROOM):
+        # Before the ask is judged, so of the two the ask goes first.
+        del pending["steps"], pending["at"]
+        steps, steps_dropped = [], steps_dropped + len(steps)
     dropped = 0
     if "ask" in result:
         kept, dropped = _kept_ask(item, record, placed["factory"], result["ask"])

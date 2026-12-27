@@ -358,6 +358,16 @@ class ActTest(Rows):
         self.assertEqual([(s["id"], s["text"]) for s in self.item()["yourSteps"]],
                          [(2, "Mine after all")])
 
+    def test_nothing_is_promised_of_a_build_that_is_not_coming(self):
+        self.add(step(1, "all", "Mine", by="operator"), obj={"stage": "build"})
+        self.assertEqual(steps.add(self.path, "BL-001", "before", CHECK, None, NOW)["summary"],
+                         "Step 2 is added to BL-001. All of BL-001 is yours to do, so no build "
+                         "waits for it.")
+        self.assertEqual(self.close(2)["summary"], "Step 2 of BL-001 is done.")
+        steps.add(self.path, "BL-001", "before", "Order it", None, NOW)
+        self.assertEqual(self.close(1, "not-needed")["summary"], "The factory can take BL-001 "
+                         "again, once the 1 step before its build is done.")
+
     def test_the_last_one_lets_the_build_go(self):
         self.add(step(), step(2, text="Order it"), obj={"stage": "build"})
         self.assertEqual(self.close(1)["summary"],
@@ -389,6 +399,58 @@ class WaitTest(Rows):
         self.assertEqual(self.next_item(), other)
         self.close()
         self.assertEqual(self.next_item(), "BL-001")
+
+    REWORK = {"count": 1, "from": "review", "at": AT, "evidence": "x"}
+
+    def tick(self, prepare=lambda *a: None, now=NOW):
+        """One tick with a build whose prepare is `prepare`: how many runs it started."""
+        self.factory_here()
+        cfg = store.load_config(self.path)
+        cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))
+        cfg["stages"]["build"]["mode"] = "report"
+        store.save_config(self.path, cfg)
+        ran = []
+
+        def runner(spec, on_start=None, on_heartbeat=None):
+            ran.append(spec)
+            return {"exitCode": 0, "timedOut": False, "durationMs": 1,
+                    "result": {"structured_output": {}, "is_error": False}}
+
+        handler = {"prepare": prepare, "result": "structured", "input": lambda *a: {},
+                   "validate": lambda *a: [], "next": lambda *a: "verify",
+                   "spec": lambda *a: {"prompt": "x", "model": "opus", "maxTurns": 1,
+                                       "maxBudgetUsd": 1.0, "timeoutSeconds": 60, "tools": "Read",
+                                       "jsonSchema": {"type": "object"},
+                                       "cwd": str(self.path.parent)}}
+        with mock.patch.object(factory, "_commit"):
+            factory.tick(self.path, runner=runner, now=now, stages={"build": handler}, jobs={})
+        return len(ran)
+
+    def test_a_step_added_while_the_build_is_prepared_stops_it(self):
+        for when in ("before", "all"):
+            item_id = self.add(name=when, obj={"stage": "build"})
+            self.assertEqual(self.tick(lambda it, *a: steps.add(
+                self.path, it["id"], when, CHECK, None, NOW)), 0, when)
+            row = self.item(item_id)
+            self.assertEqual((row["factory"]["stage"], row["factory"]["attempts"]), ("build", {}))
+        runs = store.runs_dir(self.path)
+        self.assertEqual(list(runs.iterdir()) if runs.exists() else [], [])
+
+    def test_an_item_that_is_all_theirs_is_not_built_again(self):
+        self.add(step(1, "all", by="operator"), obj={"stage": "build", "rework": self.REWORK})
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.close(how="not-needed")["summary"], "The factory can take BL-001 again.")
+        self.assertEqual(self.tick(), 1)
+
+    def test_a_stage_set_aside_is_forgotten_when_its_only_item_waits(self):
+        def refuse(*a):
+            raise factory.NotNow("fetch", "could not reach the remote")
+        self.add(obj={"stage": "build"})
+        self.tick(refuse)
+        self.assertIn("build", store.load_state(self.path)["notNow"])
+        steps.add(self.path, "BL-001", "before", CHECK, None, NOW)
+        self.tick(refuse, NOW + timedelta(hours=1))
+        self.assertFalse(store.load_state(self.path).get("notNow"))
 
     def test_the_stages_before_build_go_on(self):
         self.factory_here()
@@ -467,7 +529,7 @@ class SettleTest(Rows):
         found = data["items"][0]["yourSteps"]
         self.assertEqual([(s["text"], s["by"]) for s in found],
                          [("Add 2 notes from the build to CLAUDE.md.", "build")])
-        self.assertIn("factory.build.docNotes", found[0]["why"])
+        self.assertIn("The pull request holds the words", found[0]["why"])
 
     def test_only_for_an_item_that_shipped_and_while_on(self):
         for kw in ({"status": "pending"}, {"status": "discarded"}, {"stage": "merge"}):
@@ -525,6 +587,18 @@ class CarriedTest(Rows):
         self.assertEqual([(s["id"], s["when"]) for s in got],
                          [(7, "after"), (8, "after"), (9, "after")])
 
+    def test_one_with_the_same_words_comes_before_when_either_does(self):
+        there = item(step(1, "after", CHECK.upper()))
+        self.assertEqual([(s["id"], s["when"]) for s in steps.carried(item(step(5)), there, False, NOW)],
+                         [(1, "before")])
+        self.assertEqual([(s["id"], s["when"]) for s in steps.carried(item(step(5)), there, True, NOW)],
+                         [(1, "after")])
+
+    def test_one_that_does_not_fit_is_said_and_not_lost(self):
+        full = item(*[closed(n, text=f"t{n}") for n in range(1, 11)])
+        self.refused("no room for those of BL-001", steps.carried, item(step()), full, False, NOW)
+        self.assertEqual(steps.carried(item(closed()), full, False, NOW), steps.on_item(full))
+
 
 class GroomTest(unittest.TestCase):
     """A groom's steps, in both modes, and what it may not drop."""
@@ -540,12 +614,12 @@ class GroomTest(unittest.TestCase):
         (run / "input.json").write_text(json.dumps({"item": item(description="d"), "groomBasis": {
             "item": "0" * 64, "neighbours": "0" * 64, "near": {}}}))
 
-    def next(self, mode="on", verdict="stands", row=None, **over):
+    def next(self, mode="on", verdict="stands", row=None, yourSteps_="on", **over):
         row = row or item(factory_={"stage": "groom", "selectedAt": AT}, description="d", notes="",
                           artifacts=[], dependencies=[], createdAt=AT, updatedAt=AT)
         result = dict({"verdict": verdict, "summary": "Fine.", "evidence": [], "yourSteps": self.RAW},
                       **over)
-        ctx = {"cfg": config(mode=mode), "now": NOW, "run": "r", "root": Path("/nowhere"),
+        ctx = {"cfg": config(mode=mode, yourSteps=yourSteps_), "now": NOW, "run": "r", "root": Path("/nowhere"),
                "data": {"schemaVersion": 14, "items": [row]}, "head": None,
                "backlog_path": self.path}
         return stages.groom_next(row, result, ctx)
@@ -559,6 +633,17 @@ class GroomTest(unittest.TestCase):
         self.assertIn("your_steps", factory.HANDLER_EDITS)
         factory._read_answer(got, "groom")
 
+    def test_with_the_switch_off_nothing_is_asked_and_nothing_is_kept(self):
+        for word in ("off", "on"):
+            cfg = config(mode="on", yourSteps=word)
+            spec = stages.STAGES["groom"]["spec"](item(), cfg, "/r/result.json", {})
+            self.assertEqual(("yourSteps" in spec["prompt"],
+                              steps.FIELD in spec["jsonSchema"]["properties"]),
+                             (word == "on", word == "on"))
+        got = self.next(yourSteps_="off")
+        self.assertNotIn("your_steps", got.get("edits", {}))
+        self.assertNotIn("steps", got["event"][1])
+
     def test_report_keeps_them_for_the_card(self):
         got = self.next("report")
         self.assertNotIn("your_steps", got.get("edits", {}))
@@ -571,6 +656,39 @@ class GroomTest(unittest.TestCase):
         edits = stages.groom_edits(dict(row, description="d", notes="", artifacts=[],
                                         dependencies=[]), waiting, "2026-12-27")
         self.assertEqual([s["id"] for s in edits["your_steps"]], [1, 2])
+
+    def test_a_card_does_not_promise_a_build_of_an_item_that_is_all_theirs(self):
+        for raw, says in (([{"when": "all", "text": "Order it"}],
+                           "BL-001 becomes yours to do, and the factory leaves it alone."),
+                          (self.RAW, "it goes on to be built")):
+            groom = self.next("report", yourSteps=raw)["factory"]["groom"]
+            row = item(factory_={"stage": "decide", "stageSince": AT, "groom": groom, "triage": {},
+                                 "review": {"at": AT, "reasons": ["groom-pending"]}},
+                       description="d", notes="", artifacts=[], dependencies=[])
+            self.assertIn(says, asks.card(row)["accept"])
+
+    def test_a_second_groom_is_not_told_of_those_it_replaces(self):
+        groom = self.next("report")["factory"]["groom"]
+        row = item(closed(9, text="Old"), factory_={"stage": "groom", "groom": groom})
+        self.assertEqual([s["text"] for s in steps.told({}, row)["yourSteps"]],
+                         ["Old", CHECK, "Publish it"])
+        with mock.patch.object(stages, "_commits_since", return_value=[]), \
+                mock.patch.object(stages, "current_head", return_value=None):
+            seen = stages.groom_input(row, config(mode="report"), {"schemaVersion": 14, "items": [row]},
+                                      self.path)
+        self.assertEqual([s["text"] for s in seen["yourSteps"]], ["Old"])
+
+    def test_a_row_with_no_room_costs_the_steps_and_not_the_run(self):
+        def row(room):
+            return item(factory_={"stage": "groom", "selectedAt": AT, "attempts": {}, "triage": {
+                "questions": ["q" * (core.FACTORY_MAX_BYTES - room)]}}, description="d", notes="",
+                artifacts=[], dependencies=[], createdAt=AT, updatedAt=AT)
+        ask = {"proposes": "Do it.", "why": "It helps."}
+        got = self.next("report", row=row(1000), ask=ask)
+        self.assertNotIn("steps", got["factory"]["groom"]["pending"])
+        self.assertEqual((got["event"][1].get("steps"), got["event"][1]["stepsDropped"]), (None, 3))
+        got = self.next("report", row=row(2500), ask=ask)       # the ask goes first
+        self.assertEqual((got["event"][1].get("steps"), "ask" in got["factory"]["groom"]), (2, False))
 
     def test_a_verdict_that_ends_the_item_brings_none(self):
         got = self.next(verdict="retire", evidence=[{"kind": "file", "ref": "a", "shows": "b"}])
@@ -643,6 +761,11 @@ class SaidTest(Rows):
         self.assertEqual(self.plan(["step:BL-001:3"]), [("forget", "step:BL-001:3")])
         self.assertEqual(notify._alert_item("step:BL-001:3"), "BL-001")
 
+    def test_a_message_always_fits(self):
+        self.add(*[step(n, text=chr(0x1F600 + n) * 200) for n in range(1, 11)], obj={"stage": "build"})
+        [text] = [t for k, t in notify.alerts(self.like(), "full").items() if k.startswith("step:")]
+        self.assertLessEqual(notify.units(text), notify.MESSAGE_MAX)
+
     def test_the_digest(self):
         self.fill()
         found = [{"type": "yours", "item": "BL-005", "name": "The name\n- forged"}]
@@ -712,6 +835,16 @@ class CliTest(Rows):
         self.assertIn("step 2 (after merging, to do): Tell them", text)
         self.assertEqual(json.loads(self.run_("steps", self.path, "--json")),
                          {"count": 0, "groups": []})
+
+    def test_one_items_list_agrees_with_its_status(self):
+        self.add(step(1, "all"), step(2), step(3, "after", "Tell them"), status="shipped")
+        text = self.run_("steps", self.path, "BL-001")
+        for said in ("step 1 (all of the item, done)", "step 2 (before the build, never ticked off)",
+                     "step 3 (after merging, to do)"):
+            self.assertIn(said, text)
+        self.add(step(), status="discarded")
+        self.assertIn("not needed any more", self.run_("steps", self.path, "BL-002"))
+        self.run_("add", self.path, "--name", "x", "--status", "discarded", "--after", "y", code=1)
 
     def test_with_a_factory_it_logs_and_commits(self):
         self.factory_here()
