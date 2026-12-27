@@ -1,0 +1,197 @@
+# Factory: the steps only you can do
+
+An item can need something from the operator that is no question and no pull request: publish a
+setting in Admin, check the live site, change a DNS record. The backlog shows such steps, the
+factory waits for the ones that come first, and the ones left after merging stay on a list until
+they are ticked off. The maintainer agreed to the three parts on 2026-12-27; this design waits for
+their approval. Release **0.26.0**.
+
+## Why
+
+The factory asks the operator to answer questions, approve drawings and merge. It has no place for
+anything else they must do.
+
+- **Before a build** nothing looks for such a step. In nibmate, BL-042 (one way to log errors)
+  needs a check on the live site first. That is a sentence in the item's notes.
+- **After a merge** the steps vanish. The review lists them under "After merging", which the
+  Factory tab shows only while the pull request is open. BL-027 is shipped, and its review says
+  that nothing is retried until the settings are published. Nothing says so any more.
+- **An item that is all the operator's** looks like any other. BL-005 is a change at GoDaddy, and
+  the factory would pay for a run to find that out.
+
+## Ways considered
+
+| Way | Why, or why not |
+|---|---|
+| A tag, or a line in the notes | Only a person can act on it. The factory cannot wait for a note, and nothing can be ticked off. |
+| A backlog item for each step | The step loses its item, and the factory would pick these up too. |
+| **A list of steps on the item** | Chosen. The mark, the waiting and the list all read the same record. |
+
+## 1. A step
+
+An item may have a key `yourSteps`, at most ten entries:
+
+| Field | What it holds |
+|---|---|
+| `id` | a number, never used again on that item |
+| `when` | `before` the build, `after` merging, or `all`: the whole item is the operator's |
+| `text` | what to do, one plain line, 200 characters at most |
+| `why` | why the factory cannot do it, 200 at most, may be missing |
+| `by`, `at` | `operator`, `groom`, `review` or `build`, and when |
+| `closed` | missing while open; else `done` or `not-needed`, when, and a note of 500 at most |
+
+- An item has at most one step `all`.
+- It is a key of the item, not of its factory record. So it works for an item the factory has never
+  seen, it survives leaving the factory, and a full record does not matter.
+- Nothing deletes a step. It is closed. That is how code knows not to add the same one again.
+- The key needs schema version 14. A file without it keeps its version.
+
+## 2. Where steps come from
+
+1. **The operator,** in the item's drawer in the Backlog tab or on the command line. The skill
+   `add-to-backlog` asks for it when an item is written down.
+2. **The groom,** the first run that reads an item with the code beside it. Its result gains
+   `yourSteps`, at most three before and three after, or one `all`.
+3. **The review.** When the item ships, its lines under "After merging" become steps, and so does
+   the line about notes for the instruction files. The line that counts noticed things does not:
+   nobody has to do anything about it.
+
+What the groom's prompt says a step is: something that needs an account, a secret, a live system,
+a payment, a device or a person outside the repository. It is **not** a choice (that is a
+question), looking at the finished change (that is the pull request), or work that is merely hard.
+`before` is only for a step without which the build would fail or be built wrong; otherwise it is
+`after`. `all` is only for an item that leaves nothing to change in the repository. The run gets
+the steps already on the item, the closed ones too, and names only new ones.
+
+As with the review's ask, an entry that breaks a rule is dropped and counted, never the run. A step
+whose text is already on the item (case and spacing aside) is not added again.
+
+With the groom's mode on, its steps are written at once. With `report` they are on its card and
+written by Accept.
+
+## 3. What the factory does with them
+
+**`before`: no build starts while one is open.**
+
+- An item the factory has not taken yet is not selected, as with a dependency that has not
+  shipped.
+- An item already in the factory goes on through triage, questions and drawing, and then waits at
+  `decide`. So the operator hears everything at once. It goes to build when its last step is
+  closed and nothing else on it waits.
+- `factory_wireframe.target`, which every move to build asks already, gains this case. Approving a
+  drawing and Continue ask it too. `factory set-stage <id> build` is refused with the step named.
+  As a second lock the tick never starts a build with such a step open, however the item came to
+  be there.
+- An item that waits for a step alone does not count against `select.limit` (5 in nibmate). A
+  check on a live site can take weeks and must not stop the rest.
+- A `before` step can be added until the build has started. After that the command line and the tab
+  refuse it and offer `after`.
+
+**`all`: the factory leaves the item alone.** It is never selected. When a groom finds it, the item
+leaves the factory at once, with an event and a line in the digest, and no card: nothing is lost,
+and one press undoes it. The operator finishes such an item by marking it shipped. "The factory can
+do this" closes the step as not needed, and a later groom cannot set it again.
+
+**`after`: holds nothing back.** It becomes due when the item ships. An item that depends on this
+one does not wait for it.
+
+**The note the operator leaves when ticking a step goes with the item** into the later runs, as
+data: "errors do arrive, under the name X" may change what is built.
+
+**Only the operator closes a step,** in the tab or on the command line. No run, no deadline and no
+Telegram button does.
+
+## 4. What the operator sees
+
+**In the Backlog list,** a mark beside the name, and a filter "Needs you":
+
+| Mark | When |
+|---|---|
+| Needs you first | a `before` step is open |
+| Yours to do | the item is all theirs |
+| 1 step after merging | an `after` step is open, and the item has not shipped |
+| Shipped, 1 step left for you | it has shipped, and an `after` step is open |
+
+The drawer lists the steps with who added each, and has Done (with room for a note), Not needed,
+and Add a step.
+
+**In the Factory tab,** a list "Your steps" above the pull requests, with what can be done now:
+
+```
+Your steps (3)
+  Holding up a build
+    BL-042  Check on the live site that errors reach your monitoring   [Done] [Not needed]
+  Left after merging
+    BL-027  Publish the draft settings in Admin, Debate engine         [Done] [Not needed]
+  Yours to do
+    BL-005  Point debate.subhadipc.com at nibmate, at GoDaddy          [Open]
+```
+
+A pull request still lists its steps under "After merging", the item's own and the review's.
+
+**On Telegram,** one message when an item starts to wait for a step, once for each step, without
+buttons: "BL-042 needs one thing from you before it can be built." The digest says how many steps
+are open, and at full detail names up to three. A step's text is sent at full detail only.
+
+**On the command line,** `factory status` gives the count and `backlog.py steps <path>` the list.
+`backlog.py step <path> <id>` adds a step (`--before`, `--after`, `--mine`) or closes one (`--done N`,
+`--not-needed N`, `--note`). `add` takes the same three. It works in a project without a factory.
+
+## 5. What is there already
+
+- **Shipped items.** The code that turns the review's lines into steps looks at every shipped row,
+  so the first tick finds the old ones by itself. In nibmate these are the live check of BL-002 and
+  the settings of BL-027, and the instruction file notes of several items. Some may be done
+  already: Not needed closes them. What a review wrote elsewhere is not found this way: publishing
+  the five news prompts of BL-003, and checking the two Stripe settings of BL-032. These go on the
+  list below.
+- **Open items.** The groom reads an item only when its turn comes, at most three a day. So after
+  the release the open items of nibmate are read once by hand, and the marks for them are put to the
+  maintainer as one list. BL-005, BL-035, BL-038, BL-040 and BL-042 are on it.
+
+## 6. The setting
+
+`stages.groom.yourSteps`: `on` or `off`, and `on` where it is missing. With `off` no prompt asks
+for steps, and the factory adds none, from a review either. Steps that are there still hold: the
+operator's own word is not a setting.
+
+## 7. What it can never do
+
+- Let a run close a step, or start a build past one.
+- Discard an item or mark it shipped.
+- Put a step's text into a commit message or an event. It is in the backlog file, which is
+  committed, so a secret does not belong in it. The drawer says so.
+
+## 8. Limits stated
+
+- Whether a step is needed is a model's judgement. One it misses is not shown. One too many holds
+  an item until the operator presses Not needed.
+- An item nobody has groomed or marked shows nothing.
+- The factory does not check that a step was done. It takes the operator's word.
+- The groom and the review can name one step in different words, and both are then listed. The
+  review is shown the item's open steps and told to write only what is new.
+- Every copy of the plugin on a computer is upgraded together, as for each new schema version.
+
+## Left out
+
+Reminders for one step, a date on a step, steps for other people, a Telegram button to tick one
+off, and holding back the items that depend on one with a step left. The skills that build items by
+hand read the steps like any other text of the item, but do not stop for them.
+
+## Tests
+
+- **The record:** each part missing, too long, not plain; a second `all`; an eleventh step; ids not
+  used again; version 14 exactly when the key is there.
+- **The groom:** steps written in `on`, on the card in `report`; a bad entry dropped and the run
+  kept; a closed step not added again; `all` takes the item out, and does not come back after "The
+  factory can do this".
+- **Holding:** an open `before` keeps an item from selection and from build by every way there:
+  triage, screen, Continue, an approved drawing, a re-used groom, `set-stage` and a row edited by
+  hand. Closing it lets the item go on, but not past an open question. The limit does not count it.
+- **After shipping:** the review's lines become steps once, for a merge by the factory, by the
+  operator, a hand-made "shipped", an old row, and an item opened again and shipped again.
+- **What is shown:** tab, command line and Telegram say the same; no text at minimal detail; no
+  factory word in a sentence; hostile text as text.
+- **The switch:** with `off` every prompt is that of 0.25.0.
+- **Isolation:** one walk from a groom that finds one step before and one after, through the wait,
+  the tick with a note that reaches the build, and the merge, to "Shipped, 1 step left for you".
