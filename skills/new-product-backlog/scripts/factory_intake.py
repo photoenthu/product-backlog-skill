@@ -45,6 +45,7 @@ import factory_git as fgit
 import factory_jobs
 import factory_noticed as noticed
 import factory_stages as stages
+import factory_steps as steps_of
 import factory_store as store
 import factory_triage as triage_stage
 
@@ -65,9 +66,10 @@ def _order(item) -> tuple:
 def candidates(data: dict, cfg: dict, today) -> list:
     """Open items that may enter the factory, highest priority first, then
     those the factory did not propose itself, then lowest id. An item qualifies when it has no factory object, is not in
-    stages.select.exclude, has every dependency shipped, and has no
+    stages.select.exclude, has every dependency shipped, has no
     do-not-build-before date after `today` (a datetime.date, the computer's
-    local date)."""
+    local date), and no open step of the operator's comes before its build or
+    is all of it (factory_steps.holds)."""
     exclude = set(cfg["stages"]["select"]["exclude"])
     status = {item["id"]: item.get("status") for item in data["items"]}
     day = today.isoformat()
@@ -75,6 +77,7 @@ def candidates(data: dict, cfg: dict, today) -> list:
              if item.get("status") in OPEN_STATUSES
              and not item.get("factory")
              and item["id"] not in exclude
+             and not steps_of.holds(item)
              and all(status.get(dep) == "shipped" for dep in item.get("dependencies") or [])
              and (not item.get("doNotBuildBefore") or item["doNotBuildBefore"] <= day)]
     found.sort(key=_order)
@@ -82,11 +85,15 @@ def candidates(data: dict, cfg: dict, today) -> list:
 
 
 def _counted(item) -> bool:
-    return bool(item.get("factory")) and item["factory"].get("stage") != "done"
+    """Whether the item takes a place in the factory. One whose build waits
+    for a step of the operator's (factory_steps.held) takes none: a check on
+    a live site can take weeks and must not stop the rest."""
+    return (bool(item.get("factory")) and item["factory"].get("stage") != "done"
+            and not steps_of.held(item))
 
 
 def in_factory(data: dict) -> int:
-    """Items in the factory that are not done."""
+    """Items in the factory that take a place (_counted)."""
     return sum(1 for item in data["items"] if _counted(item))
 
 
@@ -1050,7 +1057,8 @@ def _split(data, item, record, now, plan) -> dict:
     add (ids from its counter), with the original's priority, dependencies,
     do-not-build-before date and origin, when it has one, and a notes line; the original's dependents
     depend on every part; the original is discarded with its notes line and
-    leaves the factory, as a retire does. Every one-way door the item
+    leaves the factory, as a retire does. Every part gets the item's open
+    steps of the operator's. Every one-way door the item
     carries (`plan`, one_click_plan) is carried to every part by a sentence
     of its notes line (door_sentence). Refused when the parts cannot be
     used (one whose description is empty once a planted brief is dropped
@@ -1089,7 +1097,8 @@ def _split(data, item, record, now, plan) -> dict:
                 data, name=name, description=text, origin=noticed.inherited(item),
                 priority=item["priority"], dependencies=list(item.get("dependencies") or []),
                 do_not_build_before=item.get("doNotBuildBefore"),
-                notes=f"Split from {item_id} by the factory's groom on {day}.{carries}")["id"])
+                notes=f"Split from {item_id} by the factory's groom on {day}.{carries}",
+                your_steps=steps_of.carried(item, {}, False, now))["id"])
         _repoint(data, item_id, ids)
         core.edit_item(data, item_id, status="discarded", notes=_noted(
             item, f"Split into {_and(ids)} by the factory's groom on {day}: {summary}"))
@@ -1104,7 +1113,8 @@ def _merge(data, item, record, now, plan) -> dict:
     line and leaves the factory, as a retire does; the item it duplicates
     (the target) gets one notes line and nothing else; every other item that
     depended on the item depends on the target (the target's own dependency
-    on it is dropped). The item's own dependencies are not copied. Every
+    on it is dropped), and the target gets the item's open steps of the
+    operator's. The item's own dependencies are not copied. Every
     one-way door the item carries goes into the target's notes line
     (door_sentence), so the target may gain a door; and a target with a
     triage record that holds no door gets the card's door there too (the
@@ -1133,6 +1143,10 @@ def _merge(data, item, record, now, plan) -> dict:
         core.edit_item(data, target, notes=_noted(
             core.get_item(data, target),
             f"Also covers {item_id} ({name}), merged into it on {day}.{carries}"))
+        obj = rows[target].get("factory") or {}
+        moved = steps_of.carried(item, rows[target], "build" in obj or "rework" in obj, now)
+        if moved != steps_of.on_item(rows[target]):
+            core.edit_item(data, target, your_steps=moved)
         if plan is not None:
             _door_onto(data, target, item_id, plan["door"])
         core.edit_item(data, item_id, status="discarded", notes=_noted(

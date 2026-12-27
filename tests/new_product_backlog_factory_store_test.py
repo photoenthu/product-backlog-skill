@@ -251,6 +251,7 @@ class StagesConfigTest(_Project):
                  "timeoutSeconds": 900},
     }
     STAGES["select"] = dict(STAGES["select"], inFlight=3)
+    STAGES["groom"] = dict(STAGES["groom"], yourSteps="on")
 
     def write(self, cfg):
         store.ensure_dir(self.path)

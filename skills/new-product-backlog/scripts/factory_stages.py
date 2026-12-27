@@ -27,6 +27,7 @@ from pathlib import Path
 
 import core
 import factory_asks as asks
+import factory_steps
 import factory_store as store
 import prioritize
 
@@ -96,6 +97,27 @@ came across and did not do (noticed.md), read as INSTRUCTIONS_MARK is. With
 the switch off every such line is taken out and noticed.md is not read."""
 
 
+STEPS_MARK = "{your steps}"
+"""The line of a prompt that stands for what the prompt says about the steps
+only the operator can do (your_steps.md), read as NOTICED_MARK is."""
+
+
+def _stepped(name: str, lines: list, steps: bool) -> list:
+    """`lines` of prompt `name` with the lines that are STEPS_MARK replaced by
+    its parts of your_steps.md (`steps`: factory_store.steps_on), else
+    taken out."""
+    if steps:
+        return _put(name, lines, STEPS_MARK, "your_steps",
+                    _parts("your_steps", STEPS_MARK, STEP_PROMPTS).get(name, []))
+    return [line for line in lines if line != STEPS_MARK]
+
+
+STEP_PROMPTS = ("groom", "triage", "questions", "screen", "wireframe", "build", "build_full",
+                "review")
+"""The prompts with a section in your_steps.md. The groom's part has a heading
+of its own, so only these names start a section there."""
+
+
 def instruction_parts(mode: str) -> dict:
     """Prompt name -> the parts of its section in instructions_<mode>.md
     (_parts). ValueError for a mode there is none of."""
@@ -105,7 +127,7 @@ def instruction_parts(mode: str) -> dict:
     return _parts(f"instructions_{mode}", INSTRUCTIONS_MARK)
 
 
-def _parts(file: str, mark: str) -> dict:
+def _parts(file: str, mark: str, names=None) -> dict:
     """Prompt name -> the parts of its section in <file>.md, each part a list
     of lines, separated by a line that is `mark`.
 
@@ -115,6 +137,8 @@ def _parts(file: str, mark: str) -> dict:
     one part more than it has such lines. Every other line belongs to a part,
     a blank one too: the notes file must give back release 0.18.1's prompts
     byte for byte, and a reader that dropped or added a blank line could not.
+    With `names` only a line with one of those names starts a section, so a
+    part may hold a heading of its own.
     What stands before the first section is for the maintainer and reaches no
     prompt. A name that heads two sections is refused: the second would
     replace the first without a word."""
@@ -124,8 +148,8 @@ def _parts(file: str, mark: str) -> dict:
     sections: dict = {}
     parts = None
     for line in lines:
-        if line.startswith(SECTION_START):
-            name = line[len(SECTION_START):].strip()
+        name = line[len(SECTION_START):].strip() if line.startswith(SECTION_START) else None
+        if name is not None and (names is None or name in names):
             if name in sections:
                 raise ValueError(f"{file}.md has two sections named {name!r}")
             parts = sections[name] = [[]]
@@ -156,15 +180,15 @@ def _voiced(name: str, lines: list) -> list:
     return lines[:at] + voice + lines[at + 1:]
 
 
-def voiced(name: str) -> str:
+def voiced(name: str, steps: bool = False) -> str:
     """The text of prompt `name` with its VOICE_MARK line, when it has one,
     replaced by voice.md: for a prompt that has no part about the project's
     instruction files, so no mode (filled is for one that has). A prompt
-    without the line is returned as it is."""
-    return "\n".join(_voiced(name, prompt(name).split("\n")))
+    without the line is returned as it is. `steps` as for filled."""
+    return "\n".join(_stepped(name, _voiced(name, prompt(name).split("\n")), steps))
 
 
-def filled(name: str, mode: str, noticed: bool = False) -> str:
+def filled(name: str, mode: str, noticed: bool = False, steps: bool = False) -> str:
     """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
     it that is VOICE_MARK, when it has one, is replaced by voice.md, the same
     in both modes (_voiced), and each line that is INSTRUCTIONS_MARK and
@@ -181,8 +205,10 @@ def filled(name: str, mode: str, noticed: bool = False) -> str:
 
     With `noticed` (factory_store.noticed_on) the lines that are NOTICED_MARK
     get their parts from noticed.md by the same rules; without it they are
-    taken out, so the prompt says nothing of work it came across."""
-    lines = _voiced(name, prompt(name).split("\n"))
+    taken out, so the prompt says nothing of work it came across. With
+    `steps` (factory_store.steps_on) the lines that are STEPS_MARK get theirs
+    from your_steps.md, likewise."""
+    lines = _stepped(name, _voiced(name, prompt(name).split("\n")), steps)
     lines = _put(name, lines, INSTRUCTIONS_MARK, f"instructions_{mode}",
                  instruction_parts(mode).get(name, []))
     if noticed:
@@ -926,7 +952,7 @@ def groom_input(item, cfg, data, backlog_path) -> dict:
     if concern:
         payload["concern"] = concern
     payload.update(previous_problem(item))
-    return payload
+    return factory_steps.told(payload, item)
 
 
 def previous_problem(item) -> dict:
@@ -1226,13 +1252,14 @@ def groom_validate(result, item, data, root, backlog_path=None) -> list:
     change something (a missing changes changes nothing). A changes that
     changes nothing counts as absent for the other verdicts. Given the
     backlog's path, a done's commit must touch something outside the
-    backlog's folder. `ask` is never a problem, whatever it holds: groom_next
-    leaves out what is not well-formed. Git is run with an argument list and a
+    backlog's folder. `ask` and `yourSteps` are never a problem, whatever they
+    hold: groom_next leaves out what is not well-formed. Git is run with an argument list and a
     time limit; a git that fails makes a problem, never a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = []
-    unknown = sorted(str(k) for k in result if k not in GROOM_SCHEMA["properties"])
+    unknown = sorted(str(k) for k in result if k not in GROOM_SCHEMA["properties"]
+                     and k != factory_steps.FIELD)
     if unknown:
         problems.append("unknown field(s): " + ", ".join(unknown))
     verdict = result.get("verdict")
@@ -1480,7 +1507,8 @@ def groom_edits(item, changes, day: str) -> dict:
     factory_triage.groomed_item shows them: a model's description goes
     through without_brief, and the brief (dated `day`) replaces the block.
     A shipped status adds the commit as an artifact. Only fields that change
-    are returned. The groom stage in mode on and the operator's Accept both
+    are returned. The steps only the operator can do (`steps`, with the time
+    they were named, `at`) join the item's own. The groom stage in mode on and the operator's Accept both
     apply through here. A brief that cannot be written raises BacklogError."""
     if changes.get("brief") is not None:
         try:
@@ -1496,6 +1524,12 @@ def groom_edits(item, changes, day: str) -> dict:
             {"label": "Shipped in", "url": changes["commit"]}]
     elif changes.get("status") == "discarded":
         edits["status"] = "discarded"
+    # Judged again against the row: the operator may have added one meanwhile.
+    steps = factory_steps.kept(changes.get("steps"), item)[0]
+    if steps:
+        found = factory_steps.with_entries(item, steps, "groom", store.parse_iso(changes["at"]))
+        if found != factory_steps.on_item(item):
+            edits["your_steps"] = found
     return edits
 
 
@@ -1581,6 +1615,8 @@ def _drops(item, verdict, data) -> bool:
     import factory_noticed          # here: this module loads the ones that load it
     obj = item.get("factory") or {}
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
+    if any(step["by"] == "operator" for step in factory_steps.on_item(item)):
+        return False                # they wrote down what they will do for it: they want it
     if obj.get("concern") or triage.get("confirmedBy") or obj.get("confirmedAt"):
         return False
     return (verdict in ("retire", "merge") and factory_noticed.untouched(item)
@@ -1620,6 +1656,11 @@ def groom_next(item, result, ctx) -> dict:
         # A field that changes nothing is dropped, as the validator judged it.
         changes = copy.deepcopy(effective_changes(result.get("changes") or {}, item))
     drops = mode == "on" and _drops(item, verdict, ctx["data"])
+    steps, steps_dropped = [], 0
+    if store.steps_on(ctx["cfg"]):
+        steps, steps_dropped = factory_steps.kept(result.get(factory_steps.FIELD), item)
+        if verdict not in ("stands", "revise"):     # the item ends, or others replace it
+            steps, steps_dropped = [], steps_dropped + len(steps)
     line = notes_line(day, result["summary"])
     if drops and verdict == "merge":
         line += f" It repeats {result['duplicateOf']}."
@@ -1636,8 +1677,12 @@ def groom_next(item, result, ctx) -> dict:
             additive.update(status="shipped", commit=result["commit"])
         if drops:
             additive["status"] = "discarded"
+        if steps:
+            additive.update(steps=steps, at=store.iso(now))
         edits = groom_edits(item, additive, day)
     else:
+        if steps:
+            pending.update(steps=steps, at=store.iso(now))
         if brief:
             pending["brief"] = copy.deepcopy(brief)
         pending["notes"] = line
@@ -1703,6 +1748,10 @@ def groom_next(item, result, ctx) -> dict:
     fields = {"verdict": verdict, "applied": mode == "on", "run": ctx["run"]}
     if verdict == "done":
         fields["commit"] = result["commit"]
+    if steps:
+        fields["steps"] = len(steps)
+    if steps_dropped:
+        fields["stepsDropped"] = steps_dropped
     if dropped:
         fields["dropped"] = dropped
     placed["event"] = ["groomed", fields]
@@ -1749,8 +1798,9 @@ def groom_shortcut(item, cfg, data, now, backlog_path):
 
 
 def _groom_spec(item, cfg, result_path, ctx) -> dict:
-    text = voiced("groom").replace("{input}", str(Path(result_path).parent / "input.json"))
-    return stage_spec(cfg, "groom", text, jsonSchema=GROOM_SCHEMA)
+    text = voiced("groom", store.steps_on(cfg)).replace(
+        "{input}", str(Path(result_path).parent / "input.json"))
+    return stage_spec(cfg, "groom", text, jsonSchema=factory_steps.schema(GROOM_SCHEMA, cfg))
 
 
 STAGES["groom"] = {

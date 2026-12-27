@@ -45,11 +45,14 @@ WIREFRAME_SCHEMA_VERSION = 11  # required once an item is at the stage wireframe
 MOCK_SCHEMA_VERSION = 12       # required once a drawing carries `mock`, a key 0.22.0 does not know
 NOTICED_SCHEMA_VERSION = 13    # required once an item carries `origin` or a factory object
                                # `noticed`, keys 0.24.0 does not know
+STEPS_SCHEMA_VERSION = 14      # required once an item carries `yourSteps`, a key 0.25.0 does
+                               # not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
                    ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
-                   WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION, NOTICED_SCHEMA_VERSION)
+                   WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION, NOTICED_SCHEMA_VERSION,
+                   STEPS_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -65,8 +68,9 @@ ITEM_KEYS = (
 
 # Written after the ITEM_KEYS, in this order. `origin` is on an item that the
 # factory proposed itself, from something a build or a review noticed, and
-# stays for good; `factory` only while the backlog factory works on the item.
-OPTIONAL_ITEM_KEYS = ("origin", "factory")
+# stays for good; `yourSteps` is what only the operator can do for the item
+# (factory_steps); `factory` only while the backlog factory works on the item.
+OPTIONAL_ITEM_KEYS = ("origin", "yourSteps", "factory")
 FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "wireframe",
                   "build", "verify",
                   "review", "merge", "docs", "done", "parked")
@@ -295,6 +299,16 @@ ORIGIN_BY = ("factory",)
 ORIGIN_KEYS = ("by", "item", "from", "at", "text")
 ORIGIN_TEXT_MAX = 64
 ORIGIN_AT_MAX = 40
+# yourSteps: what only the operator can do. `before` the build, `after`
+# merging, or `all`: the whole item is theirs. A step is closed, never deleted.
+STEP_WHEN = ("before", "after", "all")
+STEP_BY = ("operator", "groom", "review", "build")
+STEP_HOW = ("done", "not-needed")
+STEP_REQUIRED = ("id", "when", "text", "by", "at")
+STEPS_MAX = 10
+STEP_TEXT_MAX = 200
+STEP_WHY_MAX = 200
+STEP_AT_MAX = 40
 
 
 class BacklogError(Exception):
@@ -453,6 +467,8 @@ def _validate_item(item: object, index: int) -> list[str]:
 
     if "origin" in item:
         problems.extend(_validate_origin(item["origin"], f"{prefix}.origin"))
+    if "yourSteps" in item:
+        problems.extend(_validate_steps(item["yourSteps"], f"{prefix}.yourSteps"))
     if "factory" in item:
         problems.extend(_validate_factory(item["factory"], prefix))
 
@@ -470,6 +486,46 @@ def _validate_origin(origin: object, p: str) -> list[str]:
     if origin["from"] not in NOTICED_FROM:
         problems.append(f"{p}.from: must be one of {', '.join(NOTICED_FROM)}")
     problems.extend(_filled(origin, p, {"at": ORIGIN_AT_MAX, "text": ORIGIN_TEXT_MAX}))
+    return problems
+
+
+def _validate_steps(steps: object, p: str) -> list[str]:
+    """The steps only the operator can do. factory_steps adds and closes them."""
+    if not (isinstance(steps, list) and 1 <= len(steps) <= STEPS_MAX):
+        return [f"{p}: must be a list of 1 to {STEPS_MAX}"]
+    problems: list[str] = []
+    numbers, whole = [], 0
+    for n, step in enumerate(steps):
+        q = f"{p}[{n}]"
+        found = _object_problems(step, q, STEP_REQUIRED, ("why", "closed"))
+        problems.extend(found)
+        if found:
+            continue
+        if not (isinstance(step["id"], int) and not isinstance(step["id"], bool)
+                and step["id"] >= 1):
+            problems.append(f"{q}.id: must be a whole number of at least 1")
+        elif step["id"] in numbers:
+            problems.append(f"{q}.id: {step['id']} is used twice")
+        else:
+            numbers.append(step["id"])
+        if step["when"] not in STEP_WHEN:
+            problems.append(f"{q}.when: must be one of {', '.join(STEP_WHEN)}")
+        whole += step["when"] == "all"
+        if step["by"] not in STEP_BY:
+            problems.append(f"{q}.by: must be one of {', '.join(STEP_BY)}")
+        problems.extend(_line_problems(step, q, {"text": STEP_TEXT_MAX, "why": STEP_WHY_MAX}))
+        problems.extend(_filled(step, q, {"at": STEP_AT_MAX}))
+        if "closed" in step:
+            closed = step["closed"]
+            found = _object_problems(closed, f"{q}.closed", ("how", "at"), ("note",))
+            problems.extend(found)
+            if not found:
+                if closed["how"] not in STEP_HOW:
+                    problems.append(f"{q}.closed.how: must be one of {', '.join(STEP_HOW)}")
+                problems.extend(_filled(closed, f"{q}.closed", {"at": STEP_AT_MAX}))
+                problems.extend(_line_problems(closed, f"{q}.closed", {"note": NOTE_MAX}))
+    if whole > 1:
+        problems.append(f"{p}: must have at most one step with when all")
     return problems
 
 
@@ -1605,6 +1661,12 @@ def _needs_version_13(item) -> bool:
     return "origin" in item or (isinstance(factory, dict) and "noticed" in factory)
 
 
+def _needs_version_14(item) -> bool:
+    """An item that only schema version 14 can hold: one with `yourSteps`.
+    Asked of the item, in any shape."""
+    return isinstance(item, dict) and "yourSteps" in item
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1616,7 +1678,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1673,6 +1735,9 @@ def validate(data: object) -> list[str]:
             _needs_version_13(it) for it in items):
         problems.append("schemaVersion: must be 13 when an item has origin or a factory "
                         "object has noticed")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(STEPS_SCHEMA_VERSION)] and any(
+            _needs_version_14(it) for it in items):
+        problems.append("schemaVersion: must be 14 when an item has yourSteps")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1765,11 +1830,13 @@ def add_item(
     notes: str = "",
     artifacts: list | None = None,
     origin: dict | None = None,
+    your_steps: list | None = None,
     _now: str | None = None,
 ) -> dict:
     """Build, validate, and append a new item. `origin` is for an item the
-    factory proposed itself, and makes the file schema version 13. Raises
-    BacklogError (leaving `data` untouched) if the result would be invalid.
+    factory proposed itself, and makes the file schema version 13;
+    `your_steps` (factory_steps.made) is what only the operator can do, and
+    makes it 14. Raises BacklogError (leaving `data` untouched) if the result would be invalid.
     Returns the new item."""
     stamp = _now or now_iso()
     item = {
@@ -1790,12 +1857,16 @@ def add_item(
         item["origin"] = dict(origin)
         if not isinstance(version, int) or version < NOTICED_SCHEMA_VERSION:
             version = NOTICED_SCHEMA_VERSION
+    if your_steps:
+        item["yourSteps"] = [dict(step) for step in your_steps]
+        if not isinstance(version, int) or version < STEPS_SCHEMA_VERSION:
+            version = STEPS_SCHEMA_VERSION
     candidate = {"schemaVersion": version,
                  "items": list(data.get("items", [])) + [item]}
     problems = validate(candidate)
     if problems:
         raise BacklogError("cannot add item:\n  - " + "\n  - ".join(problems))
-    if origin is not None:
+    if origin is not None or your_steps:
         data["schemaVersion"] = version
     data["items"].append(_ordered(item))
     return data["items"][-1]
@@ -1805,7 +1876,7 @@ _EDITABLE = {
     "name": "name", "description": "description", "status": "status",
     "priority": "priority", "dependencies": "dependencies",
     "do_not_build_before": "doNotBuildBefore", "notes": "notes",
-    "artifacts": "artifacts",
+    "artifacts": "artifacts", "your_steps": "yourSteps",
 }
 _UNSET = object()
 
@@ -1816,10 +1887,13 @@ def edit_item(
     *,
     name=_UNSET, description=_UNSET, status=_UNSET, priority=_UNSET,
     dependencies=_UNSET, do_not_build_before=_UNSET, notes=_UNSET, artifacts=_UNSET,
+    your_steps=_UNSET,
     _updated_at: str | None = None,
 ) -> dict:
     """Apply only the passed fields to an existing item, bump updatedAt,
-    validate the whole file, and commit the change in memory. Raises on unknown
+    validate the whole file, and commit the change in memory. `your_steps` is
+    the whole list of the operator's steps, never empty (nothing deletes one),
+    and makes the file schema version 14. Raises on unknown
     id or if the edit would make the file invalid (item left unchanged)."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -1827,7 +1901,7 @@ def edit_item(
         "name": name, "description": description, "status": status,
         "priority": priority, "dependencies": dependencies,
         "do_not_build_before": do_not_build_before, "notes": notes,
-        "artifacts": artifacts,
+        "artifacts": artifacts, "your_steps": your_steps,
     }
     for kwarg, value in changes.items():
         if value is not _UNSET:
@@ -1836,9 +1910,15 @@ def edit_item(
 
     candidate_items = list(data["items"])
     candidate_items[idx] = current
-    problems = validate({"schemaVersion": data.get("schemaVersion", SCHEMA_VERSION), "items": candidate_items})
+    version = data.get("schemaVersion", SCHEMA_VERSION)
+    if your_steps is not _UNSET and (not isinstance(version, int)
+                                     or version < STEPS_SCHEMA_VERSION):
+        version = STEPS_SCHEMA_VERSION
+    problems = validate({"schemaVersion": version, "items": candidate_items})
     if problems:
         raise BacklogError("cannot edit item:\n  - " + "\n  - ".join(problems))
+    if your_steps is not _UNSET:
+        data["schemaVersion"] = version
     data["items"][idx] = _ordered(current)
     return data["items"][idx]
 

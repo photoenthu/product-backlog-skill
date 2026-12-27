@@ -66,6 +66,7 @@ except ImportError:                     # pragma: no cover - depends on the inte
     tomllib = None
 
 import core
+import factory_steps
 import factory_store as store
 import prioritize
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
@@ -1501,7 +1502,7 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     full = method == "full"
     copy_path = os.path.join(repo, *INPUT_COPY)
     mode, asked = store.instruction_mode(cfg), store.noticed_on(cfg)
-    text = stages.filled("build_full" if full else "build", mode, asked)
+    text = stages.filled("build_full" if full else "build", mode, asked, store.steps_on(cfg))
     if mode == "edit":
         text = text.replace(LINES_MARK, str(cfg["stages"]["build"]["maxInstructionLines"]))
     spec = {"prompt": text.replace("{input}", copy_path)}     # last: a path is not text
@@ -2474,7 +2475,7 @@ def build_input(item, cfg, data, ctx) -> dict:
         payload["backlogItems"] = noticed.others(item, data)
         payload["noticedBefore"] = noticed.before(item, "build")
     payload.update(stages.previous_problem(item))
-    return payload
+    return factory_steps.told(payload, item)
 
 
 # --------------------------------------------------------------- validate ----

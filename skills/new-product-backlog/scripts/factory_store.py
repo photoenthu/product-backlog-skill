@@ -69,6 +69,7 @@ MODES = ("off", "report", "on")
 DRAWING_MODES = ("off", "on")      # stages.wireframe.mode
 NOTE_MODES = ("off", "on")         # stages.note.mode
 NOTICED_MODES = ("off", "on")      # stages.build.noticed.mode
+STEPS_MODES = ("off", "on")        # stages.groom.yourSteps
 NOTICED_PER_ITEM_MAX = 6
 NOTICED_OPEN_MAX = 100
 TELEGRAM_MODES = ("off", "on")
@@ -160,7 +161,10 @@ DEFAULT_CONFIG = {
                        "maxBudgetUsd": 3.0, "timeoutSeconds": 1800},
         "select": {"mode": "off", "perDay": 3, "limit": 5, "exclude": [], "inFlight": 3},
         "groom": {"mode": "off", "model": "opus", "maxTurns": 60,
-                  "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3},
+                  "maxBudgetUsd": 2.0, "timeoutSeconds": 1200, "regroomAfterDays": 3,
+                  # Whether the groom names what only the operator can do, and a
+                  # shipped item's review leaves such steps (factory_steps.py).
+                  "yourSteps": "on"},
         "triage": {"mode": "off", "model": "opus", "maxTurns": 40,
                    "maxBudgetUsd": 1.0, "timeoutSeconds": 900},
         "questions": {"mode": "off", "model": "opus", "maxTurns": 60,
@@ -728,6 +732,16 @@ def noticed_on(cfg) -> bool:
             and build.get("mode") in ("report", "on"))
 
 
+def steps_on(cfg) -> bool:
+    """Whether the factory adds steps only the operator can do:
+    stages.groom.yourSteps is not "off". True for anything it cannot read,
+    unlike the switches above: missing means on. A step that is there holds
+    whatever this says. Never raises."""
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    groom = stages.get("groom") if isinstance(stages, dict) else None
+    return not (isinstance(groom, dict) and groom.get("yourSteps") == "off")
+
+
 def noticed_limits(cfg) -> tuple:
     """(how many items one shipped item may bring, how many of them may be
     open). The defaults for what it cannot read. Never raises."""
@@ -809,6 +823,8 @@ def _validate_stages(stages) -> list[str]:
             problems.append(f"{p}.limit: must be a whole number from 1 to 200")
         if "regroomAfterDays" in keys and not _whole(stage["regroomAfterDays"], 0, 365):
             problems.append(f"{p}.regroomAfterDays: must be a whole number from 0 to 365")
+        if "yourSteps" in keys and stage["yourSteps"] not in STEPS_MODES:
+            problems.append(f"{p}.yourSteps: must be off or on")
         if "exclude" in keys:
             ex = stage["exclude"]
             if not (isinstance(ex, list) and all(

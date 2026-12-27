@@ -116,6 +116,7 @@ import time
 from pathlib import Path
 
 import core
+import factory_steps
 import factory_store as store
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
 import factory_asks as asks
@@ -299,7 +300,8 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
         ws.pass_paths(ctx["backlog_path"], item["id"], ws.new_token())["checkout"])
     copy_path = os.path.join(checkout, *INPUT_COPY)
     mode = store.instruction_mode(cfg)
-    text = (stages.filled("review", mode, store.noticed_on(cfg)).replace("{input}", copy_path)
+    text = (stages.filled("review", mode, store.noticed_on(cfg), store.steps_on(cfg))
+            .replace("{input}", copy_path)
             .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
     return stages.stage_spec(cfg, "review", text,
                              jsonSchema=noticed.schema(REVIEW_SCHEMA, cfg),
@@ -951,7 +953,7 @@ def review_input(item, cfg, data, ctx) -> dict:
     if isinstance(facts.get("filesOmitted"), int):
         payload["filesOmitted"] = facts["filesOmitted"]
     payload.update(stages.previous_problem(item))
-    return payload
+    return factory_steps.told(payload, item)
 
 
 # ------------------------------------------------------------------ validate ----

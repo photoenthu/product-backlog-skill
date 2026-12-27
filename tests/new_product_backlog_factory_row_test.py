@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 14, "5", None):
+        for version in (0, 15, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -1201,12 +1201,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 14
+        data["schemaVersion"] = 15
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 or 13", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",

@@ -189,7 +189,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                            "why": line(core.GROOM_WHY_MAX)}})
         self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.NOTICED_SCHEMA_VERSION)
+                         core.STEPS_SCHEMA_VERSION)
 
     def test_the_schema_holds_the_drawing(self):
         record = SCHEMA["$defs"]["wireframe"]

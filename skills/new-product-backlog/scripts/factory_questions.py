@@ -42,6 +42,7 @@ import factory_decisions as decisions
 import factory_doors as doors
 import factory_precedents as precedents
 import factory_stages as stages
+import factory_steps
 import factory_store as store
 import factory_triage as triage
 import prioritize
@@ -178,7 +179,7 @@ def questions_input(item, cfg, data, backlog_path) -> dict:
     if goals.is_file():
         payload["goalsPath"] = str(goals)
     payload.update(stages.previous_problem(item))
-    return payload
+    return factory_steps.told(payload, item)
 
 
 # ---- the checks
@@ -425,7 +426,7 @@ def questions_next(item, result, ctx) -> dict:
 
 
 def _questions_spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.voiced("questions").replace("{input}",
+    text = stages.voiced("questions", store.steps_on(cfg)).replace("{input}",
                                               str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "questions", text, jsonSchema=QUESTIONS_SCHEMA)
 
@@ -496,7 +497,7 @@ def screen_input(item, cfg, data, backlog_path) -> dict:
                "door": _door(item, cfg)}
     payload.update(_precedents_payload(backlog_path))
     payload.update(stages.previous_problem(item))
-    return payload
+    return factory_steps.told(payload, item)
 
 
 def _cited_problems(v: dict, entry: dict, label: str) -> list:
@@ -619,7 +620,7 @@ def screen_next(item, result, ctx) -> dict:
 
 
 def _screen_spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.prompt("screen").replace("{input}",
+    text = stages.voiced("screen", store.steps_on(cfg)).replace("{input}",
                                            str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "screen", text, jsonSchema=SCREEN_SCHEMA)
 

@@ -83,7 +83,7 @@ class VocabularyTest(unittest.TestCase):
         text = (SCRIPTS / "factory_asks.py").read_text(encoding="utf-8")
         found = re.findall(r"^\s*(?:import|from) (\w+)", text, re.M)
         self.assertEqual(set(found), {"__future__", "re", "shlex", "core", "factory_store",
-                                      "factory_noticed"})
+                                      "factory_noticed", "factory_steps"})
 
 
 class ConcernsTest(unittest.TestCase):

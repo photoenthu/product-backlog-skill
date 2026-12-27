@@ -77,6 +77,7 @@ import factory_notify as notify  # noqa: E402
 import factory_questions as questions  # noqa: E402
 import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
+import factory_steps  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
@@ -133,6 +134,7 @@ SCREEN = {"verdicts": [{"id": f"E{n}", "verdict": "ask", "reason": "It decides t
 REVIEW = {"verdict": "pass",
           "acceptance": [{"criterion": "It works.", "status": "met", "where": "src/chart.py"}],
           "findings": [], "reason": "The change does what the item asks and nothing else."}
+GROOM_ASKED = factory_steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG)
 RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUESTIONS,
            id(questions.SCREEN_SCHEMA): SCREEN}
 
@@ -328,6 +330,8 @@ class FullDayIsolationTest(unittest.TestCase):
         if self.edit_instructions and is_review(spec.get("jsonSchema")):
             return self.review_run(spec)
         schema = spec.get("jsonSchema")
+        if schema == GROOM_ASKED:               # the groom's, with the operator's steps in it
+            schema = stages.GROOM_SCHEMA
         if schema is wireframe.WIREFRAME_SCHEMA:
             self.drawings.append(self.given(spec))
             return good(copy.deepcopy(DRAWING))
@@ -505,9 +509,10 @@ class FullDayIsolationTest(unittest.TestCase):
     def test_a_whole_day_leaves_another_sessions_files_alone(self):
         self.walk_to_build()
 
-    def post(self, route, body):
+    def post(self, route, body, key="settled"):
         """One action in the tab: the server's route, with a real committer,
-        flushed as the editor flushes it. Returns settled."""
+        flushed as the editor flushes it. Returns settled, or the
+        answer's `key`."""
         committer = gitsync.Committer(self.path.parent, prioritize.owned_paths(self.path),
                                       delay=3600)
         handler = server.make_handler(self.path, root=self.root, committer=committer)
@@ -521,7 +526,7 @@ class FullDayIsolationTest(unittest.TestCase):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(request, timeout=30) as reply:
                 self.assertEqual(reply.status, 200)
-                settled = json.loads(reply.read().decode())["settled"]
+                settled = json.loads(reply.read().decode())[key]
             committer.flush()
         finally:
             httpd.shutdown()
@@ -904,7 +909,6 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
     @requires_sandbox
-    @requires_sandbox
     def test_what_a_build_noticed_is_dropped_or_built_and_the_operator_merges_it(self):
         """What came of a shipped item goes round the factory itself: one the
         groom finds not worth doing is discarded with no card,
@@ -993,6 +997,103 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(item("Not worth it")["status"], "discarded")
         self.assertNotIn("factory", item("Not worth it"))
 
+    @requires_sandbox
+    def test_a_build_waits_for_the_operators_step_and_the_rest_is_listed_after_merging(self):
+        """The groom finds one step before the build and one after merging. The
+        item waits at build, no run starts, until the operator closes the first
+        with what they found; the build and the review are told of it. Once it
+        has shipped, the second and what the review left to do are listed. No
+        step's words are in an event or a commit, and what the operator found is
+        not on GitHub either."""
+        first = "Send the TESTMAIL from the admin page"
+        second = "Look at the LIVESITE once it is out"
+        third = "Tell the SALESTEAM about the new colours."
+        found = "It came from the OLDSENDER address."
+        self.triage = dict(TRIAGE, scores={k: 2 for k in SCORES})       # nothing to ask
+        self.grooms = {"Fix the chart colours": dict(copy.deepcopy(GROOM), yourSteps=[
+            {"when": "before", "text": first, "why": "It needs your account."},
+            {"when": "after", "text": second},
+            {"when": "sometime", "text": "Not well formed"}])}
+        self.review_adds = {"ask": {"changed": "The charts now use red and blue.",
+                                    "after": [third]}}
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        log = planned_gh(self, {"pr list": [{"out": "[]"}, {"out": json.dumps(
+            [{"number": 5, "url": URL, "isCrossRepository": False}])}],
+            "pr create": {"out": URL + "\n"}}, self.path.parent)
+        cfg = store.load_config(self.path)
+        cfg["stages"]["triage"]["mode"] = cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [
+            {"name": "chart", "run": "test -f src/chart.py", "timeoutSeconds": 60}]
+        store.save_config(self.path, cfg)
+        day_start = self.git("rev-parse", "HEAD").strip()
+        now = DAY
+
+        def ticks_until(what, reached):
+            nonlocal now
+            for _ in range(8):
+                self.exec_tick(now, what)
+                now += timedelta(minutes=10)
+                if reached():
+                    return
+            self.fail(f"never reached: {what}")
+
+        def item():
+            return core.get_item(core.load(self.path), "BL-002")
+
+        ticks_until("groomed and triaged", lambda: self.stage_of("BL-002") == "build")
+        self.assertEqual([(s["id"], s["when"], s["text"], s["by"]) for s in item()["yourSteps"]],
+                         [(1, "before", first, "groom"), (2, "after", second, "groom")])
+        self.assertEqual(self.last_event("groomed")["stepsDropped"], 1)
+
+        # It waits, and nothing is spent on it. The status says so once.
+        ran = list(self.runs)
+        for _ in range(3):
+            self.exec_tick(now, "while it waits for the operator")
+            now += timedelta(minutes=10)
+        self.assertEqual((self.runs, self.stage_of("BL-002")), (ran, "build"))
+        self.assertEqual(self.row("BL-002").get("attempts", {}).get("build", 0), 0)
+        shown, status = self.entry("BL-002", now)
+        self.assertEqual([s["text"] for g in status["steps"]["groups"] for s in g["steps"]],
+                         [first])
+
+        # The operator does it, says what they found, and the build starts.
+        said = self.post("/api/step", {"id": "BL-002", "do": "done", "step": 1, "text": first,
+                                       "note": found}, "summary")
+        self.assertIn("Its build can start now.", said)
+        ticks_until("the build", lambda: self.build_saw is not None)
+        told = [("done", found), ("open", None)]
+        self.assertEqual([(s["state"], s.get("note")) for s in self.build_saw["yourSteps"]], told)
+        ticks_until("the pull request",
+                    lambda: (self.row("BL-002").get("pr") or {}).get("number"))
+        self.assertEqual([(s["state"], s.get("note"))
+                          for s in self.review_saw["input"]["yourSteps"]], told)
+
+        # Merged on GitHub: what is left for them is listed, and nothing else.
+        record = self.row("BL-002")["pr"]
+        base = self.git("rev-parse", "origin/main").strip()
+        self.merge_on_github(record["head"], base)
+        self.replan(log, {"pr view": self.view("MERGED", record["head"], base)})
+        ticks_until("shipped", lambda: item()["status"] == "shipped")
+        self.exec_tick(now, "after it shipped")
+        self.assertEqual([(s["text"], s["by"], "closed" in s) for s in item()["yourSteps"]],
+                         [(first, "groom", True), (second, "groom", False),
+                          (third, "review", False)])
+        self.assertEqual([s["text"] for g in factory_steps.listed(core.load(self.path))["groups"]
+                          for s in g["steps"]], [second, third])
+        said = self.git("log", "--format=%B", f"{day_start}..HEAD") + json.dumps(
+            events.recent(self.path, 500))
+        github = json.dumps(gh_calls(log))
+        for word in ("TESTMAIL", "OLDSENDER", "LIVESITE", "SALESTEAM"):
+            self.assertNotIn(word, said)
+        # The pull request lists what comes after merging, and nothing of the first.
+        self.assertIn("## After merging\\n\\n- " + second + "\\n- " + third, github)
+        for word in ("TESTMAIL", "OLDSENDER"):
+            self.assertNotIn(word, github)
+        self.assert_owned(day_start, "over the whole walk")
+
+    @requires_sandbox
     def test_a_code_fence_in_the_runs_texts_costs_no_run_and_reaches_nobody(self):
         self.fenced = 0
         self.review_adds = {"ask": ASK, "findings": [

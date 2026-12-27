@@ -659,7 +659,7 @@ class StatusTest(Project):
                                           "daily", "days", "decisions", "drawings", "main",
                                           "mergeError",
                                           "notNow", "note", "noticed", "now", "precedents", "prs", "recent",
-                                          "review", "state", "stopped", "stoppedEverywhere",
+                                          "review", "state", "steps", "stopped", "stoppedEverywhere",
                                           "telegram"])
         self.assertIsNone(status["stoppedEverywhere"])
         self.assertEqual(status["alerts"], [{

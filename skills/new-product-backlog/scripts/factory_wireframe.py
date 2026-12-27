@@ -28,6 +28,7 @@ import core
 import factory_asks as asks
 import factory_decisions as decisions
 import factory_mock
+import factory_steps
 import factory_store as store
 import factory_triage as triage
 import prioritize
@@ -430,6 +431,7 @@ def wireframe_input(item, cfg, data, backlog_path) -> dict:
         "notes": [note["text"] for note in notes],
         "profilePath": str(profile) if profile.is_file() else None,
         "goalsPath": str(goals) if goals.is_file() else None,
+        **factory_steps.told({}, item),
     }, **stages.previous_problem(item))
 
 
@@ -584,7 +586,7 @@ def _input(item, cfg, data, ctx) -> dict:
 
 def _spec(item, cfg, result_path, ctx) -> dict:
     text, schema = ((mock_prompt(), MOCK_SCHEMA) if mock_asked(item.get("factory"))
-                    else (stages.voiced("wireframe"), WIREFRAME_SCHEMA))
+                    else (stages.voiced("wireframe", store.steps_on(cfg)), WIREFRAME_SCHEMA))
     text = text.replace("{input}", str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "wireframe", text, jsonSchema=schema)
 

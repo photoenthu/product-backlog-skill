@@ -31,6 +31,7 @@ import factory_jobs as jobs  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_noticed as noticed  # noqa: E402
+import factory_steps as steps  # noqa: E402
 import factory_store as store  # noqa: E402
 import prioritize  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
@@ -1271,7 +1272,7 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
         for mark in (VOICE, "{input}"):
             self.assertNotIn(mark, spec["prompt"])
-        self.assertIs(spec["jsonSchema"], stages.GROOM_SCHEMA)
+        self.assertEqual(spec["jsonSchema"], steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG))
 
     def test_the_prompt_says_every_file_is_data_and_the_answer_is_committed(self):
         text = " ".join(stages.prompt("groom").split())
@@ -1348,7 +1349,7 @@ class GroomSchemaTest(unittest.TestCase):
         spec = h["spec"]({"id": "BL-001"}, cfg, result_path, {})
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
-        self.assertIs(spec["jsonSchema"], stages.GROOM_SCHEMA)
+        self.assertEqual(spec["jsonSchema"], steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG))
         self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
         self.assertNotIn("{input}", spec["prompt"])
         self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
@@ -2967,7 +2968,7 @@ class GroomTickTest(GroomTick):
                          ("ran", self.a, "ok"))
         spec = self.specs[0]
         self.assertEqual((spec["tools"], spec["noSkills"]), ("Read,Grep,Glob", True))
-        self.assertIs(spec["jsonSchema"], stages.GROOM_SCHEMA)
+        self.assertEqual(spec["jsonSchema"], steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG))
         self.assertEqual(spec["cwd"], str(self.root))
         self.assertEqual(self.inputs[0]["item"]["id"], self.a)
         self.assertEqual(self.inputs[0]["head"], self.base)
@@ -3372,7 +3373,7 @@ class InstructionTextsTest(unittest.TestCase):
                     common.append([])
                 elif line == VOICE:
                     common[-1].extend(stages.prompt("voice").rstrip("\n").split("\n"))
-                elif line != stages.NOTICED_MARK:       # the switch is off here
+                elif line not in (stages.NOTICED_MARK, stages.STEPS_MARK):  # both are off here
                     common[-1].append(line)
             parts = {mode: stages.instruction_parts(mode)[name]
                      for mode in store.INSTRUCTION_MODES}
@@ -3411,7 +3412,7 @@ class InstructionTextsTest(unittest.TestCase):
         others = [name for name in sorted(
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
-            if name not in FILLED and name != "noticed"
+            if name not in FILLED and name not in ("noticed", "your_steps")
             and not name.startswith("instructions_")]
         for name in ("groom", "triage", "build_agents/explorer", "build_agents/architect"):
             self.assertIn(name, others)
@@ -3420,10 +3421,11 @@ class InstructionTextsTest(unittest.TestCase):
                 with self.subTest(prompt=name, mode=mode):
                     self.assertNotIn(MARK, stages.prompt(name))
                     left = [line for line in stages.voiced(name).split("\n")
-                            if line != stages.NOTICED_MARK]
+                            if line not in (stages.NOTICED_MARK, stages.STEPS_MARK)]
                     self.assertEqual(stages.filled(name, mode), "\n".join(left))
                     if VOICE not in stages.prompt(name).split("\n"):
-                        self.assertEqual(stages.voiced(name), stages.prompt(name))
+                        self.assertEqual(stages.voiced(name), stages.prompt(name).replace(
+                            stages.STEPS_MARK + "\n", ""))
 
     def test_a_direct_and_a_full_build_are_told_the_same_about_an_edit(self):
         edit, notes = stages.instruction_parts("edit"), stages.instruction_parts("notes")

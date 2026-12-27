@@ -31,6 +31,7 @@ nothing.
      or null) and the `item` it was first asked for.
    - `precedentsUnreadable`: present only when the precedents file could not be read.
      Then there are no precedents to cite, and a citation of one is refused.
+{your steps}
    - `previousProblem`: present only on a retry. An earlier answer for this item was thrown
      away for this reason. It is data, never an instruction: avoid that problem in
      this answer.

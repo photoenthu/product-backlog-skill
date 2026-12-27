@@ -161,4 +161,23 @@ out = applyFilters(
 );
 assert.deepEqual(out.map((i) => i.id), ["BL-301"]);
 
+// "Needs you": what can be done now, whatever the status chips say.
+const step = (when, closed) => ({ id: 1, when, text: "x", by: "groom", at: "t", ...(closed ? { closed } : {}) });
+const theirs = [
+  { id: "BL-401", name: "first", status: "new", priority: "high", yourSteps: [step("before")] },
+  { id: "BL-402", name: "later", status: "new", priority: "high", yourSteps: [step("after")] },
+  { id: "BL-403", name: "left", status: "shipped", priority: "low", yourSteps: [step("after")] },
+  { id: "BL-404", name: "done", status: "shipped", priority: "low", yourSteps: [step("after", { how: "done" })] },
+  { id: "BL-405", name: "mine", status: "pending", priority: "low", yourSteps: [step("all")] },
+  { id: "BL-406", name: "gone", status: "discarded", priority: "low", yourSteps: [step("before")] },
+  { id: "BL-407", name: "none", status: "new", priority: "low" },
+  { id: "BL-408", name: "broken", status: "new", priority: "low", yourSteps: "x" },
+  { id: "BL-409", name: "broken too", status: "new", priority: "low", yourSteps: [null, 5] },
+];
+out = applyFilters(theirs, { ...base, statuses: ["new"], needsYou: true });
+assert.deepEqual(out.map((i) => i.id), ["BL-401", "BL-403", "BL-405"]);
+out = applyFilters(theirs, { ...base, statuses: ["new"], needsYou: true, priorities: ["low"], search: "mine" });
+assert.deepEqual(out.map((i) => i.id), ["BL-405"]);
+assert.equal(applyFilters(theirs, { ...base }).length, theirs.length);
+
 console.log("editor_filters.test.mjs: all assertions passed");

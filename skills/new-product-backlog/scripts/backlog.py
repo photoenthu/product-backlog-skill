@@ -7,9 +7,15 @@ Subcommands:
   init <path>
   add <path> --name N [--description D --status S --priority P
        --depends BL-001,BL-002 --dnbb YYYY-MM-DD --notes T
-       --artifact label=url (repeatable) --json]
+       --artifact label=url (repeatable) --before TEXT --after TEXT
+       --mine TEXT --json]
        (creates the file, and any missing parent dirs, if it doesn't exist)
   edit <path> <id> [same flags as add, plus --clear-dnbb; supports --json]
+  steps <path> [<id>] [--json]         (what only the operator can do, and can do now)
+  step <path> <id> --before TEXT | --after TEXT | --mine TEXT [--why T]
+  step <path> <id> --done N | --not-needed N [--note T]
+       (add a step only the operator can do: before the build, after merging, or
+       all of the item; or tick one off)
   discard <path> <id> [--notes T --json]
   rm <path> <id> [--force --json]
   get <path> <id>
@@ -72,7 +78,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.10"
+__version__ = "1.11"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -153,6 +159,71 @@ def _add_common_flags(sp, require_name):
     sp.add_argument("--json", action="store_true", help="print the item as JSON")
 
 
+STEP_FLAGS = (("before", "before"), ("after", "after"), ("mine", "all"))   # flag, a step's when
+
+
+def _steps_lines(listed: dict) -> list:
+    """`steps` for a person: what can be done now, by what it holds up. A
+    step's number is what `step --done` takes."""
+    if not listed["count"]:
+        return ["nothing only you can do right now"]
+    lines = []
+    for group in listed["groups"]:
+        lines.append(f"{group['title']}:")
+        for step in group["steps"]:
+            lines.append(f"  {_shown(step['item'])} step {step['id']}: {_shown(step['text'])}")
+            if step.get("why"):
+                lines.append(f"      why you: {_shown(step['why'])}")
+    return lines
+
+
+def _item_steps_lines(item: dict) -> list:
+    """`steps` for one item: every step it has, the closed ones too."""
+    import factory_steps
+    titles = {"before": "before the build", "after": "after merging", "all": "all of the item"}
+    lines = [f"{_shown(item['id'])}  {_shown(item['name'])}"]
+    for step in factory_steps.on_item(item):
+        closed = step.get("closed")
+        state = "to do" if closed is None else ("done" if closed["how"] == "done" else "not needed")
+        lines.append(f"  step {step['id']} ({titles[step['when']]}, {state}): "
+                     f"{_shown(step['text'])}")
+        if step.get("why"):
+            lines.append(f"      why you: {_shown(step['why'])}")
+        if closed and closed.get("note"):
+            lines.append(f"      note: {_shown(closed['note'])}")
+    return lines if len(lines) > 1 else lines + ["  no step is yours"]
+
+
+def _step(args, path: Path) -> int:
+    """The `step` command: add one of the operator's steps, or tick one off.
+    In a project no factory runs in it writes the backlog as `edit` does, with
+    no event and no commit."""
+    import factory_steps
+    import factory_store
+    now = factory_store.now_utc()
+    adds = next(((when, getattr(args, flag)) for flag, when in STEP_FLAGS
+                 if getattr(args, flag) is not None), None)
+    if adds is not None and args.note is not None:
+        raise core.BacklogError("--note goes with --done or --not-needed")
+    if adds is None and args.why is not None:
+        raise core.BacklogError("--why goes with --before, --after or --mine")
+    with core.write_lock(path):
+        if adds is not None:
+            result = factory_steps.add(path, args.id, adds[0], adds[1], args.why, now)
+        elif args.done is not None:
+            result = factory_steps.close(path, args.id, args.done, "done", args.note, now, "cli")
+        else:
+            result = factory_steps.close(path, args.id, args.not_needed, "not-needed", args.note,
+                                         now, "cli")
+    if factory_store.factory_dir(path).is_dir():
+        _settled(path, result, now)
+    if args.json:
+        print(json.dumps(core.get_item(core.load(path), args.id), indent=2))
+    else:
+        print(_shown(result["summary"]))
+    return 0
+
+
 def _daily_lines(status: dict) -> list:
     """One line per job that ran, was skipped or gave up today (UTC), from
     the state's daily record. Nothing for a job that has not run today."""
@@ -228,7 +299,8 @@ def _drawing_status(status: dict, path) -> list:
     """The `drawings:` lines of `factory status`: how many wait for the
     operator, and each item that waits for a drawing nobody will make, in
     the sentence the tab shows too. Then the `noticed:` line, how many open
-    items the factory proposed itself, when there are any."""
+    items the factory proposed itself, when there are any, and the `steps:`
+    line, how many things only the operator can do and can do now."""
     shown = status.get("drawings") or {}
     where = shlex.quote(str(path)) if path is not None else "<path>"
     lines = []
@@ -239,6 +311,10 @@ def _drawing_status(status: dict, path) -> list:
     said = (status.get("noticed") or {}).get("text")
     if said:
         lines.append("noticed: " + _shown(said))
+    count = (status.get("steps") or {}).get("count")
+    if count:
+        from factory_asks import step_count
+        lines.append(f"steps: {step_count(count)}; see: backlog.py steps {where}")
     return lines
 
 
@@ -920,6 +996,11 @@ def _factory(args, path: Path) -> int:
     if action == "set-stage":
         item = factory.set_stage(path, args.id, args.stage)
         print(f"{args.id}: {item['factory']['stage']}")
+        import factory_steps
+        if factory_steps.held(item):
+            from factory_asks import held_line
+            print(held_line(args.id, len(factory_steps.before(item)))
+                  + f" See: backlog.py steps {shlex.quote(str(path))} {args.id}")
         return 0
 
     if action == "leave":
@@ -1224,6 +1305,11 @@ def _editor_port() -> int:
     return factory_store.EDITOR_PORT
 
 
+STEP_HELP = {"before": "something only you can do before it is built: no factory build starts first",
+             "after": "something only you can do once it has shipped",
+             "mine": "all of the item is yours to do: the factory leaves it alone"}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backlog.py")
     p.add_argument("--version", action="version", version=f"new-product-backlog {__version__}")
@@ -1231,6 +1317,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("init"); sp.add_argument("path")
     sp = sub.add_parser("add"); sp.add_argument("path"); _add_common_flags(sp, True)
+    for flag, _ in STEP_FLAGS:
+        sp.add_argument(f"--{flag}", action="append", help=STEP_HELP[flag])
+    sp = sub.add_parser("steps", help="what only you can do, and can do now"); sp.add_argument("path")
+    sp.add_argument("id", nargs="?", help="every step of this item, the closed ones too")
+    sp.add_argument("--json", action="store_true", help="print them as JSON")
+    sp = sub.add_parser("step", help="add a step only you can do, or tick one off")
+    sp.add_argument("path"); sp.add_argument("id")
+    act = sp.add_mutually_exclusive_group(required=True)
+    for flag, _ in STEP_FLAGS:
+        act.add_argument(f"--{flag}", metavar="TEXT", help=STEP_HELP[flag])
+    act.add_argument("--done", type=int, metavar="N", help="step N is done")
+    act.add_argument("--not-needed", type=int, metavar="N",
+                     help="step N is not needed; for an item that is all yours: the factory can "
+                          "do it")
+    sp.add_argument("--why", help="why the factory cannot do it, with a new step")
+    sp.add_argument("--note", help="what you found, when you tick one off: the build reads it")
+    sp.add_argument("--json", action="store_true", help="print the item as JSON")
     sp = sub.add_parser("edit"); sp.add_argument("path"); sp.add_argument("id")
     _add_common_flags(sp, False); sp.add_argument("--clear-dnbb", action="store_true")
     sp = sub.add_parser("discard"); sp.add_argument("path"); sp.add_argument("id")
@@ -1440,7 +1543,31 @@ def main(argv: list[str]) -> int:
         if cmd == "next-id":
             print(core.next_id(core.load(path))); return 0
 
+        if cmd == "steps":
+            import factory_steps
+            data = core.load(path)
+            if args.id is None:
+                listed = factory_steps.listed(data)
+                print(json.dumps(listed, indent=2) if args.json
+                      else "\n".join(_steps_lines(listed)))
+            else:
+                item = core.get_item(data, args.id)
+                print(json.dumps(factory_steps.on_item(item), indent=2) if args.json
+                      else "\n".join(_item_steps_lines(item)))
+            return 0
+
+        if cmd == "step":
+            return _step(args, path)
+
         if cmd == "add":
+            wanted = [(when, text) for flag, when in STEP_FLAGS
+                      for text in getattr(args, flag) or []]
+            steps = None
+            if wanted:
+                import factory_steps
+                import factory_store
+                steps = factory_steps.new(wanted, args.status or core.DEFAULT_STATUS,
+                                          factory_store.now_utc())
             core.init(path)
             with core.write_lock(path):
                 data = core.load(path)
@@ -1450,7 +1577,7 @@ def main(argv: list[str]) -> int:
                     priority=args.priority or core.DEFAULT_PRIORITY,
                     dependencies=_parse_depends(args.depends),
                     do_not_build_before=args.dnbb, notes=args.notes or "",
-                    artifacts=_parse_artifacts(args.artifact),
+                    artifacts=_parse_artifacts(args.artifact), your_steps=steps,
                 )
                 core.save(path, data)
             print(json.dumps(item, indent=2) if args.json else item["id"]); return 0

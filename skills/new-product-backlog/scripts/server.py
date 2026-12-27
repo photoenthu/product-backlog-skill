@@ -16,6 +16,12 @@ Routes:
   DELETE /api/items/<id>?mode=discard|hard -> discard (default) or hard-delete
 
   Auto-prioritize (formats owned by prioritize.py):
+  POST   /api/step              -> what only the operator can do on an item: add a
+                                   step, or tick one off (body: {id, do: add,
+                                   when, text, why?} or {id, do: done |
+                                   not-needed, step, text, note?}; text is the
+                                   one shown, 409 when it is another by now);
+                                   {backlog, summary}
   GET    /api/prioritize            -> {goals: {text, path}, proposal, learnings}
   PUT    /api/prioritize/goals      -> write outcome-goals.md   (body: {text})
   POST   /api/prioritize/decide     -> apply decisions on the pending proposal
@@ -129,6 +135,7 @@ import factory_merge
 import factory_mock
 import factory_note
 import factory_stages
+import factory_steps
 import factory_store
 import factory_wireframe
 import prioritize
@@ -375,6 +382,33 @@ def note_args(body: dict) -> dict:
         if not (isinstance(body.get(key), str) and body[key]):
             raise core.BacklogError(f"{key} must be a non-empty string")
     return {key: body[key] for key in fields}
+
+
+STEP_FIELDS = {"add": ("id", "do", "when", "text", "why"),
+               "done": ("id", "do", "step", "text", "note"),
+               "not-needed": ("id", "do", "step", "text", "note")}
+
+
+def step_args(body: dict) -> dict:
+    """What POST /api/step asks for, from a request body, with every type
+    checked, so a bad body is refused before any lock."""
+    act = body.get("do")
+    if not (isinstance(act, str) and act in STEP_FIELDS):
+        raise core.BacklogError("do must be add, done or not-needed")
+    for key in body:
+        if key not in STEP_FIELDS[act]:
+            raise core.BacklogError(f"unknown field: {key}")
+    for key in ("id", "text") + (("when",) if act == "add" else ()):
+        if not (isinstance(body.get(key), str) and body[key]):
+            raise core.BacklogError(f"{key} must be a non-empty string")
+    for key in ("why", "note"):
+        if body.get(key) is not None and not isinstance(body[key], str):
+            raise core.BacklogError(f"{key} must be a string")
+    if act == "add":
+        factory_steps.checked(body["when"], body["text"], body.get("why"))
+    elif type(body.get("step")) is not int:
+        raise core.BacklogError("step must be a number")
+    return body
 
 
 def settle(backlog_path, args: dict, now) -> dict:
@@ -678,6 +712,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     return self._send_json(200, status)
                 except (core.BacklogError, OSError) as e:
                     return self._send_json(400, {"error": str(e)})
+            if route == "/api/step":
+                return self._post_step()
             if route == "/api/factory/review":
                 return self._post_factory_review()
             if route == "/api/factory/decide":
@@ -946,6 +982,29 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped
                 self._send_json(500, {"error": f"the note's action failed: {e!r}"})
+
+        def _post_step(self):
+            try:
+                args = step_args(self._read_body())         # before any lock
+                now = factory_store.now_utc()
+                with writing():
+                    if args["do"] == "add":
+                        result = factory_steps.add(path, args["id"], args["when"], args["text"],
+                                                   args.get("why"), now)
+                    else:
+                        result = factory_steps.close(path, args["id"], args["step"], args["do"],
+                                                     args.get("note"), now, "tab",
+                                                     text=args["text"])
+                    self._note(result["line"])
+                    data = core.load(path)
+                self._events(result)
+                self._send_json(200, {"backlog": data, "summary": result["summary"]})
+            except factory_intake.Changed as e:
+                self._send_json(409, {"error": str(e)})
+            except (core.BacklogError, OSError) as e:
+                self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the step was not saved: {e!r}"})
 
         def _post_factory_clear_door(self):
             try:

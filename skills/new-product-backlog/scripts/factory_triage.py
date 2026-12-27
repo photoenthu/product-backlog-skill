@@ -23,6 +23,7 @@ from pathlib import Path
 import core
 import factory_doors as doors
 import factory_stages as stages
+import factory_steps
 import factory_store as store
 
 SCORE_KEYS = core.TRIAGE_SCORE_KEYS
@@ -199,6 +200,7 @@ def triage_input(item, cfg, data, backlog_path) -> dict:
                   if groom else None),
         "profilePath": str(profile) if profile.is_file() else None,
         "door": item_door(item, cfg),
+        **factory_steps.told({}, item),
     }, **stages.previous_problem(item))
 
 
@@ -470,7 +472,7 @@ def triage_next(item, result, ctx) -> dict:
 
 
 def _triage_spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.prompt("triage").replace("{input}", str(Path(result_path).parent / "input.json"))
+    text = stages.voiced("triage", store.steps_on(cfg)).replace("{input}", str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "triage", text, jsonSchema=TRIAGE_SCHEMA)
 
 

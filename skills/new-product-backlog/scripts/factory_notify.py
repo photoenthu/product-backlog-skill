@@ -58,6 +58,7 @@ import factory_events as events
 import factory_mock
 import factory_note
 import factory_stages as stages
+import factory_steps
 import factory_store as store
 import factory_windows as windows
 
@@ -98,6 +99,7 @@ NETWORK = ("send", "edit")         # a forget with a text is an edit too
 # The alerts that, first seen in quiet hours, are marked as said when they
 # end (the digest names parked items, pull requests and standing faults); a
 # decision, a drawing and an operator hold are sent then.
+STEP_ITEMS_MAX = 3              # items with a step of the operator's, named in the digest
 MARKED_AFTER_QUIET = ("parked:", "commit:", "pr:", "merge:")
 
 
@@ -410,7 +412,8 @@ def settled_text(project, item: dict, decision: dict, detail) -> str:
 def status_like(data: dict, cfg: dict, state: dict, project="") -> dict:
     """What alerts and digest_text read, in the shape factory.status gives
     them: config, state, board (stage to entries), prs (factory_merge.pulls)
-    and decisions.mode, plus the project's folder name. Pure. Each board
+    decisions.mode and steps (factory_steps.listed), plus `waits`
+    (factory_steps.waits) and the project's folder name. Pure. Each board
     entry is built by factory.board_entry, as status() builds it."""
     from factory import board_entry          # here: factory.py imports this module
     import factory_merge as merge           # here: factory_merge imports this module
@@ -422,6 +425,7 @@ def status_like(data: dict, cfg: dict, state: dict, project="") -> dict:
         board.setdefault(obj["stage"], []).append(board_entry(item))
     return {"config": cfg, "state": state or {}, "board": board, "project": project,
             "prs": merge.pulls(data, cfg),
+            "steps": factory_steps.listed(data), "waits": factory_steps.waits(data),
             "decisions": {"mode": store.stage_mode(cfg, "questions")}}
 
 
@@ -619,7 +623,9 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
     (None: every page is there). Without its page a drawing keeps its own key
     and sentence, so one never said before is still said. "merge:<since>"
     while the merge step fails (state["mergeError"], since: when that kind of
-    fault began, factory_merge.note_failure). But for a pull request's and a
+    fault began, factory_merge.note_failure). "step:<item>:<id>" for each
+    item whose build waits only for the operator's steps (factory_steps.waits):
+    all of them in one message, their words at full detail only. But for these, a pull request's and a
     drawing's, the text is the state's sentence (_standing); minimal has
     short ones of its own, which repeat nothing of the files."""
     import factory_wireframe                # here: it imports factory_stages, as this does
@@ -672,6 +678,14 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
             found[key] = f"A check failed on the pull request of {_id(pull.get('id'))}."
         else:
             found[key] = f"A pull request is waiting on {_id(pull.get('id'))}."
+    for wait in like.get("waits") or []:
+        if not wait["now"]:
+            continue                # its questions or its drawing come first
+        said_so = asks.held_line(_id(wait["id"]), len(wait["steps"]))
+        lines = [said_so if minimal else _prefixed(project, said_so)]
+        if not minimal:
+            lines += [f"- {plain(text, core.STEP_TEXT_MAX)}" for text in wait["steps"]]
+        found[wait["key"]] = "\n".join(lines + [asks.STEPS["tick off"]])
     error = state.get("mergeError")
     if isinstance(error, dict) and isinstance(error.get("since"), str):
         key = f"merge:{error['since']}"
@@ -926,7 +940,8 @@ def digest_text(project, like: dict, found, detail) -> str:
     standing faults (_faults: the merge step, commits, a stage set aside,
     main behind), open decisions per item, items waiting for
     Continue, drawings that wait (in minimal their count, and nothing when
-    there is none), review cards, pull requests to merge or to push, each with how
+    there is none), review cards, the steps only the operator can do (their
+    count, and at full detail up to STEP_ITEMS_MAX of the items), pull requests to merge or to push, each with how
     many things there are to look at first when there are any (yours,
     _to_look_at; PR_LINES_MAX of them, the rest a count), parked items. The hold
     and the faults come first, so a cut never takes them. Then what was
@@ -939,7 +954,7 @@ def digest_text(project, like: dict, found, detail) -> str:
     instruction file", and nothing when there is none). Then each item the
     factory added to the backlog because a build or a review noticed it, and
     each of those a groom dropped again (in minimal the two counts, when there
-    are any). Then what was
+    are any), and each item found to be all the operator's. Then what was
     assumed or defaulted in place of asking.
     `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
     ending MORE when cut. Minimal: counts and fixed sentences only; an open
@@ -987,12 +1002,15 @@ def digest_text(project, like: dict, found, detail) -> str:
     left = [e for e in found if e.get("type") == "pr-left"]
     added = [e for e in found if e.get("type") == "noticed-added"]
     gone = [e for e in found if e.get("type") == "noticed-dropped"]
+    theirs = [e for e in found if e.get("type") == "yours"]
+    steps = like.get("steps") or {}
     if detail == "minimal":
         return "\n".join(["Daily digest."] + [short for short, _ in faults] + [
             "Needs you: " + ", ".join([
                 _plural(sum(n for _, n in open_items), "open decision"),
                 f"{len(waiting)} waiting for Continue",
                 *([_plural(len(drawings), "drawing") + " waiting"] if drawings else []),
+                *([asks.step_count(steps["count"])] if steps.get("count") else []),
                 _plural(len(review), "review card"), f"{len(parked)} parked",
                 _plural(1 if hold else 0, "operator hold"),
                 _plural(len(to["merge"]) - len(failed_check), "pull request") + " to merge",
@@ -1003,7 +1021,8 @@ def digest_text(project, like: dict, found, detail) -> str:
             + (f"{len(changed)} changed an instruction file, " if changed else "")
             + (f"{_plural(len(added), 'item')} added to the backlog by the factory, "
                if added else "")
-            + (f"{len(gone)} it had added dropped again, " if gone else "") +
+            + (f"{len(gone)} it had added dropped again, " if gone else "")
+            + (f"{_plural(len(theirs), 'item')} found to be yours to do, " if theirs else "") +
             f"{len(back)} sent back to build, {_plural(len(closed), 'pull request')} closed, "
             f"{len(left)} left with a pull request or branch.",
             f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
@@ -1020,6 +1039,12 @@ def digest_text(project, like: dict, found, detail) -> str:
     needs += [f"- {named(e)}: waiting for Continue." for e in waiting]
     needs += [f"- {named(e)}: a drawing is ready for you to look at." for e in drawings]
     needs += [f"- {named(e)}: a review card waits." for e in review]
+    if steps.get("count"):
+        ids = list(dict.fromkeys(_id(step["item"]) for group in steps["groups"]
+                                 for step in group["steps"]))
+        more = f" and {len(ids) - STEP_ITEMS_MAX} more" if len(ids) > STEP_ITEMS_MAX else ""
+        needs.append(f"- {asks.step_count(steps['count'])}: "
+                     f"{', '.join(ids[:STEP_ITEMS_MAX])}{more}.")
     for pull, kind in pulls[:PR_LINES_MAX]:
         count = _to_look_at(pull, kind)         # the number the alert says
         if kind == "merge":
@@ -1049,6 +1074,8 @@ def digest_text(project, like: dict, found, detail) -> str:
         why = f"It repeats {_id(e.get('duplicateOf'))}." if e.get("verdict") == "merge" \
             else "It was not worth doing."
         lines.append(f"- {_id(e.get('item'))} dropped: {plain(e.get('name'), NAME_MAX)}. {why}")
+    lines += [f"- {asks.STEPS['yours'].format(item=named(dict(e, id=e.get('item'))))}"
+              for e in theirs]
     for e in back:
         if e.get("type") == "pr-sent-back":
             lines.append(f"- {_id(e.get('item'))}: sent back to build by you.")
@@ -1239,7 +1266,7 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
                                             now=now, buttons=rows is not None)})
     like = status_like(data, cfg, state, project)
     current_alerts = alerts(like, notified["alerts"], has_page)
-    standing = {*current_alerts, *_drawings_there(like)}
+    standing = {*current_alerts, *_drawings_there(like), *(w["key"] for w in like["waits"])}
     if note_at is not None:
         standing.add(f"note:{note_at}")         # said once, also when switched off and on again
         if store.note_on(cfg):
@@ -1284,7 +1311,7 @@ def plan(data: dict, cfg: dict, state: dict, now, project="", key="", events=Non
 
 def _alert_item(name: str):
     parts = name.split(":")
-    return parts[1] if parts[0] in ("parked", "pr", "drawing") and len(parts) > 1 else None
+    return parts[1] if parts[0] in ("parked", "pr", "drawing", "step") and len(parts) > 1 else None
 
 
 # --------------------------------------------------------------- send step ----

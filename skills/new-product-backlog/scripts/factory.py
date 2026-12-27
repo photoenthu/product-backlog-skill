@@ -83,6 +83,7 @@ import factory_git
 import factory_intake as intake
 import factory_merge
 import factory_noticed
+import factory_steps
 import factory_governor as governor
 import factory_machine as machine
 import factory_notify as notify
@@ -114,7 +115,8 @@ RESERVE_REPROBE_MINUTES = 240   # while refused by the reserve, the meter is re-
 BUDGET_CHECKS = ("reserve", "share")
 
 HANDLER_KEYS = core.FACTORY_RECORD_KEYS     # factory keys a handler's next may set
-HANDLER_EDITS = ("name", "description", "dependencies", "notes", "status", "artifacts")
+HANDLER_EDITS = ("name", "description", "dependencies", "notes", "status", "artifacts",
+                 "your_steps")
 STAGE_KEYS = ("lastError", "parkedFrom", "parkedReason", "review")   # cleared on leaving a stage
 MAX_RESULT_BYTES = 256 * 1024   # a stage result, as a file or as compact JSON
 CODE_LIMIT_MIN = 30             # seconds: the shortest time limit a stage done by code may ask
@@ -799,6 +801,13 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         events.append(path, type_, now=now, **fields)
     if step["lines"]:
         _commit(path, step["lines"], state, now)
+    # Then, in code: an item that is all the operator's leaves the factory, and
+    # what a shipped item's review left to do goes onto the operator's list.
+    step = factory_steps.settle(path, cfg, now)
+    for type_, fields in step["events"]:
+        events.append(path, type_, now=now, **fields)
+    if step["lines"]:
+        _commit(path, step["lines"], state, now)
     _forget_commit_failure(path, state)
     stages, jobs = handlers
     _forget_not_now(path, state, stages)
@@ -1144,7 +1153,9 @@ def _next_item(path, cfg, now, stages, state=None, tried=None):
     the next is tried. The item whose failure waits for the probe
     (state["suspect"]) is skipped, and so is every item in `tried` (a set):
     each item looked at is added to it, so choosing again in the same tick
-    never asks an item's shortcut or spec twice."""
+    never asks an item's shortcut or spec twice. An item at build that waits
+    for a step of the operator's (factory_steps.held) is left out: this is the
+    one place that holds a build, whatever way the item came there."""
     if not stages:
         return None
     tried = set() if tried is None else tried
@@ -1154,7 +1165,8 @@ def _next_item(path, cfg, now, stages, state=None, tried=None):
              if item.get("factory") and item["id"] != waiting and item["id"] not in tried
              and item["factory"]["stage"] in stages
              and item["factory"]["stage"] not in SKIP_STAGES
-             and item.get("status") not in ("shipped", "discarded")]
+             and item.get("status") not in ("shipped", "discarded")
+             and not factory_steps.held(item)]
     # Furthest along first: an item near merge finishes before new work starts.
     ready.sort(key=lambda item: (-_stage_rank(item["factory"]["stage"]),
                                  core.PRIORITIES.index(item["priority"]),
@@ -2360,7 +2372,7 @@ def _read_answer(answer, stage, who="next"):
         if refused:
             raise _BadAnswer(f"{who} may not edit: " + ", ".join(refused))
         for key, value in edits.items():
-            wanted = list if key in ("dependencies", "artifacts") else str
+            wanted = list if key in ("dependencies", "artifacts", "your_steps") else str
             if not isinstance(value, wanted):
                 raise _BadAnswer(f"{who}'s edit of {key} must be a "
                                  + ("list" if wanted is list else "string"))
@@ -2982,6 +2994,8 @@ def board_entry(item: dict) -> dict:
         "parkedReason": state.get("parkedReason")}
     if factory_noticed.proposed(item):
         entry["factoryProposed"] = True
+    if factory_steps.held(item):
+        entry["held"] = True
     entry.update({k: state[k] for k in core.FACTORY_RECORD_KEYS
                   if k in state and k not in core.NOTICED_RECORD_KEYS})
     return entry
@@ -3069,6 +3083,9 @@ def status(backlog_path, now: datetime | None = None) -> dict:
     switched off, and the sentence on each of those (_drawings).
     `noticed` is {open, text}: how many open items the factory proposed
     itself, and that in words, None with none (asks.noticed_open).
+    `steps` is what only the operator can do and can do now, on every item of
+    the backlog, in the factory or not (factory_steps.listed). An entry at
+    build whose build waits for such a step carries `held`, true.
     `precedents` is every precedent, newest first, at most 500; when the
     file cannot be read it is [] and `precedentsError` says why.
     `telegram` is telegram_status: Telegram as this project sees it.
@@ -3200,6 +3217,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "drawings": _drawings(board, cfg),
         "noticed": {"open": factory_noticed.open_count(data),
                     "text": asks.noticed_open(data, cfg)},
+        "steps": factory_steps.listed(data),
         "note": factory_note.shown(path, cfg, data, state, now,
                                    not not_running(cfg, stopped, state, None)),
         "precedents": shown,

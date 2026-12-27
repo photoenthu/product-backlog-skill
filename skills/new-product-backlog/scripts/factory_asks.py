@@ -31,6 +31,7 @@ import shlex
 
 import core
 import factory_noticed
+import factory_steps
 import factory_store as store
 
 # ----------------------------------------------------------- the concerns ----
@@ -518,6 +519,25 @@ row)."""
 AFTER_NOTES = "Add {notes} to {files} (the text is in the detail)."
 """The line after merging for the notes a build left for the project's
 instruction files (build.docNotes)."""
+
+LEFT_NOTES = "Add {notes} from the build to {files}."
+LEFT_NOTES_WHY = "A build may not write that file here. The words are in the item: factory.build.docNotes."
+"""The same once the item has shipped, as a step of the operator's
+(left_to_do): the pull request with its detail is gone by then."""
+
+STEPS = {
+    "held": "{item} needs one thing from you before it can be built.",
+    "held, several": "{item} needs {n} things from you before it can be built.",
+    "tick off": "Tick it off in the Factory tab once it is done.",
+    "count": "1 thing only you can do",
+    "count, several": "{n} things only you can do",
+    "card, before": "It adds a step for you before the build: {text}",
+    "card, after": "It adds a step for you after merging: {text}",
+    "card, all": "It says all of this is yours to do, and the factory would leave it alone: {text}",
+    "yours": "{item} is yours to do: only you can do it, so the factory leaves it alone.",
+}
+"""What the factory says of the steps only the operator can do
+(factory_steps). A step's own words stand only where a sentence has {text}."""
 
 NOTICED = {
     "after": ("The factory noticed 1 other thing along the way. It goes onto the backlog, as far "
@@ -1060,19 +1080,41 @@ def _after(item, cfg, built, said) -> list:
     """What is left to do after merging: one line for the notes the build
     left for the project's instruction files, whatever the review wrote,
     one for what was noticed along the way (how much, never what), then the
-    review's lines."""
-    theirs = list(said.get("after", []))
+    item's own steps and the review's lines, one that says the same once."""
+    theirs = [step["text"] for step in factory_steps.open_steps(item) if step["when"] == "after"]
+    known = {factory_steps.text_key(line) for line in theirs}
+    theirs += [line for line in said.get("after", [])
+               if factory_steps.text_key(line) not in known]
     waiting = len(factory_noticed.pending(item)) if store.noticed_on(cfg) else 0
     if waiting:
         theirs.insert(0, NOTICED["after" if waiting == 1 else "after, several"].format(n=waiting))
-    notes = [note for note in _dicts(built.get("docNotes"))
-             if store.one_line(note.get("file")) and store.one_line(note.get("text"))
-             ][:core.DOC_NOTES_MAX]
+    notes = _doc_notes(built)
     if not notes:
         return theirs
     return [_fill(AFTER_NOTES, core.ASK_AFTER_MAX, "files",
                   lambda room: _listed(_files(notes), room),
                   notes=_count(len(notes), "note"))] + theirs
+
+
+def _doc_notes(built) -> list:
+    return [note for note in _dicts(built.get("docNotes"))
+            if store.one_line(note.get("file")) and store.one_line(note.get("text"))
+            ][:core.DOC_NOTES_MAX]
+
+
+def left_to_do(item) -> list:
+    """[(by, words, why or None)] of what a shipped item's build and review
+    left to do: the notes for the instruction files, then the review's lines.
+    factory_steps.settle makes steps of them. Never raises."""
+    obj = _obj(item)
+    notes, found = _doc_notes(_rec(obj, "build")), []
+    if notes:
+        found.append(("build", _fill(LEFT_NOTES, core.STEP_TEXT_MAX, "files",
+                                     lambda room: _listed(_files(notes), room),
+                                     notes=_count(len(notes), "note")), LEFT_NOTES_WHY))
+    reviewed = _rec(obj, "reviewed")
+    said = kept(reviewed["ask"], [])[0] or {} if "ask" in reviewed else {}
+    return found + [("review", line, None) for line in said.get("after", [])]
 
 
 def _detail(obj) -> dict:
@@ -1090,6 +1132,23 @@ def _detail(obj) -> dict:
             "leftOut": len(left) + len([up for up in ups if isinstance(up, str)]
                                        if isinstance(ups, list) else []),
             "noticed": len(factory_noticed.on_row({"factory": obj}))}
+
+
+def step_count(count) -> str:
+    """How many things only the operator can do, in words."""
+    return STEPS["count" if count == 1 else "count, several"].format(n=count)
+
+
+def held_line(item_id, count) -> str:
+    """That a build waits for `count` steps of the operator's."""
+    return STEPS["held" if count == 1 else "held, several"].format(item=item_id, n=count)
+
+
+def step_lines(steps) -> list:
+    """What a review card says of the steps an Accept would add
+    (factory_steps.kept's entries)."""
+    return [STEPS["card, " + step["when"]].format(text=step["text"]) for step in _dicts(steps)
+            if step.get("when") in core.STEP_WHEN and store.one_line(step.get("text"))]
 
 
 def pull_ask(item, cfg) -> dict:
@@ -1895,6 +1954,8 @@ def card(item, plan=None, stale=None, target=None):
         marks = _target_marks(marks, target)
     if refused is not None:
         notes.append(_said(CARD_NOTES[refused], marks))
+    if refused is None and verdict in ("stands", "revise"):
+        notes += step_lines(factory_steps.kept(_rec(groom, "pending").get("steps"), item)[0])
     can = refused is None and not plan.get("refusal")
     accept = CARDS[reason]["accept"] if reason else None
     # A rewrite alone is refused: the same button works without the changes.

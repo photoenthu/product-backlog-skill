@@ -611,9 +611,68 @@ class ServerCommitTest(_Served):
 
 STATUS_KEYS = ["alerts", "blackout", "board", "budget", "config", "counts", "daily", "days", "decisions",
                "drawings", "editorRegistered", "main", "mergeError", "notNow", "note", "noticed", "now", "precedents", "prs", "recent", "review",
-               "state", "stopped", "stoppedEverywhere", "telegram"]
+               "state", "steps", "stopped", "stoppedEverywhere", "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]
+
+
+class StepRouteTest(_Served):
+    """POST /api/step: the operator adds a step only they can do, or ticks one
+    off, in a project with a factory and in one without."""
+
+    def prepare(self):
+        self.committer = _NotingCommitter()
+        temporary_work_dir(self)            # whether a build started is asked there
+
+    def setUp(self):
+        super().setUp()
+        self.id = self.add(name="Log errors")
+        self.committer.lines.clear()
+
+    def post(self, **body):
+        return self.req("POST", "/api/step", dict({"id": self.id}, **body))
+
+    def test_add_and_tick_off(self):
+        status, body = self.post(do="add", when="before", text="Check the live site", why="It is live")
+        self.assertEqual((status, body.get("summary")),
+                         (200, f"Step 1 is added to {self.id}. The build of {self.id} waits for it."), body)
+        self.assertEqual(body["backlog"], core.load(self.path))
+        status, body = self.post(do="done", step=1, text="Check the live site", note="They arrive")
+        self.assertEqual((status, body.get("summary")), (200, f"Step 1 of {self.id} is done."), body)
+        [step] = core.get_item(core.load(self.path), self.id)["yourSteps"]
+        self.assertEqual((step["by"], step["closed"]["how"], step["closed"]["note"]),
+                         ("operator", "done", "They arrive"))
+        self.assertEqual(self.committer.lines, [f"{self.id}: step added", f"{self.id}: step closed"])
+
+    def test_a_step_that_changed_is_409_and_nothing_is_written(self):
+        self.post(do="add", when="after", text="Publish it")
+        before = self.path.read_bytes()
+        for over in ({"text": "Publish"}, {"step": 9}):
+            status, body = self.post(**dict({"do": "done", "step": 1, "text": "Publish it"}, **over))
+            self.assertEqual(status, 409, body)
+            self.assertIn("Look again", body["error"])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_a_bad_body_is_refused(self):
+        before = self.path.read_bytes()
+        for body in ({}, {"do": "remove"}, {"do": ["add"]}, {"do": "add", "when": "before"},
+                     {"do": "add", "when": "soon", "text": "x"}, {"do": "add", "text": "x"},
+                     {"do": "add", "when": "before", "text": "x" * 201},
+                     {"do": "add", "when": "before", "text": "x", "by": "groom"},
+                     {"do": "add", "when": "before", "text": "x", "why": 5},
+                     {"do": "done", "text": "x"}, {"do": "done", "step": True, "text": "x"},
+                     {"do": "done", "step": 1}, {"do": "done", "step": 1, "text": "x", "when": "all"},
+                     {"do": "add", "when": "before", "text": "x", "id": "BL-999"}):
+            with self.subTest(body=body):
+                status, got = self.post(**body)
+                self.assertEqual(status, 400, got)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.committer.lines, [])
+
+    def test_an_item_route_does_not_take_steps(self):
+        self.post(do="add", when="after", text="Publish it")
+        self.req("PATCH", f"/api/items/{self.id}", {"name": "n", "yourSteps": []})
+        self.assertEqual(len(core.get_item(core.load(self.path), self.id)["yourSteps"]), 1)
 
 
 class FactoryRoutesTest(_Served):

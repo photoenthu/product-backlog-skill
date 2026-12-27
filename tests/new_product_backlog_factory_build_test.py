@@ -2102,6 +2102,7 @@ class FullSpecTest(Project):
                                 self.ctx())
 
     def test_a_full_build_gets_the_tool_the_roles_the_switches_and_its_prompt(self):
+        self.cfg["stages"]["groom"]["yourSteps"] = "off"        # the kept copy is from before
         for complexity, model in (("moderate", "opus"), ("complex", "fable")):
             with self.subTest(complexity=complexity):
                 spec = self.spec(complexity)
@@ -2126,6 +2127,7 @@ class FullSpecTest(Project):
                 self.assertIsNone(factory_runner.env_problem(spec))
 
     def test_a_direct_build_gets_none_of_it(self):
+        self.cfg["stages"]["groom"]["yourSteps"] = "off"        # the kept copy is from before
         for complexity, cfg in (("simple", full(copy.deepcopy(self.cfg), "moderate", "complex")),
                                 ("moderate", self.cfg)):          # self.cfg: every level direct
             with self.subTest(complexity=complexity):
@@ -2158,7 +2160,7 @@ class FullSpecTest(Project):
                 with self.subTest(prompt=name, lines=lines):
                     spec = self.spec(complexity, cfg_of(lines))
                     self.assertEqual(spec["prompt"],
-                                     stages.filled(name, "edit")
+                                     stages.filled(name, "edit", steps=True)
                                      .replace(build.LINES_MARK, str(lines))
                                      .replace("{input}", spec["inputCopy"]))
                     text = " ".join(spec["prompt"].split())

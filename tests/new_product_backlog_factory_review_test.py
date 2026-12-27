@@ -797,6 +797,7 @@ class SpecTest(Project):
         self.assertEqual(self.spec()["model"], "fable")
 
     def test_in_notes_the_run_is_asked_what_the_kept_copy_asks(self):
+        self.cfg["stages"]["groom"]["yourSteps"] = "off"        # the kept copy is from before
         spec = self.spec()
         wanted = KEPT_PROMPT.read_text(encoding="utf-8")
         self.assertEqual(spec["prompt"],
@@ -817,7 +818,8 @@ class SpecTest(Project):
                          {k: v for k, v in notes.items()
                           if k not in ("prompt", "cwd", "inputCopy")})
         self.assertEqual(spec["prompt"],
-                         stages.filled("review", "edit").replace("{input}", spec["inputCopy"])
+                         stages.filled("review", "edit", steps=True)
+                         .replace("{input}", spec["inputCopy"])
                          .replace("{diff}", str(Path(spec["cwd"]) / ".factory" / "diff.patch")))
         self.assertIn("`notPlain`", spec["prompt"])
         for mark in (stages.INSTRUCTIONS_MARK, stages.VOICE_MARK, "{input}", "{diff}"):

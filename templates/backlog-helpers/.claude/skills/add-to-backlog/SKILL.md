@@ -141,6 +141,13 @@ Map the answer onto the schema in Step 6:
   - **Never** invent a false-precision date and drop the relative rule — the `--depends` link plus the note are what actually protect the gate; `--dnbb` is only a reminder.
   - Leave `--dnbb` **unset on the first phase** unless it has its own independent calendar reason.
 
+**Something only the operator can do.** From what they said, work out whether the item needs something no build can do: a sign-in, a secret, a live system, a payment, a device, a person outside the repository. If it clearly needs nothing of the kind, do not ask. Otherwise ask in one question whether there is anything only they can do, and whether it must happen first. Map the answer onto `add` in Step 6, each flag repeatable, one plain sentence that says what to do and where:
+- **it must happen before the item is built** → `--before "<what>"`. A factory build waits until they tick it off.
+- **it is left once the item has shipped** → `--after "<what>"`.
+- **the whole item is theirs, and nothing in the repository changes** → `--mine "<what>"`. The factory leaves it alone.
+
+Never write a password, a key or a token there: the backlog file is committed. A choice they still have to make is no such step, and neither is looking at the finished change. For an item that exists already, use `step "$BACKLOG" <ID> --before|--after|--mine "<what>"`.
+
 ### Step 6 — Write the item(s) through the CLI
 
 Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit the JSON). The CLI owns id allocation, timestamps, validation, and the atomic write — you only supply the fields. Priority / dependencies / build-gate are **real fields**, so put each where it belongs rather than stuffing them into notes. `notes` holds only free-text that has no field of its own (an event-based build trigger, the uniqueness-boundary from Step 3B, a supersede line, the relative soak rule).
@@ -151,6 +158,7 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
     --name "<title>" --description "<2-3 line description>" \
     --status pending --priority <critical|high|medium|low> \
     [--depends <ID>[,<ID>]] [--dnbb YYYY-MM-DD] \
+    [--before "<only the operator can, first>"] [--after "<... once it has shipped>"] \
     [--notes "<event-based timing and/or uniqueness-boundary note>"])"
   ```
   `add` prints (and here captures) the new id; it also self-initializes the file/dir if the backlog doesn't exist yet.
@@ -217,7 +225,7 @@ One-line summary: the new id(s) (or the updated/superseded id), the priority, an
 | 2 | Scope: one atomic item or phased split? | Split on risk-boundary / independently-valuable parts / soak between parts; keep tight v1, push rest to v2+; surface the split in ONE message for a yes |
 | 3 | Dedup / adjacency scan via CLI `list`/`find` (all statuses), per item | Surface matches (id + status + relation); resolve expand-vs-split-vs-duplicate |
 | 4 | Priority | `AskUserQuestion` selector: Critical / High / Medium / Low → `--priority`; ask once for a split set |
-| 5 | Build timing | now / date (`--dnbb`) / event (notes) / depends-on (`--depends`); later phase → `--depends` earlier + `--dnbb` soak estimate |
+| 5 | Build timing | now / date (`--dnbb`) / event (notes) / depends-on (`--depends`); later phase → `--depends` earlier + `--dnbb` soak estimate; what only the operator can do (`--before` / `--after` / `--mine`) |
 | 6 | Write item(s) | `new-product-backlog` CLI (`add`/`edit`/`discard`); split → create in dependency order, feed each id into the next `--depends` |
 | 7 | Commit (+ push per profile) | Stage the backlog file by explicit path; one commit naming all ids |
 | 8 | Report | One line: id(s), priority, timing/wiring, commit |
