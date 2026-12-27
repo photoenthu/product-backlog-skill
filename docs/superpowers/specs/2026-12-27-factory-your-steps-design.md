@@ -5,7 +5,7 @@ setting in Admin, check the live site, change a DNS record. The backlog shows su
 factory waits for the ones that come first, and the ones left after merging stay on a list until
 they are ticked off. Each has a button that copies a prompt: Claude Code then does what it
 can of the step and walks the operator through the rest. The maintainer agreed to the first three parts and asked for the button on
-2026-12-27; this design waits for their approval. Release **0.26.0**.
+2026-12-27; they approved this design the same day. Release **0.26.0**.
 
 ## Why
 
@@ -255,3 +255,43 @@ hand read the steps like any other text of the item, but do not stop for them.
 - **The switch:** with `off` every prompt is that of 0.25.0.
 - **Isolation:** one walk from a groom that finds one step before and one after, through the wait,
   the tick with a note that reaches the build, and the merge, to "Shipped, 1 step left for you".
+
+## Settled while planning
+
+Every point the design left open, or that the code decided otherwise, with its why. These win over
+the text above. The plan is `docs/superpowers/plans/2026-12-27-factory-your-steps.md`.
+
+1. **An item that waits for a step waits at `build`, not at `decide`** (section 3 said `decide`).
+   Triage, questions and drawing send it there as ever, and the tick does not start its build.
+   What the operator sees is the same: they hear everything at once, and the build starts when the
+   last step is closed. Why: seven ways lead to `build`, and each would have had to stop, mark the
+   item as ready and find it again later. The tick chooses items in one place.
+2. **So `factory_wireframe.target` stays as it is, and `factory set-stage <id> build` is allowed.**
+   It says that the build waits for the step. A refusal would have made the operator come back a
+   second time.
+3. **Such an item counts neither as waiting nor as in flight.** It holds no place at all.
+4. **An `all` takes the item out at the next tick,** in a step of the tick right after the noticed
+   work, whoever wrote it. That is one place for the groom, Accept, the drawer and the command line.
+   An item whose build has started is left where it is.
+5. **`before` and `all` are refused once a build has started,** by the test that already guards a
+   changed answer (`factory_build.started`), and on a shipped item. `after` can be added at any time
+   but on a discarded item.
+6. **The operator finishes an `all` by marking the item shipped, and "done" is refused for it** with
+   that sentence. Otherwise an item could be open with nothing left to do on it.
+7. **A step is closed by its number and its text.** The page sends both. If the text is another one,
+   nothing is closed and the page says to look again.
+8. **A groom's steps are used with `stands` and `revise` only.** The other verdicts end the item or
+   replace it.
+9. **When the operator accepts a split, every part gets the open steps. In a merge they go to the
+   item it merges into,** a `before` as an `after` when that one's build has started. Nothing is lost,
+   and one press closes a copy that is not needed.
+10. **An item with a step of the operator's own is never dropped by a groom without a card.** They
+    have shown that they want it.
+11. **A review's line becomes a step only while there is room.** With ten steps on an item the rest
+    is not added. The closed ones count too.
+12. **"Needs you" shows what can be done now:** an open `before` or `all`, and an `after` once the
+    item has shipped. It ignores the status chips, because shipped items are hidden by default.
+13. **The steps a run is told of are in its input only when the item has some.** So an item without
+    steps gives every run the input it had in 0.25.0.
+14. **The commands work on a file no factory has touched,** and write events only where a factory
+    folder exists.
