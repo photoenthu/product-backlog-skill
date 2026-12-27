@@ -138,7 +138,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.10`, which comes after
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.11`; `1.10` came after
 `1.9`), separate from the plugin version. Bump it when a subcommand or flag is added;
 `SKILL.md`, `README.md` and `test_version_flag` all quote it.
 
@@ -206,7 +206,10 @@ planning" and "Settled while building" sections override its earlier text). It t
 of the umbrella spec's auditor and is the last part of sub-project 6. 0.25.0 puts what a build
 or a review notices and does not fix onto the backlog (spec:
 `docs/superpowers/specs/2026-12-26-factory-noticed-work-design.md`, whose "Settled while
-planning" and "Settled while building" sections override its earlier text).
+planning" and "Settled while building" sections override its earlier text). 0.26.0 gives an item
+the steps only the operator can do, and no build starts before the ones that come first (spec:
+`docs/superpowers/specs/2026-12-27-factory-your-steps-design.md`, whose "Settled while planning"
+and "Settled while building" sections override its earlier text).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -506,7 +509,8 @@ planning" and "Settled while building" sections override its earlier text).
   or a reviewed record's `screens`, `offDrawing` or `undrawn` to 11
   (`WIREFRAME_SCHEMA_VERSION`), a drawing's `mock` to 12 (`MOCK_SCHEMA_VERSION`; not a
   record key of its own), and `noticed` (`core.NOTICED_RECORD_KEYS`, a tuple of its own) or an
-  item's `origin` (no key of the factory object at all) to 13 (`NOTICED_SCHEMA_VERSION`), so an
+  item's `origin` (no key of the factory object at all) to 13 (`NOTICED_SCHEMA_VERSION`), and an
+  item's `yourSteps` (likewise no key of the factory object) to 14 (`STEPS_SCHEMA_VERSION`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -2361,6 +2365,53 @@ planning" and "Settled while building" sections override its earlier text).
   lines on the real Telegram service. Stated limits: what is passed over for a limit is not tried
   again; an item that never ships brings nothing; code checks an entry's shape and files, never
   whether it is true.
+
+### Your steps (what only the operator can do)
+
+- **Where things live.** `factory_steps.py` holds what an item says (`open_steps`, `due`, `holds`,
+  `held`), what is kept of a groom (`kept`), the operator's acts (`add`, `close`), the tick's step
+  (`settle`) and the list (`listed`, `waits`). It imports `core` and `factory_store` only at load.
+  The words are `factory_asks.STEPS`, the prompt text `factory_prompts/your_steps.md` (at the lines
+  `{your steps}`), the page's half `stepsView` and `stepPrompt`, the route `POST /api/step`, the
+  commands `step` and `steps`.
+- **`yourSteps` is a key of the item, not of its factory record.** So it works for an item no
+  factory has seen, and it outlives a leave and a re-groom. A step is closed, never deleted: that is
+  how code knows not to add the same one again. Its number is never used again on that item.
+- **Two places hold a build: `_next_item` leaves out an item that is `held`, and `_begin` asks again
+  after the prepare,** which takes minutes in which a step can be added. Once the work folder is there
+  `add` refuses a `before`, so nothing slips in later. An open `all` holds too. Every way to `build`
+  stays as it was (`factory_wireframe.target`, `set-stage`, an approved drawing), and the item waits
+  at `build`. Never add a lock on the ways there. A list nobody can read holds too.
+- **A held item takes no place** (`intake._counted`): a check on a live site can take weeks.
+- **Only the operator closes a step,** on the page or the command line. No run, no deadline, no
+  Telegram button, and no field of a result. The page sends the step's number and its words, and
+  other words are a 409.
+- **`settle` is a step of the tick,** right after the noticed work. An `all` takes its item out
+  unless a build of it has started, with the switch off too. The review's lines under "After
+  merging" of every shipped row at `done` become steps, once: by their words (`text_key`), and only
+  while there is room for ten.
+- **A groom's bad entry never costs the run** (`kept`), and its schema part (`SCHEMA`) holds no limit
+  (see "The ask" for what the CLI does with one). With `stages.groom.yourSteps` `off` the schema is
+  the module's own object and every prompt is that of 0.25.0. A run's input holds `yourSteps` only
+  when the item has some; the groom's leaves out those that wait on its own last card, because its
+  record replaces them (`given(waiting=False)`).
+- **Nothing drops a step in silence.** Accept without the changes adds the steps where the changes are
+  refused; a merge with one that does not fit is refused (`carried`); a full row counts them in
+  `stepsDropped`.
+- **A step's words go to the backlog file, the page, the command line, the runs, and Telegram at the
+  detail `full` only.** Never into an event or a commit line. The pull request lists those for after
+  merging, never one for before the build or a note.
+- **`stepPrompt` is pasted into a session that can do much more than a factory run,** and a model may
+  have written the step. So each text is one quoted line with no quotation mark, line break or unseen
+  character, and the prompt calls the texts notes. Keep it equal to the spec's, word for word: a
+  node test compares them.
+- **What is measured and what is not.** Seen in headless Chrome on a temporary project, at 1280 and
+  400 pixels: the marks, the filter, the drawer, the Factory list, a refused clipboard, a step that
+  changed meanwhile, a typed note kept over a refresh, a hostile text shown as text. A walk of the
+  isolation test goes from a groom that finds two steps to a shipped item with two left, with fake
+  runs. Not measured: a real groom naming steps, a real session started from the prompt, and the
+  message on the real Telegram service. Stated limits: a step a run misses is not shown, one too many
+  holds the item until it is closed, and nothing checks that a step was done.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

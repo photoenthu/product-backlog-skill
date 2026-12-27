@@ -290,8 +290,47 @@ the text above. The plan is `docs/superpowers/plans/2026-12-27-factory-your-step
 11. **A review's line becomes a step only while there is room.** With ten steps on an item the rest
     is not added. The closed ones count too.
 12. **"Needs you" shows what can be done now:** an open `before` or `all`, and an `after` once the
-    item has shipped. It ignores the status chips, because shipped items are hidden by default.
+    item has shipped. It ignores the status chips, because a chip for the open items would hide
+    what is left on shipped ones.
 13. **The steps a run is told of are in its input only when the item has some.** So an item without
     steps gives every run the input it had in 0.25.0.
 14. **The commands work on a file no factory has touched,** and write events only where a factory
     folder exists.
+
+## Settled while building
+
+What the tests, the walk, the page in a browser and two independent reviews changed. These win over
+everything above.
+
+15. **A held build is asked for twice: when the tick chooses, and once more after the build was
+    prepared.** Preparing takes minutes, and a step added in them was accepted ("the build waits for
+    it") while the build started anyway. Such a tick ends with nothing run and no attempt counted.
+    Once the work folder is there, a `before` is refused, so nothing can slip in after that.
+16. **An open `all` holds a build too.** An item whose build had started stays in the factory (point
+    4), and a send-back would have built it again.
+17. **A second groom is not told of the steps that wait on the first one's card.** Its record takes
+    the place of the first, so a groom that named "only what is not there yet" lost them.
+18. **Accept without the suggested changes leaves the steps out, but not where the changes are
+    refused** because the item's text changed since. That button is then the only way to accept, and a
+    step replaces none of the operator's words. The card lists the step in both cases.
+19. **A card whose groom says all of the item is the operator's** says on Accept "becomes yours to
+    do", and not that it goes on to be built.
+20. **In a merge, a step both items have comes before the build when either says so, and a merge
+    with a step that does not fit is refused.** Whether the target's build started is read from its
+    work folder too, not from its record alone.
+21. **A row too full for a groom's waiting steps loses first the groom's own two sentences, then the
+    steps** (counted in the event), never the run.
+22. **A stage that was set aside is forgotten when its only item waits for a step.** Otherwise "could
+    not reach the remote" stood for weeks beside a build nobody was trying.
+23. **Telegram says a wait once for the item, not once for each step.** The message lists them all; a
+    new one later is a new message, and closing one is none.
+24. **"Open" in "Your steps" clears the filters when one hides the item,** and a second Enter in a
+    note sends nothing while the first is on its way.
+25. **The prompt drops every character nobody can see,** the ones Unicode calls ignorable included,
+    and every kind of double quotation mark. A step could otherwise carry a hidden text into a session
+    that can do much.
+26. **A shipped item that was all the operator's says "Done: the item has shipped",** in the drawer
+    and on the command line.
+
+Not measured: a real groom that looks for steps, a real session started from the prompt, and the
+message on the real Telegram service.

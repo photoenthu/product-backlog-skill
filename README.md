@@ -181,6 +181,7 @@ Every item in `items` is an object with all fields present (required fields carr
 | `notes` | string | Freeform: discard reason, deferral rationale, blockers. May be empty. |
 | `createdAt` | string | ISO-8601 with an ET offset. Set once on `add`. |
 | `updatedAt` | string | ISO-8601 with an ET offset. Touched on every mutation. |
+| `yourSteps` | object[] | Only there when the item has some: what only you can do for it. See [Your steps](#your-steps). |
 
 The full JSON Schema (draft 2020-12) lives at `skills/new-product-backlog/schema/product-backlog.schema.json`.
 
@@ -229,9 +230,10 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.10`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.11`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
-- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|note|telegram|doctor|launchd`** (CLI 1.10) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|note|telegram|doctor|launchd`** (CLI 1.11) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`step` and `steps`** (CLI 1.11) write down and list what only you can do for an item, and `add` takes `--before`, `--after` and `--mine` for the same. See [Your steps](#your-steps). They work without a factory.
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
 
@@ -268,7 +270,7 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.25.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), and since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250).
+**What 0.26.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. What only you can do for an item is on a list of [your steps](#your-steps), no build starts before the ones that come first, and each has a button that copies a prompt to walk you through it. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250), and since 0.25.0 under [What is new in 0.26.0](#what-is-new-in-0260).
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, the weekly note, or one item's groom, triage, questions, screen, drawing, build or review. Verification and the pull request are code, not runs.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
@@ -585,6 +587,34 @@ Triage must be switched on too (`report` or `on`), because it says which items m
 - No drawing has been made by a real run yet. What one costs, how good it is and how often a run fails are not measured.
 - No mock page has been made by a real run yet. What one costs, how good it looks and how often one is refused are not measured. Its messages have not been seen on the real Telegram service.
 
+### Your steps
+
+An item can need something from you that is no question and no pull request: publish a setting in an admin page, check something on the live site, change a DNS record. Such a step is written on the item, and there are three kinds:
+
+| Kind | What the factory does |
+|---|---|
+| Before it is built | An item it has not taken yet is not selected. One that it works on already goes on through every question, and then its build waits until you say the step is done. Meanwhile the item takes no place from the others. |
+| After merging | Nothing waits for it. Once the item has shipped, it is on your list until you tick it off. |
+| All of it is yours | The factory leaves the item alone. When you have done it, set the item's status to `shipped`. |
+
+**Where they come from.** You write one down in the item's drawer in the Backlog tab, on the command line, or when you add an item. The groom finds them when it reads an item with the code beside it: at most three before the build and three after, or that all of the item is yours. When an item ships, what its review left to do under "After merging" becomes steps too, for the items that shipped before this release as well. An item holds at most ten, the closed ones included.
+
+**What you see.** In the Backlog tab a mark beside the item's name ("Needs you first", "Yours to do", "1 step after merging", "Shipped, 1 step left for you"), and a filter **Needs you** that shows the items with a step you can take now, the shipped ones too. In the Factory tab, under "Needs you", the list **Your steps**. On Telegram one message when a build starts to wait for you, and the count in the daily digest. A step's words are sent there only at the detail `full`.
+
+**Guide me** copies a prompt. Paste it into a Claude Code session opened in the project: Claude reads the item, does every part of the step it can do itself, asks for your yes before it changes a live system, and takes you one action at a time through the parts it cannot do. It never asks you to paste a password, and it closes the step only when you say so.
+
+**Done** and **Not needed** close a step, each with room for a note. The note goes with the item: the build and the review read what you found. Only you close a step: no run, no deadline and no button on Telegram does. The factory does not check that a step was done, it takes your word.
+
+```bash
+python3 "$B" steps "$F"                                  # what you can do now, in every item
+python3 "$B" step "$F" BL-042 --before "Check on the live site that errors reach the monitoring"
+python3 "$B" step "$F" BL-042 --done 1 --note "They do, under the name app-error"
+python3 "$B" step "$F" BL-005 --mine "Point the domain at the app, at the registrar"
+python3 "$B" step "$F" BL-005 --not-needed 1             # the factory can do this one after all
+```
+
+`stages.groom.yourSteps` is `on` unless you set it to `off`: then no run looks for steps and none are added from a review. The ones that are there still hold, because your own word is not a setting. A step is saved in the backlog file, which is committed, so write no password in one.
+
 ### The weekly note
 
 Once a week the factory can tell you what keeps going wrong in its work, and what could be changed so that it stops. It only tells: nothing changes because of a note until you press a button.
@@ -861,6 +891,7 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - Whether an instruction line is a plain fact is a model's judgement, and nothing checks that the line is true.
 - Whether something a run noticed is real is a model's judgement. Code checks only its shape, that its files exist and that no open or discarded item has the same name: the same trouble in other words becomes a second item, which the groom is there to find. At most `perItem` items come from one shipped item, and what is passed over for a limit is not tried again: it stays in the item's detail.
 - What was noticed in an item that never ships is not added.
+- Whether an item needs a step of yours is a model's judgement too. One it misses is not shown, and one too many holds the item until you press "Not needed". The groom and the review can name one step in different words, and both are then listed.
 - A run is told to keep what it noticed out of the texts that go into the pull request. Nothing checks that it does.
 - A build that continues after a send-back starts from its own last commit, so it loads its own earlier, unreviewed instruction edit.
 - The bounds on an instruction edit are on the diff: a build can replace 20 lines with 20 others inside the bound.
@@ -872,6 +903,19 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - An instruction edit in a folder whose name is not a plain line cannot be named in `notPlain`; the review can still call the change unfinished or ask for a person.
 - Not yet measured for instruction edits: a build the tick started that makes one, the review of one, the pull request's two sections on GitHub, the digest's line on Telegram (and whether Telegram makes the bare word `CLAUDE.md` a link: `.md` is a top-level domain, and link previews are off), how often a build edits a file when it should and when it should not, how good the review's judgement of "plain" is (no fixture of bad lines has been run against a real review), and how often two items in flight conflict on one instruction file.
 - No build of real size has run yet: its cost, its length and how often it stops as `blocked` are unmeasured, and so are `gh` and `git push` from the launchd job itself (the hand trial ticked from a terminal), `gh`'s error texts, and a repository with checks or a workflow file.
+
+### What is new in 0.26.0
+
+- **What only you can do is on the item now.** A step before the build, a step after merging, or an item that is all yours. The Backlog tab marks them, the Factory tab lists what you can do now, and no build starts while a step that comes first is open. [Your steps](#your-steps) has the whole of it.
+- **Guide me.** Each step has a button that copies a prompt for a Claude Code session. Claude does what it can of the step and walks you through the rest.
+- **It is on where the groom is on.** `stages.groom.yourSteps` is `on`, also in a project whose settings were written before. Set it to `off` for the prompts of 0.25.0.
+- **The first look finds old items.** What the reviews of items that have shipped already left to do is added as steps at the first tick. Some of it may be done: press "Not needed".
+- **The command line.** `step` and `steps` are new, and `add` takes `--before`, `--after` and `--mine`, so the CLI is 1.11.
+- **The skill `add-to-backlog`** asks what only you can do when an item is written down. `/backlog-setup` brings it into a project.
+- **What did not change.** A build, a question, a drawing or a merge of an item without steps. With the switch off, every prompt.
+- **Upgrade every copy of the plugin together, and restart every running editor.** The first step writes the backlog file with `schemaVersion` 14, which an older copy refuses. A `docs/backlog/factory/config.json` that holds `stages.groom.yourSteps` is invalid to an older copy, and this release writes that key the first time it saves the settings.
+- **What was measured, and what was not.** Tried from end to end with stand-in runs: a groom that finds a step before and a step after, a build that waits, the step ticked off with a note that the build and the review then read, a merge on GitHub, and what is left on the list. Seen in a real browser (Chrome only) on a sample project, wide and narrow. Not measured: a real groom looking for steps, so how often it misses one or names one too many; a real session started from the prompt; and the new message on the real Telegram service.
+- The launchers and the launchd jobs are unchanged: nothing needs installing again. Start the Telegram reader again, so that it runs the new copy (it also does that by itself within 12 hours).
 
 ### What is new in 0.25.0
 
@@ -1220,6 +1264,7 @@ product-backlog-skill/
 │       │   ├── factory_notify.py         # what is sent to Telegram: texts, quiet hours, the digest
 │       │   ├── factory_build.py          # the build stage: settings, protected paths, checks on the branch
 │       │   ├── factory_noticed.py        # what a build or a review noticed: the checks, and adding it to the backlog
+│       │   ├── factory_steps.py          # the steps only the operator can do: the checks, the acts, what waits
 │       │   ├── factory_verify.py         # the verify stage: the commands, two passes
 │       │   ├── factory_review.py         # the review stage and its diff file
 │       │   ├── factory_merge.py          # pull requests: the gates, the text, the merge step, local main
@@ -1227,7 +1272,7 @@ product-backlog-skill/
 │       │   ├── factory_exec.py           # commands in the sandbox, the sandbox profile
 │       │   ├── factory_git.py            # every git and gh call
 │       │   ├── factory_hooks/            # no_push.py: the build's push hook
-│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, note.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md, noticed.md
+│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, note.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md, noticed.md, your_steps.md
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/

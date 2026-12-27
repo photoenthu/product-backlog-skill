@@ -594,6 +594,9 @@ authority; each line names where.
   of an item the factory proposed itself, whose text nobody has changed and on which no item
   depends, is carried out by the groom in mode `on` without a card. See
   `docs/superpowers/specs/2026-12-26-factory-noticed-work-design.md`.
+- **The groom also names what only the operator can do (2026-12-27, 0.26.0).** An item with such a
+  step before its build is not selected, and one at build waits there and takes no place. See
+  `docs/superpowers/specs/2026-12-27-factory-your-steps-design.md`.
 - **Split and merge by one click (2026-12-23, 0.17.1).** The maintainer decided that one
   Accept carries out a groom's `split` or `merge`, in every groom mode; decision 9's "carried
   out by hand" no longer holds, and nothing is split or merged without that click, because a
