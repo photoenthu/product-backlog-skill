@@ -3,8 +3,8 @@
 An item can need something from the operator that is no question and no pull request: publish a
 setting in Admin, check the live site, change a DNS record. The backlog shows such steps, the
 factory waits for the ones that come first, and the ones left after merging stay on a list until
-they are ticked off. Each has a button that copies a prompt, and Claude Code then walks the
-operator through it. The maintainer agreed to the first three parts and asked for the button on
+they are ticked off. Each has a button that copies a prompt: Claude Code then does what it
+can of the step and walks the operator through the rest. The maintainer agreed to the first three parts and asked for the button on
 2026-12-27; this design waits for their approval. Release **0.26.0**.
 
 ## Why
@@ -147,7 +147,8 @@ the item has shipped.
 
 The prompt, for a step before a build:
 
-> Help me do a step that only I can do, for backlog item BL-042 in this project. Walk me through it.
+> Help me finish a step the backlog factory could not do by itself, for backlog item BL-042 in this
+> project. Do everything you can yourself, and ask me only for what you cannot do.
 >
 > The step: "Check on the live site that errors reach your monitoring"
 > Why it is mine: "It needs access to the live site"
@@ -157,21 +158,27 @@ The prompt, for a step before a build:
 >
 > 1. Read BL-042 with the new-product-backlog skill, then this project's CLAUDE.md and the code the
 >    step is about. Check that the step is still needed. If it is not, tell me why and stop.
-> 2. Tell me in plain words what we will do, how many steps it takes, what I need at hand, and what
->    could go wrong.
-> 3. Take me through it one step at a time. Say exactly where to click or what to run, and what I
->    should see. Wait for my answer before the next one. If I see something else, help me sort it
->    out first.
-> 4. Do yourself what only reads. Before anything that changes a live system, costs money or cannot
->    be undone, say what it does and wait for my yes.
+> 2. Tell me in plain words what has to be done, which parts you will do and which need me, and what
+>    could go wrong. Before you give a part to me, check whether you can do it: with the project's
+>    own tools and commands, the command line tools I am signed in to, or a browser you can use.
+> 3. Do your parts, and tell me what you did and what you saw. Before anything that changes a live
+>    system, costs money or cannot be undone, say what it does and wait for my yes. Then do it
+>    yourself; do not hand it to me.
+> 4. For a part you cannot do, say why in one sentence, and take me through it one action at a time:
+>    exactly where to click or what to run, and what I should see. Wait for my answer. If I see
+>    something else, help me sort it out. Take over again as soon as you can.
 > 5. Never ask me to paste a password, a key or a token here. Tell me where to enter it myself.
 > 6. Do not build BL-042 or change its code.
-> 7. At the end, check with me that it worked. Then ask whether to close step 1 of BL-042 as done,
+> 7. At the end, check that it worked, yourself where you can. Then ask whether to close step 1 of BL-042 as done,
 >    and suggest a short note on what we found. Close it only after my yes.
 
 - **Only "When", the last sentence of point 7 and point 6 differ by the kind of step.** After
   merging: "the item has shipped, and this is left". For an item that is all the operator's, point 7
   asks whether to mark the item as shipped.
+- **Claude does what it can.** A factory run has no sign-ins and no way out of its sandbox, so
+  "only the operator can do it" often means "not a factory run". A session on the operator's
+  computer may well be able to: read the live logs, or change a setting with a tool they are signed
+  in to. What stays with the operator is the yes before a live change, and signing in.
 - **It is complete in itself.** It needs no skill copied into the project, so it works in every
   project the editor opens. The one skill it names comes with the plugin.
 - **One function in the page writes it** (`stepPrompt`, a pure helper like `groomPrompt`), for both
