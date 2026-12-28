@@ -825,7 +825,12 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self._send_json(409, {"error": str(e), "keys": e.keys,
                                       "settings": factory_settings.shown(path)})
             except factory_settings.Refused as e:
-                self._send_json(400, {"error": str(e), "problems": e.problems})
+                # With the settings as they are now: another one, changed
+                # elsewhere since, may be what this does not fit with.
+                self._send_json(400, {"error": str(e), "problems": e.problems,
+                                      "settings": factory_settings.shown(path)})
+            except (OverflowError, RecursionError):
+                self._send_json(400, {"error": "a value is too large to be used"})
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
             except Exception as e:      # any other failure is answered, not dropped

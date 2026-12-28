@@ -119,13 +119,14 @@ MASTER = {"path": ["enabled"], "label": "The factory", "control": "switch",
 GROUPS = [
     {"name": "The path of an item", "path": True, "topics": [
         {"id": "prioritize", "name": "Rank the backlog",
-         "sum": "Once a day, scores every open item against your outcome goals.",
+         "sum": "Once a day, scores every open item against your outcome goals, once you have "
+                "written some in the Auto-prioritize tab.",
          "mode": _mode(
              "prioritize", "Rank the backlog",
              off="Priorities change only when you change them.",
              report="Suggested priorities wait for you in the Auto-prioritize tab.",
-             on="Priorities change by themselves, one level at most per item. One you set yourself "
-                "in this editor is left alone."),
+             on="Priorities change by themselves, one level a day at most for an item. One you set "
+                "yourself in this editor is left alone."),
          "settings": _run("prioritize"), "fold": RUN_FOLD},
         {"id": "select", "name": "Pick items to work on",
          "sum": "Once a day, takes the most important open items into the factory.",
@@ -137,15 +138,15 @@ GROUPS = [
          "settings": [
              _number("stages.select.perDay", "New items a day",
                      "The most it picks in one day. 0 pauses picking.", 0, 50, "items"),
-             _number("stages.select.limit", "Items in the factory at once",
-                     "Nothing new is picked while this many are unfinished, including those "
-                     "waiting for you.", 1, 200, "items"),
-             _number("stages.select.inFlight", "Items being built at once",
-                     "Counts items from the start of a build until their pull request is merged. "
-                     "Fewer means fewer conflicts between them.", 1, 50, "items"),
+             _number("stages.select.limit", "Items waiting for you, at most",
+                     "Nothing new is picked while this many wait for you. While \u201cBuild it\u201d is "
+                     "off, every unfinished item in the factory counts.", 1, 200, "items"),
+             _number("stages.select.inFlight", "Items the factory works on at once",
+                     "Counts items at every step it does by itself, not only building. Nothing new "
+                     "is picked at this number. Not used while \u201cBuild it\u201d is off.", 1, 50, "items"),
              _setting("stages.select.exclude", "Never pick these",
-                      "Items you took out of the factory are added here for you. Delete one to let "
-                      "it be picked again.", "lines", add="Add an item", placeholder="BL-012")]},
+                      "An item you take out with Remove is added here for you. Delete one to let it "
+                      "be picked again.", "lines", add="Add an item", placeholder="BL-012")]},
         {"id": "groom", "name": "Check the item is ready",
          "sum": "Checks whether an item is still needed, the right size, and clear about what "
                 "\u201cdone\u201d means.",
@@ -153,15 +154,16 @@ GROUPS = [
              "groom", "Check the item is ready",
              off="Items wait here and go no further.",
              report="Every suggested change to an item waits for you.",
-             on="Adds the missing detail by itself. Renaming, closing as not needed, splitting and "
-                "combining still wait for you."),
+             on="Adds the missing detail, and marks an item as shipped when it finds the work already "
+                "done. Renaming, closing as not needed, splitting and combining wait for you, except "
+                "that it may drop an item it added itself."),
          "settings": [
              _setting("stages.groom.yourSteps", "List the steps only I can do",
                       "For example, creating an account or a key. An item is not built until the "
                       "steps that must come first are done.", "switch", options=ON_OFF),
              _number("stages.groom.regroomAfterDays", "Check again after",
-                     "An item that comes back is checked again only if this much time has passed "
-                     "and something about it has changed.", 0, 365, "days"),
+                     "An item picked a second time is checked again only if this much time has "
+                     "passed and something about it has changed. One you sent back always is.", 0, 365, "days"),
              *_run("groom")], "fold": RUN_FOLD},
         {"id": "triage", "name": "Decide how to handle it",
          "sum": "Rates the risk and size of an item, and whether you need to answer something "
@@ -221,7 +223,9 @@ GROUPS = [
              _number("stages.build.maxRework", "Times to try again after a failed test or review",
                      "After this the item stops and comes to you.", 0, 5, "times"),
              _setting("stages.build.instructions", "Project instruction files",
-                      "What a build does when its change makes CLAUDE.md or AGENTS.md out of date.",
+                      "What a build does when its change makes CLAUDE.md or AGENTS.md out of date. "
+                      "If you changed the subject \u201cAgent settings\u201d, take these two names off "
+                      "its lists too, or every such change comes to you.",
                       "switch", options=[["notes", "Leave me a note"],
                                          ["edit", "May update them"]]),
              _number("stages.build.maxInstructionLines", "Most instruction lines it may change",
@@ -247,8 +251,9 @@ GROUPS = [
                       "Run in this order in a clean copy. Nothing is built until there is at least "
                       "one.", "commands", wide=True, limit=_limit(5, 7200, "min", scale=60)),
              _setting("stages.verify.sandbox", "Run them in a sealed-off area",
-                      "Keeps new, unreviewed code away from your files and the internet. Leave "
-                      "this on unless a test cannot work without it.", "switch", options=ON_OFF),
+                      "Keeps new, unreviewed code away from your files, and tests away from the "
+                      "internet. Covers the set-up commands too. Leave this on unless a test "
+                      "cannot run inside it.", "switch", options=ON_OFF),
              _setting("stages.verify.testPaths", "Where your tests are",
                       "File patterns. A pull request that changes an existing test always comes to "
                       "you.", "lines", add="Add a place", placeholder="tests/**", more=True),
@@ -256,7 +261,7 @@ GROUPS = [
                       "Passwords and keys are already hidden. Add anything else that is private.",
                       "lines", add="Add a file or folder", placeholder="~/private", more=True),
              _minutes("stages.verify.timeoutSeconds", "Longest a full test round may take",
-                      "All commands together.", 30, 14400, more=True)], "fold": RARE_FOLD},
+                      "All commands together, with the set-up commands and any second round.", 30, 14400, more=True)], "fold": RARE_FOLD},
         {"id": "review", "name": "Review it", "follows": "build",
          "sum": "A second, separate run reads the change and looks for problems.",
          "settings": [
@@ -271,8 +276,8 @@ GROUPS = [
          "mode": _mode(
              "merge", "Merge it",
              off="You merge every pull request.",
-             report="You merge every pull request. Each one says whether the factory would have "
-                    "merged it.",
+             report="You merge every pull request. The factory only notes in its own record "
+                    "whether it would have merged it.",
              on="Merges small, safe changes by itself, by the rules below. The rest come to you."),
          "settings": [
              _setting("merge.auto", "Kinds of change it may merge",
@@ -307,7 +312,9 @@ GROUPS = [
          "sum": "When the factory may work, and how often it looks for something to do.",
          "settings": [
              _setting("blackout", "Quiet times",
-                      "No work starts and nothing is merged during these times.", "windows",
+                      "No work starts and nothing is merged during these times. Work that could still "
+                      "be running when they begin does not start either, so a long build needs a "
+                      "long gap.", "windows",
                       wide=True, empty="None. The factory may work at any time."),
              _number("tickMinutes", "Look for work every",
                      "After changing this, one command has to be run again. The page shows it once "
@@ -355,7 +362,8 @@ GROUPS = [
              _setting("notify.digest.at", "Daily summary at", "In the time zone below.", "time"),
              _setting("notify.digest.tz", "Time zone", "Used for the daily summary.", "zone"),
              _setting("notify.quiet", "Do not disturb",
-                      "Messages wait until these times are over. The factory keeps working.",
+                      "Nothing is sent during these times. Questions are sent afterwards. News about "
+                      "stopped items and pull requests is in the next daily summary.",
                       "windows", wide=True, empty="None. Messages are sent at any time.")]},
         {"id": "care", "name": "Changes that need your eye",
          "sum": "An item that touches one of these is never merged without you.",
@@ -381,8 +389,8 @@ GROUPS = [
                                ["ff", "Only when I have no commits of my own"],
                                ["off", "No, I will do it"]]),
              _setting("workspace.setup", "Set-up commands",
-                      "Run in each fresh copy before a build, such as npm ci. These may use the "
-                      "internet.", "commands", wide=True, limit=_limit(5, 7200, "min", scale=60)),
+                      "Run in each fresh copy, before a build and again before the tests, such as "
+                      "npm ci. These may use the internet.", "commands", wide=True, limit=_limit(5, 7200, "min", scale=60)),
              _setting("workspace.read", "Extra folders the commands may read",
                       "Your home folder is closed to test commands. Open a folder here only if a "
                       "tool they need is kept there.", "lines", add="Add a folder",
@@ -629,7 +637,7 @@ def _part(setting: dict, rest: str, cfg: dict) -> str:
         columns = {c["key"]: c["label"] for c in setting["columns"]}
         return ", ".join([rows.get(names[0], names[0])]
                          + [columns.get(n, n).lower() for n in names[1:]])
-    if not names[0].isdigit():
+    if setting["control"] == "kinds" or not names[0].isdigit():
         return names[0]                 # a kind of change, by its name
     line = f"Line {int(names[0]) + 1}"
     if setting["control"] == "subjects":

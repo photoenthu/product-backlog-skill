@@ -113,7 +113,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText", "fxPausedDrawings",
                     "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "stepPrompt",
                     "fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges", "fsProblem",
-                    "fsSearch", "fsRename", "fsSubjects", "fsValueText"]) {
+                    "fsSearch", "fsRename", "fsSubjects", "fsValueText", "fsMerge", "fsDiffers"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -624,8 +624,8 @@ assert.equal(factoryHealth(fx({
    Whether fsNumber takes what the validator takes is tested from Python, on every
    number the tab has (new_product_backlog_factory_settings_test.py). */
 const [fsNumber, fsNumberText, fsClean, fsSame, fsAt, fsChanges, fsProblem, fsSearch, fsRename,
-       fsSubjects, fsValueText] = ["fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges",
-       "fsProblem", "fsSearch", "fsRename", "fsSubjects", "fsValueText"].map(extract);
+       fsSubjects, fsValueText, fsMerge, fsDiffers] = ["fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges",
+       "fsProblem", "fsSearch", "fsRename", "fsSubjects", "fsValueText", "fsMerge", "fsDiffers"].map(extract);
 const whole = { min: 0, max: 50, whole: true, scale: 1 };
 const seconds = { min: 30, max: 14400, whole: true, scale: 60, unit: "minutes" };
 assert.deepEqual(fsNumber(whole, " 4 "), { value: 4 });
@@ -696,6 +696,7 @@ const fsBase = [{ name: "money", title: "Money", words: ["pay"], paths: ["**/pay
 const fsCopied = fsSubjects([], fsBase, "money", "words", ["pay", "coins"]);
 assert.deepEqual(fsCopied, [{ name: "money", words: ["pay", "coins"], paths: ["**/pay/**"] }]);
 assert.deepEqual(fsSubjects(fsCopied, fsBase, "money", "words", ["pay"]), []);         // as built in: no copy
+assert.deepEqual(fsSubjects(fsCopied, fsBase, "money", "words", ["pay", "", " "]), []);  // a blank line is no change
 assert.deepEqual(fsBase[0].words, ["pay"]);
 assert.deepEqual(fsSubjects([{ name: "own", words: [], paths: [] }], fsBase, "own", "paths", ["x"]),
                  [{ name: "own", words: [], paths: ["x"] }]);
@@ -710,6 +711,38 @@ assert.equal(fsValueText(fsSetting("a", "switch", { options: [[true, "On"]] }), 
 assert.equal(fsValueText(fsSetting("a", "lines"), [], fsNumberText), "nothing");
 assert.equal(fsValueText(fsSetting("a", "lines"), ["x", "y"], fsNumberText), "x, y");
 assert.equal(fsValueText(fsSetting("a", "kinds"), { docs: ["d"] }, fsNumberText), '{"docs":["d"]}');
+
+// What only the other side changed is taken over; the operator's own parts stay.
+const merged = (control, was, mine, now) => fsMerge(control, was, mine, now, fsSame);
+assert.deepEqual(merged("levels", { s: { t: 1, n: 150 } }, { s: { t: 2, n: 150 } }, { s: { t: 1, n: 99 } }), { s: { t: 2, n: 99 } });
+assert.deepEqual(merged("kinds", { docs: ["d"] }, { paper: ["d"] }, { docs: ["d"], x: ["y"] }), { x: ["y"], paper: ["d"] });
+assert.deepEqual(merged("kinds", { a: ["1"] }, { a: ["2"] }, { a: ["3"] }), { a: ["2"] });          // both: the operator's
+assert.deepEqual(merged("kinds", { a: ["1"], b: ["1"] }, { a: ["2"], b: ["1"] }, { a: ["1"] }), { a: ["2"] });
+assert.deepEqual(merged("picks", ["docs", "tests"], ["tests", "paper"], ["docs", "tests", "x"]).sort(), ["paper", "tests", "x"]);
+assert.deepEqual(merged("subjects", [], [{ name: "a", words: ["w"], paths: [] }], [{ name: "b", words: [], paths: ["p"] }]),
+                 [{ name: "b", words: [], paths: ["p"] }, { name: "a", words: ["w"], paths: [] }]);
+assert.deepEqual(merged("lines", ["a"], ["a", "b"], ["a", "c"]), ["a", "b"]);
+assert.equal(merged("number", 1, 2, 3), 2);
+
+const differs = (s, mine, there) => fsDiffers(s, mine, there, fsValueText, fsNumberText, fsSame);
+const fsSizes = fsSetting("l", "levels", { rows: [["s", "Small"]], columns: [
+  { key: "t", label: "Longest it may take", control: "number", ...seconds, unit: "min" },
+  { key: "m", label: "Model", control: "choice", options: [["opus", "Opus"], ["haiku", "Haiku"]] }] });
+assert.deepEqual(differs(fsSizes, { s: { t: 120, m: "opus" } }, { s: { t: 60, m: "haiku" } }),
+                 ["Small, longest it may take. Yours: 2 min. There now: 1 min.", "Small, model. Yours: Opus. There now: Haiku."]);
+assert.deepEqual(differs(fsSetting("a", "number", { ...whole, unit: "times" }), 2, 4), ["Yours: 2 times. There now: 4 times."]);
+assert.deepEqual(differs(fsSetting("a", "lines"), ["a", "b"], ["a", "c"]), ["Only in yours: b. Only there: c."]);
+assert.deepEqual(differs(fsSetting("a", "lines"), ["a", "b"], ["b", "a"]), ["The order differs."]);
+assert.deepEqual(differs(fsSetting("a", "kinds"), { constructor: ["a"], d: ["1"] }, { d: ["1", "2"], x: [] }),
+                 ["constructor. Only in yours.", "d. Only there: 2.", "x. Only there."]);
+assert.deepEqual(differs(fsSetting("a", "pairs", { limit: { ...whole, unit: "%" }, options: [["opus", "Opus"]] }), { opus: 5 }, {}),
+                 ["Opus. Yours: 5%. There now: nothing."]);
+assert.deepEqual(differs(fsSetting("a", "subjects"), [{ name: "a", words: ["w"], paths: [] }], [{ name: "a", words: [], paths: [] }, { name: "b", words: [], paths: [] }]),
+                 ["a, words. Only in yours: w.", "b. Only there."]);
+assert.deepEqual(differs(fsSetting("a", "commands", { limit: seconds }), [{ name: "t", run: "x", timeoutSeconds: 60 }], []),
+                 ["Line 1. Yours: t, x, 1 minute. There now: nothing."]);
+assert.deepEqual(differs(fsSetting("a", "windows"), [fsWindow], [{ ...fsWindow, end: "18:00" }]),
+                 ["Line 1. Yours: mon 09:00 to 17:00 UTC. There now: mon 09:00 to 18:00 UTC."]);
 
 /* ---------- fxEventText: what the Recent events panel says ---------- */
 assert.equal(fxEventText({ type: "selected", items: ["BL-001", "BL-002"] }),

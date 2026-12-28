@@ -978,6 +978,8 @@ def load_config(backlog_path) -> dict:
         return copy.deepcopy(DEFAULT_CONFIG)
     except OSError as e:
         raise core.BacklogError(f"could not read the factory config: {e}")
+    except UnicodeDecodeError:
+        raise core.BacklogError("the factory config is not UTF-8 text")
     try:
         cfg = json.loads(text)
     except json.JSONDecodeError as e:

@@ -865,6 +865,17 @@ class FactoryRoutesTest(_Served):
             self.assertTrue(answer["error"])
         self.assertFalse(factory_store.config_path(self.path).exists())
 
+    def test_a_refusal_carries_the_settings_as_they_are_now(self):
+        self.change(("log.deleteAfterMonths", 12, 5))
+        status, answer = self.change(("log.compressAfterMonths", 3, 10))
+        self.assertEqual(status, 400)
+        self.assertEqual(answer["settings"]["config"]["log"]["deleteAfterMonths"], 5)
+
+    def test_a_value_nothing_can_hold_is_a_400(self):
+        status, answer = self.change(("probe.maxBudgetUsd", 0.25, 10 ** 400))
+        self.assertEqual((status, answer["error"]), (400, "a value is too large to be used"))
+        self.assertFalse(factory_store.config_path(self.path).exists())
+
     def test_a_page_from_before_is_told_to_reload(self):
         status, body = self.req("PUT", "/api/factory/config", {"config": self.config()})
         self.assertEqual(status, 410)

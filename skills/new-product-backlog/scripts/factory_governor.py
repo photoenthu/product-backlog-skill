@@ -161,7 +161,8 @@ def ledger(backlog_path, start: datetime, end: datetime) -> dict:
     def row(name):
         return out.setdefault(family(name), {"costUsd": 0.0, "estimatedUsd": 0.0, "runs": 0})
 
-    for event in events.span(backlog_path, start, end):
+    # The packed months too: last week can be in a month that is already compressed.
+    for event in events.span(backlog_path, start, end, packed=True):
         kind = event.get("type")
         if kind not in ("run-finished", "run-abandoned"):
             continue

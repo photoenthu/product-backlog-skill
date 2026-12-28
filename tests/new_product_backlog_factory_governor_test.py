@@ -252,6 +252,14 @@ class LedgerTest(_Machine):
         got = gov.ledger(self.path, utc(2026, 11, 27), utc(2026, 12, 4))
         self.assertEqual(got["opus"], {"costUsd": 3.0, "estimatedUsd": 0.0, "runs": 2})
 
+    def test_a_month_that_is_compressed_already_still_counts(self):
+        events.append(self.path, "run-finished", now=utc(2026, 11, 30, 12), model="opus",
+                      usage=self.usage(opus=1.0))
+        events.upkeep(self.path, 1, 12, now=utc(2027, 1, 1))
+        self.assertEqual([p.suffix for p in events._packed_files(self.path)], [".gz"])
+        got = gov.ledger(self.path, utc(2026, 11, 27), utc(2026, 12, 4))
+        self.assertEqual(got["opus"]["costUsd"], 1.0)
+
     def test_junk_usage_does_not_raise(self):
         events.append(self.path, "run-finished", now=utc(2026, 12, 15, 1), model="opus",
                       usage={"opus": "x", "haiku": {"costUSD": True}})

@@ -4858,6 +4858,12 @@ async function fxSwitch(on) {
   try {
     await api("POST", "/api/factory/settings",
               { changes: [{ path: ["enabled"], was: !on, to: on }] });
+    // The settings tab loads nothing while something is unsaved there: tell it.
+    if (fsUI.data && !fsUI.data.problem) {
+      fsUI.data.config.enabled = on;
+      fsPrune();
+      fsDot();
+    }
     refreshGit();
   } catch (e) {
     error = fsRestart(e);
@@ -6720,7 +6726,10 @@ function fsSubjects(list, builtIn, name, field, lines) {
     out.push(mine);
   }
   mine[field] = lines;
-  const same = function (a, b) { return a.join("\n") === b.join("\n"); };
+  const text = function (list) {
+    return list.map(function (t) { return t.trim(); }).filter(function (t) { return t !== ""; }).join("\n");
+  };
+  const same = function (a, b) { return text(a) === text(b); };
   if (base && same(mine.words, base.words) && same(mine.paths, base.paths)) {
     out.splice(out.indexOf(mine), 1);
   }
@@ -6747,13 +6756,121 @@ function fsValueText(setting, value, numberText) {
 }
 // </fsValueText>
 
+// <fsMerge>
+/* The operator's value of a setting that was changed elsewhere meanwhile, with
+   the parts only the other side changed as they are there now. was is what the
+   operator began from. A value without parts stays the operator's. same is fsSame. */
+function fsMerge(control, was, mine, now, same) {
+  const has = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k); };
+  const plain = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
+  const merge = function (a, b, c) {
+    if (same(b, a)) return c;
+    if (!plain(a) || !plain(b) || !plain(c)) return b;
+    const out = {};
+    Object.keys(c).concat(Object.keys(b)).forEach(function (k) {
+      const kept = has(a, k) === has(b, k) && (!has(a, k) || same(a[k], b[k]));
+      if (kept && has(c, k)) out[k] = c[k];
+      if (!kept && has(b, k)) out[k] = has(a, k) && has(c, k) ? merge(a[k], b[k], c[k]) : b[k];
+    });
+    return out;
+  };
+  if (control === "picks") {
+    const set = function (list) {
+      const out = {};
+      list.forEach(function (n) { out[n] = true; });
+      return out;
+    };
+    return Object.keys(merge(set(was), set(mine), set(now)));
+  }
+  if (control === "subjects") {
+    const named = function (list) {
+      const out = {};
+      list.forEach(function (s) { out[s.name] = { words: s.words, paths: s.paths }; });
+      return out;
+    };
+    const all = merge(named(was), named(mine), named(now));
+    return Object.keys(all).map(function (n) { return { name: n, words: all[n].words, paths: all[n].paths }; });
+  }
+  return merge(was, mine, now);
+}
+// </fsMerge>
+
+// <fsDiffers>
+/* What differs between the operator's value and the one there now, a sentence
+   for each part. text is fsValueText, numberText fsNumberText, same fsSame. */
+function fsDiffers(setting, mine, there, text, numberText, same) {
+  const out = [];
+  const two = function (name, a, b) {
+    if (a !== b) out.push((name ? name + ". " : "") + "Yours: " + a + ". There now: " + b + ".");
+  };
+  const lists = function (name, a, b) {
+    if (a && b && same(a, b)) return;
+    const only = function (x, y) { return x.filter(function (v) { return y.indexOf(v) < 0; }).join(", "); };
+    const yours = a && b ? only(a, b) : "";
+    const others = a && b ? only(b, a) : "";
+    out.push((name ? name + ". " : "") + (!a ? "Only there." : !b ? "Only in yours."
+      : [yours ? "Only in yours: " + yours + "." : "", others ? "Only there: " + others + "." : "",
+         !yours && !others ? "The order differs." : ""].join(" ").trim()));
+  };
+  const keys = function (a, b) {
+    return Object.keys(a).concat(Object.keys(b).filter(function (k) {
+      return !Object.prototype.hasOwnProperty.call(a, k);
+    }));
+  };
+  const part = function (o, k) { return Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined; };
+  const number = function (limit, v) { return text(Object.assign({}, limit, { control: "number" }), v, numberText); };
+  const rows = function (say) {
+    for (let n = 0; n < Math.max(mine.length, there.length); n++) {
+      two("Line " + (n + 1), mine[n] ? say(mine[n]) : "nothing", there[n] ? say(there[n]) : "nothing");
+    }
+  };
+  if (setting.control === "levels") {
+    setting.rows.forEach(function (row) {
+      setting.columns.forEach(function (c) {
+        const say = function (v) { return c.control === "number" ? number(c, v) : text(c, v, numberText); };
+        two(row[1] + ", " + c.label.toLowerCase(), say(mine[row[0]][c.key]), say(there[row[0]][c.key]));
+      });
+    });
+  } else if (setting.control === "kinds") {
+    keys(mine, there).forEach(function (k) { lists(k, part(mine, k), part(there, k)); });
+  } else if (setting.control === "pairs") {
+    keys(mine, there).forEach(function (k) {
+      const say = function (v) { return v === undefined ? "nothing" : number(setting.limit, v); };
+      const named = setting.options.filter(function (o) { return o[0] === k; })[0];
+      two(named ? named[1] : k, say(part(mine, k)), say(part(there, k)));
+    });
+  } else if (setting.control === "subjects") {
+    const names = mine.concat(there).map(function (s) { return s.name; });
+    names.filter(function (n, at) { return names.indexOf(n) === at; }).forEach(function (n) {
+      const of = function (list) { return list.filter(function (s) { return s.name === n; })[0]; };
+      const a = of(mine);
+      const b = of(there);
+      if (!a || !b) { lists(n, a && a.words, b && b.words); return; }
+      lists(n + ", words", a.words, b.words);
+      lists(n + ", file patterns", a.paths, b.paths);
+    });
+  } else if (setting.control === "commands") {
+    rows(function (c) { return c.name + ", " + c.run + ", " + number(setting.limit, c.timeoutSeconds); });
+  } else if (setting.control === "windows") {
+    rows(function (w) { return w.days.join(" ") + " " + w.start + " to " + w.end + " " + w.tz; });
+  } else if (setting.control === "lines" || setting.control === "picks") {
+    lists("", mine, there);
+  } else {
+    two("", text(setting, mine, numberText), text(setting, there, numberText));
+  }
+  return out;
+}
+// </fsDiffers>
+
 // data: what the server last sent. all: its settings, flat: {key, setting, topic}.
 // draft: {key: value}, what is changed and not saved. refused: {key: why the server
 //   said no}. moved: {key: true}, changed elsewhere, and not yet chosen between.
+// half: {key: true}, a name typed in it cannot be used. adding: {key: a name typed
+//   and not added yet}. cards: {"s:" + subject: whether its card is open}.
 // marks, cells: what is drawn now: updaters, and {key: redraw its control}.
 // open: {topic id: whether its fold is open}. gen: bumped by a save, so that an
 //   answer that was on its way before it is dropped.
-const fsUI = { data: null, all: [], draft: {}, refused: {}, moved: {}, topic: null, search: "",
+const fsUI = { data: null, all: [], draft: {}, refused: {}, moved: {}, half: {}, adding: {}, cards: {}, topic: null, search: "",
                open: {}, loadError: null, error: null, said: null, install: false, busy: false,
                marks: [], cells: {}, gen: 0, uid: 0 };
 
@@ -6806,6 +6923,17 @@ function fsTake(data) {
       if (!fsUI.topic) fsUI.topic = topic.id;
     });
   });
+  fsPrune();
+}
+/* Forget what is not a change any more: the file says the same by now. */
+function fsPrune() {
+  Object.keys(fsUI.draft).forEach(function (key) {
+    const entry = fsFind(key);
+    if (entry && !fsSame(fsClean(entry.setting.control, fsUI.draft[key]), fsStored(entry.setting))) return;
+    delete fsUI.draft[key];
+    delete fsUI.moved[key];
+    delete fsUI.refused[key];
+  });
 }
 function fsRestart(e) {
   return e.status === 404
@@ -6855,7 +6983,7 @@ function renderSettings() {
     return;
   }
   const bands = h("div", { id: "fs-bands" });
-  if (fsUI.error) bands.append(h("div", { class: "band error", role: "alert" }, fsUI.error));
+  if (fsUI.error) bands.append(h("div", { class: "band error", id: "fs-error", role: "alert" }, fsUI.error));
   if (fsUI.install) {
     bands.append(h("div", { class: "band warn", id: "fs-install" }, h("div", null,
       "One more step: the new pace counts once you run this in a terminal.",
@@ -6926,11 +7054,16 @@ function fsShow(key) {
     if (entry.setting.more) fsUI.open[entry.topic] = true;
     fsOpen(entry.topic);
   }
+  fsFocus(key, true);
+}
+function fsFocus(key, scroll) {
   const els = document.querySelectorAll("#settings-root [data-key]");
   for (let i = 0; i < els.length; i++) {
     if (els[i].getAttribute("data-key") !== key) continue;
-    els[i].scrollIntoView({ block: "center" });
-    const field = els[i].querySelector(".bad") || els[i].querySelector("input:not([type=radio]), select, textarea, input:checked");
+    if (scroll) els[i].scrollIntoView({ block: "center" });
+    // Not in a closed card: a field there cannot take the focus.
+    const field = els[i].querySelector(".bad") || els[i].querySelector("details[open] textarea") ||
+      els[i].querySelector("input:not([type=radio]), select, input:checked, summary, button");
     if (field) field.focus({ preventScroll: true });
     return;
   }
@@ -6942,9 +7075,14 @@ function fsSync() {
   fsUI.marks.forEach(function (update) { update(); });
   fsDrawList();
   fsDrawBar();
-  const dot = document.getElementById("settings-dot");
-  dot.hidden = !fsDirty();
+  fsDot();
+  const band = document.getElementById("fs-error");
+  if (band && !fsDirty()) {            // nothing is left that was not saved
+    fsUI.error = null;
+    band.remove();
+  }
 }
+function fsDot() { document.getElementById("settings-dot").hidden = !fsDirty(); }
 function fsTopicWord(topic) {
   const mode = topic.follows ? fsFind("stages." + topic.follows + ".mode").setting : topic.mode;
   if (!mode) return null;
@@ -7003,8 +7141,17 @@ function fsDrawList() {
   }
 }
 /* The first setting that keeps the rest from being saved, or null. */
+function fsHeld() {
+  return fsUI.all.filter(function (e) {
+    return fsUI.moved[e.key] || fsUI.half[e.key] ||
+      (Object.prototype.hasOwnProperty.call(fsUI.draft, e.key) &&
+       fsProblem(e.setting, fsUI.draft[e.key], fsNumber));
+  })[0] || null;
+}
+/* The same, or else one the server refused. That one may be saved again:
+   something else may have been the cause. */
 function fsStuck() {
-  return fsUI.all.filter(function (e) { return fsUI.moved[e.key] || fsWhyNot(e); })[0] || null;
+  return fsHeld() || fsUI.all.filter(function (e) { return fsWhyNot(e); })[0] || null;
 }
 function fsDrawBar() {
   const what = document.getElementById("fs-what");
@@ -7016,8 +7163,7 @@ function fsDrawBar() {
   document.getElementById("fs-discard").disabled = fsUI.busy;
   const save = document.getElementById("fs-save");
   save.hidden = !fsDirty();
-  // A value the server refused may be saved again: something else may have been the cause.
-  save.disabled = fsUI.busy || !!(stuck && (fsUI.moved[stuck.key] || !fsUI.refused[stuck.key]));
+  save.disabled = fsUI.busy || !!fsHeld();
   save.textContent = fsUI.busy ? "Saving…" : "Save changes";
   const names = changes.map(function (c) { return fsFind(c.path.join(".")).setting.label; });
   let text = fsUI.said || "";
@@ -7035,6 +7181,7 @@ function fsDiscard() {
   fsUI.draft = {};
   fsUI.refused = {};
   fsUI.moved = {};
+  fsUI.adding = {};
   fsUI.error = null;
   renderSettings();
   loadSettings();
@@ -7058,10 +7205,18 @@ async function fsSave() {
     refreshGit();
   } catch (e) {
     const body = e.body || {};
-    if (e.status === 409 && body.settings && Array.isArray(body.keys)) {
-      fsTake(body.settings);
-      body.keys.forEach(function (key) { fsUI.moved[key] = true; });
-      show = body.keys[0];
+    // As they were sent, so that "Line 2" is the second line on the page too.
+    changes.forEach(function (c) { fsUI.draft[c.path.join(".")] = fsCopy(c.to); });
+    if (body.settings && !body.settings.problem) fsTake(body.settings);
+    if (e.status === 409 && Array.isArray(body.keys)) {
+      changes.forEach(function (c) {
+        const key = c.path.join(".");
+        if (body.keys.indexOf(key) < 0 || !Object.prototype.hasOwnProperty.call(fsUI.draft, key)) return;
+        const setting = fsFind(key).setting;
+        fsUI.draft[key] = fsCopy(fsMerge(setting.control, c.was, c.to, fsStored(setting), fsSame));
+        fsUI.moved[key] = true;
+        show = show || key;
+      });
     } else if (Array.isArray(body.problems)) {
       const lost = [];
       body.problems.forEach(function (p) {
@@ -7082,6 +7237,7 @@ async function fsSave() {
   fsUI.busy = false;
   fsUI.gen += 1;
   document.getElementById("settings-root").inert = false;
+  fsDot();
   if (state.view !== "settings") return;
   renderSettings();
   if (fsUI.error || (fsUI.install && fsUI.said)) {
@@ -7128,7 +7284,10 @@ function fsDrawPane() {
       line.textContent = "This runs whenever “" + other.name + "” does, which is now set to “" +
         fsTopicWord(topic).word + "”. ";
       line.append(h("button", { class: "fs-link", type: "button",
-        onClick: function () { fsOpen(other.id); } }, "Go to " + other.name));
+        onClick: function () {
+          fsOpen(other.id);
+          document.getElementById("fs-pane").focus({ preventScroll: true });
+        } }, "Go to " + other.name));
     });
     pane.append(h("div", { class: "fs-mode" }, line));
   }
@@ -7182,6 +7341,14 @@ function fsRow(setting) {
   });
   return row;
 }
+/* The setting that names this one's parts, or is named by them, or null. */
+function fsPartner(setting) {
+  if (setting.control === "picks") return setting.from.join(".");
+  const by = fsUI.all.filter(function (e) {
+    return e.setting.control === "picks" && e.setting.from.join(".") === fsKey(setting);
+  })[0];
+  return by ? by.key : null;
+}
 /* Under a control: what is wrong with it, a change made elsewhere, its default. */
 function fsMarks(setting, redraw) {
   const key = fsKey(setting);
@@ -7203,16 +7370,23 @@ function fsMarks(setting, redraw) {
     if (why) box.append(h("div", { class: "err", role: "alert" }, why));
     if (moved) {
       box.append(h("div", { class: "moved", role: "alert" },
-        "This was changed somewhere else meanwhile. Yours: " + fsValueText(setting, value, fsNumberText) +
-        ". There now: " + fsValueText(setting, fsStored(setting), fsNumberText) + ". ",
+        h("div", null, "This was changed somewhere else meanwhile."),
+        fsDiffers(setting, fsClean(setting.control, value), fsStored(setting), fsValueText, fsNumberText, fsSame)
+          .map(function (line) { return h("div", null, line); }),
         h("button", { class: "fs-link", type: "button", onClick: function () {
           delete fsUI.moved[key];
           fsSync();
+          fsFocus(key, false);
         } }, "Keep mine"),
         h("button", { class: "fs-link", type: "button", onClick: function () {
-          delete fsUI.draft[key];
-          delete fsUI.moved[key];
+          // The kinds and the ticks on them are one choice: half of each fits nothing.
+          [key].concat(fsPartner(setting) || []).forEach(function (k) {
+            delete fsUI.draft[k];
+            delete fsUI.moved[k];
+            delete fsUI.refused[k];
+          });
           renderSettings();
+          fsFocus(key, false);
         } }, "Take the other")));
     }
     if (other) {
@@ -7308,15 +7482,19 @@ function fsLines(values, label, add, placeholder, onChange) {
   draw();
   return box;
 }
-/* A name to type and a button that adds it. refuse(name) says why not, or "". */
-function fsAdder(text, placeholder, refuse, onAdd) {
+/* A name to type and a button that adds it. refuse(name) says why not, or "".
+   A name typed and not added yet is kept, under key, when the page is drawn again. */
+function fsAdder(key, text, placeholder, refuse, onAdd) {
   const err = h("div", { class: "err", role: "alert" });
   const field = h("input", { class: "fs-in", placeholder: placeholder, "aria-label": placeholder, autocomplete: "off" });
+  field.value = fsUI.adding[key] || "";
+  field.addEventListener("input", function () { fsUI.adding[key] = field.value; });
   const add = function () {
     const name = field.value.trim();
     err.textContent = name === "" ? "Type a name first." : refuse(name);
-    if (err.textContent) field.focus();
-    else onAdd(name);
+    if (err.textContent) { field.focus(); return; }
+    delete fsUI.adding[key];
+    onAdd(name);
   };
   field.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); add(); } });
   return h("div", { class: "fs-add" },
@@ -7324,7 +7502,17 @@ function fsAdder(text, placeholder, refuse, onAdd) {
     h("div", { class: "fs-marks" }, err));
 }
 
+/* After a control drew its lines again: the focus goes to line n, or when none is
+   left to the button that adds one. undefined leaves it. */
+function fsRefocus(box, lines, n) {
+  if (n === undefined) return;
+  const line = box.querySelectorAll(lines)[n];
+  const to = line ? line.querySelector("input, select") : box.querySelector(":scope > .fs-link, :scope > .fs-add button");
+  if (to) to.focus();
+}
+
 function fsControl(setting) {
+  delete fsUI.half[fsKey(setting)];
   const draw = FS_CONTROLS[setting.control];
   return draw ? draw(setting, fsCopy(fsValue(setting)), function (v) { fsSet(setting, v); })
     : h("span", { class: "fs-unit" }, "This page is older than the editor. Reload it.");
@@ -7358,24 +7546,23 @@ const FS_CONTROLS = {
               h("td", null, fsDelete("Delete " + (c.name || "this command"), function () {
                 value.splice(n, 1);
                 set(value);
-                draw();
+                draw(Math.min(n, value.length - 1));
               })));
           })))));
       }
       box.append(fsButton("Add a command", function () {
         value.push({ name: "", run: "", timeoutSeconds: Math.min(300, s.limit.max) });
         set(value);
-        draw(true);
+        draw(value.length - 1);
       }));
-      const rows = box.querySelectorAll("tbody tr");
-      if (focus && rows.length) rows[rows.length - 1].querySelector("input").focus();
+      fsRefocus(box, "tbody tr", focus);
     };
     draw();
     return box;
   },
   windows: function (s, value, set) {
     const box = h("div");
-    const draw = function () {
+    const draw = function (focus) {
       box.textContent = "";
       if (!value.length) box.append(h("p", { class: "fs-unit", style: "margin:0 0 6px" }, s.empty));
       value.forEach(function (w, n) {
@@ -7396,32 +7583,44 @@ const FS_CONTROLS = {
           h("span", { class: "fs-unit" }, "to"),
           fsField(w.end, "To, " + line, function (t) { w.end = t; set(value); }, { type: "time" }),
           fsField(w.tz, "Time zone, " + line, function (t) { w.tz = t; set(value); }, { list: "fs-zones" }),
-          fsDelete("Delete these times", function () { value.splice(n, 1); set(value); draw(); })));
+          fsDelete("Delete these times", function () {
+            value.splice(n, 1);
+            set(value);
+            draw(Math.min(n, value.length - 1));
+          })));
       });
       box.append(h("div", { class: "fs-add" }, fsButton("Add times", function () {
         let tz = "";
         try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) {}
         value.push({ days: ["mon", "tue", "wed", "thu", "fri"], start: "09:00", end: "17:00", tz: tz || "UTC" });
         set(value);
-        draw();
+        draw(value.length - 1);
       })));
+      fsRefocus(box, ".fs-card", focus);
     };
     draw();
     return box;
   },
   pairs: function (s, value, set) {
     const box = h("div");
-    const draw = function () {
+    const draw = function (focus) {
       box.textContent = "";
-      Object.keys(value).forEach(function (name) {
+      Object.keys(value).forEach(function (name, n) {
+        const named = s.options.filter(function (o) { return o[0] === name; })[0];
+        const words = named ? named[1] : name;
         const free = s.options.filter(function (o) { return o[0] === name || !(o[0] in value); });
         box.append(h("div", { class: "fs-ctl", style: "margin-bottom:6px" },
-          fsSelect(free, name, s.label, function (to) { value = fsRename(value, name, to) || value; set(value); draw(); }),
-          fsNumberField(s.limit, value[name], name, function (v) { value[name] = v; set(value); }),
-          fsDelete("Delete", function () { delete value[name]; set(value); draw(); })));
+          fsSelect(free, name, s.label, function (to) { value = fsRename(value, name, to) || value; set(value); draw(n); }),
+          fsNumberField(s.limit, value[name], s.label + ", " + words, function (v) { value[name] = v; set(value); }),
+          fsDelete("Delete " + words, function () {
+            delete value[name];
+            set(value);
+            draw(Math.min(n, Object.keys(value).length - 1));
+          })));
       });
       const left = s.options.filter(function (o) { return !(o[0] in value); });
-      if (left.length) box.append(fsButton(s.add, function () { value[left[0][0]] = s.start; set(value); draw(); }));
+      if (left.length) box.append(fsButton(s.add, function () { value[left[0][0]] = s.start; set(value); draw(Object.keys(value).length - 1); }));
+      fsRefocus(box, ".fs-ctl:not(.tight)", focus);
     };
     draw();
     return box;
@@ -7429,6 +7628,10 @@ const FS_CONTROLS = {
   picks: function (s, value, set) {
     const from = fsFind(s.from.join(".")).setting;
     const names = s.first.concat(Object.keys(fsValue(from)).map(function (n) { return [n, n]; }));
+    // One that is ticked and no kind any more is shown, or nobody could untick it.
+    value.forEach(function (n) {
+      if (!names.some(function (o) { return o[0] === n; })) names.push([n, n + " (no longer a kind)"]);
+    });
     return h("div", { class: "fs-ctl" }, names.map(function (o) {
       const tick = h("input", { type: "checkbox" });
       tick.checked = value.indexOf(o[0]) >= 0;
@@ -7457,7 +7660,7 @@ const FS_CONTROLS = {
       const at = ticked.indexOf(from);
       if (at >= 0) {
         ticked.splice(at, 1);
-        if (to !== null) ticked.splice(at, 0, to);
+        if (to !== null && ticked.indexOf(to) < 0) ticked.splice(at, 0, to);
         fsSet(picks, ticked);
       }
       if (fsUI.cells[fsKey(picks)]) fsUI.cells[fsKey(picks)]();
@@ -7465,10 +7668,18 @@ const FS_CONTROLS = {
     const refuse = function (name) {
       const kind = clean(name);
       return !/^[a-z0-9-]{1,40}$/.test(kind) ? "Use letters, digits and hyphens, at most 40."
-        : reserved.indexOf(kind) >= 0 || kind in value ? "There is already a kind with that name." : "";
+        : reserved.indexOf(kind) >= 0 || Object.prototype.hasOwnProperty.call(value, kind) ? "There is already a kind with that name." : "";
     };
-    const draw = function () {
+    let wrong = {};                      // the kinds whose field holds a name that cannot be used
+    const hold = function () {
+      if (Object.keys(wrong).length) fsUI.half[key] = true;
+      else delete fsUI.half[key];
+      fsSync();
+    };
+    const draw = function (focus) {
       box.textContent = "";
+      wrong = {};
+      delete fsUI.half[key];
       Object.keys(value).forEach(function (first) {
         let name = first;
         const err = h("div", { class: "err", role: "alert" });
@@ -7479,7 +7690,11 @@ const FS_CONTROLS = {
           const to = clean(field.value);
           const why = to === name ? "" : refuse(to);
           err.textContent = why;
-          if (why) { field.value = name; return; }
+          field.classList.toggle("bad", !!why);
+          if (why) wrong[name] = true;
+          else delete wrong[name];
+          hold();
+          if (why) return;
           field.value = to;
           if (to === name) return;
           value = fsRename(value, name, to);
@@ -7493,16 +7708,20 @@ const FS_CONTROLS = {
             delete value[name];
             set(value);
             follow(name, null);
-            draw();
+            draw(-1);
           })), h("div", { class: "fs-marks" }, err),
           fsLines(value[name], "Files", "Add a pattern", "docs/**", function () { set(value); })));
       });
-      box.append(fsAdder("Add a kind of change", "Name of a new kind", refuse, function (name) {
+      box.append(fsAdder(key, "Add a kind of change", "Name of a new kind", refuse, function (name) {
         value[clean(name)] = [];
         set(value);
         follow(null, null);
-        draw();
+        draw(Object.keys(value).length - 1);
       }));
+      const cards = box.querySelectorAll(".fs-card");
+      const next = focus === undefined ? null : cards[focus]
+        ? cards[focus].querySelector(".fs-lines .fs-link") : box.querySelector(":scope > .fs-add input");
+      if (next) next.focus();
     };
     draw();
     return box;
@@ -7512,7 +7731,7 @@ const FS_CONTROLS = {
     const box = h("div");
     const mine = function (name) { return value.filter(function (d) { return d.name === name; })[0]; };
     const base = function (name) { return builtIn.filter(function (d) { return d.name === name; })[0]; };
-    const open = {};
+    const open = fsUI.cards;
     const card = function (name) {
       const known = base(name);
       const count = h("span", { class: "count" });
@@ -7520,12 +7739,13 @@ const FS_CONTROLS = {
       const back = known ? fsButton("Use the built-in list", function () {
         value = value.filter(function (d) { return d.name !== name; });
         set(value);
-        open[name] = true;
+        open["s:" + name] = true;
         draw(name);
       }) : fsButton("Delete this subject", function () {
         value = value.filter(function (d) { return d.name !== name; });
         set(value);
         draw();
+        box.querySelector(".fs-add:last-child input").focus();
       });
       const say = function () {
         const now = fsClean("subjects", [mine(name) || known])[0];
@@ -7546,11 +7766,11 @@ const FS_CONTROLS = {
         return h("label", { class: "fs-unit" }, label, el);
       };
       say();
-      const fold = h("details", { class: "fs-card", open: !!open[name] },
+      const fold = h("details", { class: "fs-card", open: !!open["s:" + name] },
         h("summary", null, known ? known.title : name, count),
         h("div", { class: "two" }, area("words", "Words, one a line"), area("paths", "File patterns, one a line")),
         h("div", { class: "fs-marks" }, none), h("div", { class: "fs-add" }, back));
-      fold.addEventListener("toggle", function () { open[name] = fold.open; });
+      fold.addEventListener("toggle", function () { open["s:" + name] = fold.open; });
       return fold;
     };
     const draw = function (focus) {
@@ -7562,12 +7782,12 @@ const FS_CONTROLS = {
         box.append(el);
         if (name === focus) el.querySelector("textarea").focus();
       });
-      box.append(fsAdder("Add a subject", "Name of a new subject", function (name) {
+      box.append(fsAdder(fsKey(s), "Add a subject", "Name of a new subject", function (name) {
         return mine(name) || base(name) ? "There is already a subject with that name." : "";
       }, function (name) {
         value = value.concat([{ name: name, words: [], paths: [] }]);
         set(value);
-        open[name] = true;
+        open["s:" + name] = true;
         draw(name);
       }));
     };

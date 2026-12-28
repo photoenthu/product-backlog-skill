@@ -242,6 +242,8 @@ class ShownTest(Case):
             self.assertEqual(set(seen), {"file", "problem"})
             self.assertTrue(seen["problem"]["text"])
             self.assertIn(f"factory config '{self.path}' --set ", seen["problem"]["command"])
+        store.config_path(self.path).write_bytes(b"\xff\xfe")
+        self.assertIn("UTF-8", settings.shown(self.path)["problem"]["text"])
 
     def test_the_built_in_subjects_are_the_ones_in_force(self):
         def agent(seen):
@@ -361,6 +363,11 @@ class ApplyTest(Case):
             {"days": [], "start": "09:00", "end": "17:00", "tz": "UTC"}]))
         self.assertEqual(problem["key"], "blackout")
         self.assertIn("Line 1, days", problem["text"])
+
+    def test_a_refused_kind_of_digits_is_named_as_it_is(self):
+        old = store.DEFAULT_CONFIG["merge"]["classes"]
+        problem, = self.refused(("merge.classes", old, {**old, "2024": ["x" * 5000]}))
+        self.assertTrue(problem["text"].startswith("2024: "), problem["text"])
 
     def test_a_refused_size_names_the_size(self):
         levels = copy.deepcopy(at(store.DEFAULT_CONFIG, LEVELS.split(".")))

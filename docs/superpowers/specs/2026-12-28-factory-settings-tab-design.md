@@ -183,3 +183,29 @@ restart both right after the upgrade.
 7. **A refusal in the checker's words is put in plain ones** where it names the file's shape and not a
    value ("A name is lower-case letters, digits and hyphens").
 8. **A small dot on the tab** says that something in it is not saved.
+
+## Settled while building
+
+1. **A conflict says what differs, part by part**, and a part that only the other side changed is
+   taken over at once (`fsMerge`, `fsDiffers`). "Keep mine" on the table of sizes used to undo a
+   cell the operator never touched, and showed two blocks of JSON.
+2. **The kinds of change and the ticks on them are settled together.** "Take the other" on either
+   drops both. A ticked name that is no kind any more is shown, so that it can be unticked.
+3. **A refused save (400) carries the settings as they are now**, as a conflict does: the value it
+   does not fit with may be one that was changed elsewhere.
+4. **A change that equals the file is forgotten** wherever the page takes new settings.
+5. **A name that cannot be used stays in its field and holds the save.** A name typed and not added
+   yet is kept when the page is drawn again.
+6. **The Factory tab's on/off button tells the settings tab**, which loads nothing while it holds
+   unsaved changes.
+7. **The help was read against the code that uses each setting**, and 14 sentences changed: what
+   the two limits of "Pick items to work on" count, what "On its own" may close by itself, which
+   messages are not sent later, and that a long build needs a long gap between quiet times.
+   "Ask me first" on "Merge it" notes in the item's record whether the factory would have merged;
+   no screen shows it.
+8. **Two faults outside the tab were fixed on the way.** A settings file that is not UTF-8 ended the
+   request without an answer. The budget left out a month that was already compressed, which is
+   what "Compress history after: 1 month" leads to.
+9. **Tried in headless Chrome only**, on a temporary project: each kind of control, a refused save,
+   a change made elsewhere, the search, the file that cannot be read, light and dark, 1280, 820 and
+   400 pixels. Not tried: another browser, a screen reader, a phone.
