@@ -270,7 +270,7 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.26.0 ships:** the launcher, the editor's **Factory** tab, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. What only you can do for an item is on a list of [your steps](#your-steps), no build starts before the ones that come first, and each has a button that copies a prompt to walk you through it. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250), and since 0.25.0 under [What is new in 0.26.0](#what-is-new-in-0260).
+**What 0.27.0 ships:** the launcher, the editor's **Factory** tab, [a **Factory settings** tab](#factory-settings) where every setting is a form field with its help beside it, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. What only you can do for an item is on a list of [your steps](#your-steps), no build starts before the ones that come first, and each has a button that copies a prompt to walk you through it. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250), and since 0.25.0 under [What is new in 0.26.0](#what-is-new-in-0260).
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, the weekly note, or one item's groom, triage, questions, screen, drawing, build or review. Verification and the pull request are code, not runs.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
@@ -288,6 +288,33 @@ python3 skills/new-product-backlog/scripts/backlog.py factory status "$F"
 ```
 
 Factory runs never see `ANTHROPIC_API_KEY`, so they stay on your Claude subscription. Turn extra-usage credits off in your Claude account before leaving the factory unattended: a headless run can bill to them without asking, and the runner ends any run it sees doing so (see Holds below).
+
+### Factory settings
+
+The editor's **Factory settings** tab holds every setting of this project's factory as a form: a name in plain words, a line of help, and the control that fits it. On the left is the path an item takes, with what each step is set to now, then the settings for the whole factory. **Find a setting** searches the names, the help and the names in the file (`maxBudgetUsd` works too).
+
+- **Nothing changes until you save.** A bar at the bottom says what is not saved, with "Save changes" and "Discard". What you typed stays while you look at another tab, and the page warns before a reload would lose it.
+- **A value that cannot be saved is said beside its field**, and the bar takes you to it. Either every change is saved or none.
+- **A change made somewhere else is never undone.** Only what you changed is sent. If somebody changed the same setting meanwhile (the command line, another window), the page shows both values and asks which to keep.
+- **"Use the default"** stands under a simple setting that differs from its default.
+- **Changes that need your eye** has the built-in subjects too. Edit one to change it for this project, and give it back with one press.
+- **"Look for work every"** needs one command in a terminal after it is saved. The page shows it, ready to copy.
+
+What the steps are called there, and in the file `docs/backlog/factory/config.json`:
+
+| In the tab | In the file |
+|---|---|
+| Rank the backlog | `stages.prioritize` |
+| Pick items to work on | `stages.select` |
+| Check the item is ready | `stages.groom` |
+| Decide how to handle it | `stages.triage` |
+| Ask you questions | `stages.questions`, `stages.screen`, `decisions` |
+| Draw new screens | `stages.wireframe` |
+| Build it, Test it, Review it | `stages.build`, `stages.verify`, `stages.review` |
+| Merge it | `stages.merge`, `merge` |
+| Weekly note | `stages.note` |
+
+The modes `off`, `report` and `on` are "Off", "Ask me first" and "On its own". If the file cannot be read, the tab says why and gives the command that puts a repaired one back.
 
 ### The front half
 
@@ -312,7 +339,7 @@ All four ship as `off`.
 
 **When each stage runs.** Every tick, an item in the factory whose status became `shipped` moves to `done`, and a discarded one leaves. To undo a `done` the groom applied on its own in mode `on`, set the item back to `new` or `pending`: the next tick sends it back to `groom` with the concern "Reopened after the factory closed it as done", its records kept. Prioritise runs at most once a UTC day, and only when it is due: not while the outcome goals are empty, while no item is open, while a proposal waits for you in the Auto-prioritize tab, or when nothing it reads has changed since its last successful run. Selection runs once a UTC day, after the day's prioritisation is settled (it succeeded, was not needed, is off, or gave up). It takes open items that are not in the factory, not in `stages.select.exclude`, have every dependency shipped and no do-not-build-before date after today, highest priority first, then lowest id. It takes as many as the smallest of `perDay` and `limit` minus the items in the factory that are not `done`. Groom and triage then run one item per tick. To see groom and triage on real items, `select` must be `on`, or you put an item in by hand with `factory set-stage "$F" BL-012 groom`.
 
-**Switching a stage on.** Edit the config in the Factory tab's Settings panel, or at the CLI. `factory config --set` replaces the whole file, so print it first:
+**Switching a stage on.** Use the editor's [Factory settings](#factory-settings) tab, or the CLI. `factory config --set` replaces the whole file, so print it first:
 
 ```bash
 F=docs/backlog/product-backlog.json
@@ -701,7 +728,7 @@ python3 "$B" factory telegram "$F" status      # the bot, the secret, the reader
 
 `test` checks, on your bot: that it answers, that a message with buttons is sent, that a button's data of 64 bytes is accepted and of 65 refused, that your press arrives and is acknowledged, that the message can be edited, that an edit which changes nothing is refused, and what happens when two programs read at once. It prints one line per check and keeps the results in `~/.claude/product-backlog-factory/telegram-state.json` under `measured`.
 
-Last, switch Telegram on for each project that should use it: set `notify.telegram` to `"on"` in the settings, in the Factory tab's Settings panel, or by printing, editing and saving the config as under [Switching a stage on](#the-front-half).
+Last, switch Telegram on for each project that should use it: set `notify.telegram` to `"on"` in the settings: “Send messages for this project” under “Telegram messages” in the [Factory settings](#factory-settings) tab, or by printing, editing and saving the config as under [Switching a stage on](#the-front-half).
 
 **For a first try:** run `test` before `install`. Install the reader job from the installed plugin, not from a clone or a working tree: a copy outside the plugin cache stays pinned, and the job then runs whatever is edited there.
 
@@ -756,7 +783,7 @@ From 0.17.0 the factory can take an item past `build`: a model run writes the ch
 Two settings drive them, and both ship `off`:
 
 - `stages.build.mode` covers build, verify and review (they have no mode of their own). `off`: nothing is built; an item that reaches `build` waits under Ready, as before, and you build it by hand. `report`: build, verify and review run, and the item waits at `merge` with its branch unpushed; you push it with the tab's button or `factory pr "$F" BL-012 --open`. `on`: the factory pushes and opens the pull request itself.
-- `stages.merge.mode`. `off` and `report`: you merge every pull request; in `report` the pull request's line also says whether the factory would have merged it. `on`: the factory merges the pull requests that pass every gate.
+- `stages.merge.mode`. `off` and `report`: you merge every pull request; in `report` the factory also notes in the item's record (`pr.wouldMerge`) whether it would have merged it. `on`: the factory merges the pull requests that pass every gate.
 
 **What a build can and cannot reach.** A build runs `claude -p` in its own copy of the repository under `~/.product-backlog-factory/work/`, made from your remote's `main` at the moment it starts (commits that exist only on your computer are not in it). The copy has no remote and none of your other history. The run has six tools (Bash, Edit, Write, Read, Glob, Grep), and a full build (below) a seventh, Agent, limited to four roles; no web tools, no skills and none of your MCP servers, and its settings come from the launcher: Claude Code's own sandbox, writes only inside the copy, no network (unless you list hosts in `stages.build.network`), and your GitHub, ssh and netrc credentials unreadable. With `registry.npmjs.org` listed there, npm works in a build (`npm view`, `install`, `ci`, `audit`, `run`): the launcher names a cache folder of the attempt's own for it (`npm_config_cache`), because npm's usual cache is in your home folder, which a build cannot write. The cache goes when the attempt's folder goes. A dependency that npm fetches from GitHub by git does not work: github.com is not reachable from a build. Where this was seen: by hand in the kit's folder on 2026-12-24 (three small runs), and the kit's step 59 measured the cache folder itself; not yet in a build the tick started. A rule and a hook refuse `git push`, `gh` and remote changes (a command that names `gh` as a word of its own, also inside a quoted text before a space, or `launchctl` anywhere, is refused; the build is told to search with its Grep tool), but they are not what holds: the missing remote, the sandbox and the missing credentials are. After the run, code reads the branch and decides; what the model says it did decides nothing. A build fails when it changes a protected path or a version field, or changes nothing; when two of its paths are one name on a Mac's disk (they differ only in case or Unicode form, such as `AGENTS.md` and `AGENTſ.md`); when it adds or retargets a symbolic link that leads out of the repository (an absolute target, one that climbs above the root, or one whose target climbs after a name, `d/../x`); when it changes an existing test whose path is longer than 300 characters; or when a text of its result is not plain (a control or formatting character, a code fence). It is recorded, and ends auto-merge for that item, when its diff touches a [one-way door](#one-way-doors), changes an existing test, or tried to push. One model builds, chosen by triage's `complexity`:
 
@@ -784,7 +811,7 @@ No gate of its own. An allowed edit adds no path class and trips no built-in doo
 
 What you see. The pull request gains a section "Instruction files changed" before "For you to add", one line per file ("CLAUDE.md: 3 lines added, 1 removed"), and a section "Instruction lines to read" when the review found lines that are not plain. `factory prs --full` and the detail of the tab's pull-request row say "changes CLAUDE.md (+3, -1)" and, for each such line, "not plain (CLAUDE.md): the line: why". The daily digest names each item the factory merged whose build edited an instruction file ("BL-012 changed CLAUDE.md"; in minimal detail the count, "1 changed an instruction file"), because such a line can reach `main` before you read it. `factory doctor` says `build <mode>, instructions edit` in its `stages` line and adds an `instructions` note, and the Factory tab's health area has a line that says the same.
 
-To switch it on, print the config as under "Switching a stage on", change one value and set it back:
+To switch it on, choose “May update them” under “Build it” in the [Factory settings](#factory-settings) tab. Or print the config as under "Switching a stage on", change one value and set it back:
 
 ```bash
 python3 "$B" factory config "$F" > /tmp/factory-config.json
@@ -903,6 +930,16 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - An instruction edit in a folder whose name is not a plain line cannot be named in `notPlain`; the review can still call the change unfinished or ask for a person.
 - Not yet measured for instruction edits: a build the tick started that makes one, the review of one, the pull request's two sections on GitHub, the digest's line on Telegram (and whether Telegram makes the bare word `CLAUDE.md` a link: `.md` is a top-level domain, and link previews are off), how often a build edits a file when it should and when it should not, how good the review's judgement of "plain" is (no fixture of bad lines has been run against a real review), and how often two items in flight conflict on one instruction file.
 - No build of real size has run yet: its cost, its length and how often it stops as `blocked` are unmeasured, and so are `gh` and `git push` from the launchd job itself (the hand trial ticked from a terminal), `gh`'s error texts, and a repository with checks or a workflow file.
+
+### What is new in 0.27.0
+
+- **Every setting of the factory is a form now.** The editor has a fifth tab, [Factory settings](#factory-settings), in place of the box of JSON at the end of the Factory tab: plain names, help beside each one, the control that fits, and a search. The Factory tab keeps its button that switches the factory on or off.
+- **A save sends only what you changed.** The old box wrote the whole file back, so it could undo a change made meanwhile from the command line. Now a setting changed on both sides is shown with both values, and you choose.
+- **The budget counts a month that is already compressed.** With `log.compressAfterMonths` at 1, what was spent in the last days of a month was left out once the next month began.
+- **What did not change.** The settings file and its rules, `factory config`, and everything else the factory does. There is no new setting, the CLI is still 1.11 and the backlog file keeps its version, so an older copy of the plugin can read what this one writes.
+- **Restart every running editor.** A page that was open before the upgrade cannot save settings any more and asks you to reload it.
+- **What was tried, and what was not.** Every kind of field, a refused value, a change made elsewhere, a settings file that cannot be read and the search were tried in a real browser (Chrome only) on a sample project, wide and narrow, light and dark. Not tried: another browser, and a screen reader.
+- The launchers and the launchd jobs are unchanged: nothing needs installing again. Start the Telegram reader again, so that it runs the new copy (it also does that by itself within 12 hours).
 
 ### What is new in 0.26.0
 
@@ -1156,7 +1193,7 @@ The runner ends a run at once when it sees `api-billing`, `overage` or `connecto
 
 **Lean runs.** A factory run starts without your personal Claude Code set-up: only the project's settings load (`--setting-sources project`), no MCP servers beyond the ones the stage names, no claude.ai connectors, and no plugins or hooks of yours. The project's own `.claude/skills/` still load, so a stage can use the project's skills. A stage that needs a skill from a plugin lists the plugin's folder in its run spec. A stage that needs an MCP server sets both `mcpConfig` (which loads it) and `mcpServers` (which allows it); a server loaded but not allowed sets a `connectors` hold. Measured on the login probe, a lean run used 3,705 tokens where the same run with one operator's whole set-up loaded used about 77,000. A run's environment is rebuilt from a short allow-list, so an API key or a project secret never reaches it.
 
-**Settings.** In the `governor` block of `docs/backlog/factory/config.json` (also editable in the tab's settings; a config without the block takes these defaults):
+**Settings.** In the `governor` block of `docs/backlog/factory/config.json` (“Use of your Claude plan” in the [Factory settings](#factory-settings) tab; a config without the block takes these defaults):
 
 | Setting | Meaning | Default |
 |---|---|---|
@@ -1241,6 +1278,7 @@ product-backlog-skill/
 │       │   ├── gitsync.py                # the editor's batched, path-limited commits
 │       │   ├── factory.py                # the factory launcher
 │       │   ├── factory_store.py          # config, state, stop switch, lock
+│       │   ├── factory_settings.py       # the settings tab: every setting's name, help and control, and its save
 │       │   ├── factory_events.py         # event log
 │       │   ├── factory_windows.py        # blackout windows
 │       │   ├── factory_runner.py         # one headless run

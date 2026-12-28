@@ -64,11 +64,11 @@ commit goes through. Run the tests, read the result, then commit.
   probe with `typeof state !== "undefined"`; `window.state` is always `undefined`.
 - **`Page.navigate` to the same URL with a different `#hash` does not reload** (it is a
   same-document navigation). Use `Page.reload` when a CDP check needs a fresh page.
-- **Tabs are `#view-backlog`, `#view-prioritize`, `#view-factory` and `#view-decisions`**,
-  switched by `setView()` and mirrored in `location.hash` (`#prioritize`, `#factory`,
-  `#decisions`). The other pure helpers with sentinels (`prioritizePrompt`,
+- **Tabs are `#view-backlog`, `#view-prioritize`, `#view-factory`, `#view-decisions` and
+  `#view-settings`**, switched by `setView()` and mirrored in `location.hash` (`#prioritize`,
+  `#factory`, `#decisions`, `#settings`). The other pure helpers with sentinels (`prioritizePrompt`,
   `proposalDecisions`, `projectedDistribution`, `factoryHealth` and the Factory tab's `fx*`
-  helpers, the Decisions tab's `dx*` helpers) follow the same self-contained rule as
+  helpers, the Decisions tab's `dx*` helpers, the settings tab's `fs*` helpers) follow the same self-contained rule as
   `applyFilters()` and are extracted by `editor_prompts.test.mjs`. A helper that
   needs another is handed it (`dxCards` takes `dxDeadlineText` and `dxAskLines` as
   arguments), never a copy of it. A drawing's boxes are DOM (`dxDrawingEl`, no sentinels):
@@ -209,7 +209,10 @@ or a review notices and does not fix onto the backlog (spec:
 planning" and "Settled while building" sections override its earlier text). 0.26.0 gives an item
 the steps only the operator can do, and no build starts before the ones that come first (spec:
 `docs/superpowers/specs/2026-12-27-factory-your-steps-design.md`, whose "Settled while planning"
-and "Settled while building" sections override its earlier text).
+and "Settled while building" sections override its earlier text). 0.27.0 gives the factory's
+settings a tab of their own, a form in place of a box of JSON (spec:
+`docs/superpowers/specs/2026-12-28-factory-settings-tab-design.md`, whose "Settled while
+planning" and "Settled while building" sections override its earlier text).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -2412,6 +2415,37 @@ and "Settled while building" sections override its earlier text).
   runs. Not measured: a real groom naming steps, a real session started from the prompt, and the
   message on the real Telegram service. Stated limits: a step a run misses is not shown, one too many
   holds the item until it is closed, and nothing checks that a step was done.
+
+### The settings tab (a form for `config.json`)
+
+- **Where things live.** `factory_settings.py` holds every setting's name, help, control and
+  limits (`GROUPS`, `MASTER`), what the tab is sent (`shown`) and the save (`apply`). The page
+  holds no setting's name, help or limit: `FS_CONTROLS` draws one of a few kinds of control. The
+  routes are `GET` and `POST /api/factory/settings`. The rules stay in
+  `factory_store.validate_config`; the tab's limits only say a mistake sooner.
+- **A new config key needs an entry here** (only `version` has none): a test walks
+  `DEFAULT_CONFIG` and fails for a key nobody placed, and others hold every limit and choice to
+  the validator's. A help sentence says only what
+  the code does, in the voice of `factory_prompts/voice.md`, with none of `FACTORY_WORDS`:
+  read the code that uses the key before writing one.
+- **A save sends `{path, was, to}` for what changed, all or none.** A value that is neither its
+  `was` nor its `to` in the file is `Moved` (409, with the settings as they are now), and
+  problems come back beside the setting they are about (`Refused`, 400). Never send the whole
+  config: the old box did, and undid what the command line had changed meanwhile. The caller takes
+  `core.write_lock` once around `apply`, which takes none.
+- **Unsaved values live in `fsUI.draft`, and nothing redraws a control while one is typed in.**
+  `fsSync` updates the marks, the list and the bar. A load is skipped while there is a draft, and
+  an answer from before a save is dropped (`gen`).
+- **`merge.auto` follows `merge.classes`**: a kind that is renamed or deleted is renamed or
+  deleted among the ticked ones, in the same save, and "Take the other" on either drops both
+  (`fsPartner`). A ticked name that is no kind any more is still drawn, or nobody could untick it.
+- **A conflict is merged part by part first** (`fsMerge`), so "Keep mine" undoes nothing the
+  operator did not touch; `fsDiffers` says the rest in words. A 400 carries the settings too.
+  Whatever the page takes from the server drops the changes that equal it (`fsPrune`).
+- **Ask for a key of a value with `hasOwnProperty`, never `in` or a bare index**: a kind of change
+  may be called `constructor`.
+- **A subject of "Changes that need your eye" that equals the built-in one is not stored**, so a
+  later release's better list still reaches the project.
 
 ## `gitsync.py`: commit by explicit path, only ever
 

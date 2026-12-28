@@ -368,7 +368,7 @@ editor line).
    other lines about a build appear only once build is switched on.
 6. **Never switch a stage on.** Say in the report that `stages.build.mode` and
    `stages.merge.mode` stay `off` until the operator turns them on (in the editor's
-   Factory tab or with `factory config`), and that `factory doctor` checks the rest of
+   Factory settings tab or with `factory config`), and that `factory doctor` checks the rest of
    what a build needs (the sandbox, `gh`, the remote, local `main`, the job's copy of
    the code) once build is on.
 
