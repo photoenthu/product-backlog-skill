@@ -640,6 +640,23 @@ def _forget_held(state, item) -> None:
         held.pop(item, None)
 
 
+def _note_update(path, state, now) -> None:
+    """One event when this code is another version of the plugin than the last
+    tick's. The weekly note tells by it whether a trouble came back since. The
+    first tick, and a version nobody can read, say nothing. An event that
+    could not be written is tried again on the next tick."""
+    version, before = store.plugin_version(), state["plugin"]
+    if version is None or version == before:
+        return
+    if before is not None:
+        try:
+            events.append(path, "plugin-updated", now=now, **{"from": before, "to": version})
+        except OSError as e:
+            print(f"factory: could not write the event log: {e}", file=sys.stderr)
+            return
+    state["plugin"] = version
+
+
 def _quiet_event(path, type_: str, now, **fields) -> None:
     """An event from absorb(). It runs before the item's row is written, so a
     log that cannot be written must not end the tick there and turn the run
@@ -670,6 +687,7 @@ def tick(backlog_path, runner=None, now: datetime | None = None,
         set_aside = state.pop(store.RESET_NOTE, None)
         if set_aside:
             _quiet_event(path, "state-reset", clock(), file=set_aside)
+        _note_update(path, state, clock())
         state["lastTick"] = store.iso(clock())
         # A stage or job whose mode is off has no handler for this tick.
         work = (factory_stages.switched_on(cfg, stages), factory_stages.switched_on(cfg, jobs))

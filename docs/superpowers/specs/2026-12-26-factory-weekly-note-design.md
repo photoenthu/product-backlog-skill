@@ -392,3 +392,20 @@ over all three.
     `log.deleteAfterMonths` is below 5.
 67. **An added item that was closed since is said to be closed.** "This is BL-012 in the backlog now"
     left the operator looking for it among the open ones.
+
+**After the first real note (0.27.1)**
+
+68. **The tick writes `plugin-updated` (`from`, `to`) when the plugin's version is not the last
+    tick's** (`state.plugin`, `factory._note_update`). The first note of a real project
+    (28 December 2026) had three suggestions about troubles, and two of them were about something
+    0.23.1 had ended two days before. The log did not say when the code changed. One event at the
+    change is enough: any other event's version is that of the last update before it.
+69. **A sign that has not come back since is marked (`since`), never left out by code.** Releases
+    can come several a day, so "an update came after it" says little alone. `TRIES_LEAST` (5) tries
+    in which it could have happened again are needed, counted by kind: runs of the same steps that
+    worked, reviews, or built changes. Even then an update only may have fixed it.
+70. **The line names the first update after the last case and says "an update".** On the real log
+    that was 0.22.0, and the repair was in 0.23.1. Naming one as the cure would be a guess.
+71. **What the operator decided (`disagreed`, `yours`, `chance`), and a given-up item whose cause is
+    not verify, review or merge, is never marked.** No update of the factory changes the first, and
+    nothing says what a try of the second would be.

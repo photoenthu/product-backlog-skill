@@ -259,9 +259,26 @@ EMPTY_STATE = {
     # began, `seen` when a prepare last gave it. Cleared when its prepare
     # returns, or when the stage is switched off or has no item left.
     "notNow": {},
+    "plugin": None,            # the plugin's version at the last tick (plugin_version)
 }
+PLUGIN_FILE = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"
 RETRIES_HIGH = 100              # mergeRetries: a count above this is not one
 RESET_NOTE = "setAside"        # load_state(strict=True): the name a damaged file was set aside as
+
+
+def is_plugin_version(value) -> bool:
+    """Whether `value` can be a plugin's version: short, and safe to show."""
+    return isinstance(value, str) and re.fullmatch(r"[0-9A-Za-z.+-]{1,40}", value) is not None
+
+
+def plugin_version(path=PLUGIN_FILE):
+    """The version of the plugin this code belongs to, or None when it cannot
+    be told (a copy of the skill's folder alone has no plugin.json)."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    return value if is_plugin_version(value) else None
 
 
 # ---------------------------------------------------------------- paths ----
@@ -1064,6 +1081,8 @@ def load_state(backlog_path, strict: bool = False) -> dict:
     state["hold"] = hold if isinstance(hold, dict) and isinstance(hold.get("kind"), str) else None
     if not isinstance(state["shareReported"], str):
         state["shareReported"] = None
+    if not is_plugin_version(state["plugin"]):
+        state["plugin"] = None
     held = state["heldItems"]
     state["heldItems"] = {k: v for k, v in held.items() if _held_entry(k, v)} \
         if isinstance(held, dict) else {}

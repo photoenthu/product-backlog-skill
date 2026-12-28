@@ -52,6 +52,7 @@ SIGNS_MAX = 20                  # signs given to the run
 TEXTS_MAX = 3                   # recorded texts of one sign, and
 TEXT_MAX = 300                  # characters of one
 CAUSE_MAX = 160
+TRIES_LEAST = 5                 # chances to happen again before "not since the update" is said
 
 FAILED = "failed"               # work that gave nothing usable
 UNSEEN = "unseen"               # a review that was not shown everything
@@ -146,8 +147,8 @@ def _day(at):
 
 def cases(found, cfg) -> list:
     """Every case of trouble the events `found` hold, oldest first, each
-    {"kind", "cause", "at", "item" (or None), "costUsd" (or None), "text",
-    "ref"}. `text` is the recorded problem, when there is one. Two cases of
+    {"kind", "cause", "at", "item" (or None), "stage" (or None), "costUsd"
+    (or None), "text", "ref"}. `text` is the recorded problem, when there is one. Two cases of
     one sign with the same item and the same `ref` are one case (ref None:
     each counts). What the log does not say is not guessed.
 
@@ -188,7 +189,8 @@ def cases(found, cfg) -> list:
 
     def add(kind, cause, event, text=None, cost=None, ref=None):
         out.append({"kind": kind, "cause": cause, "at": event["ts"],
-                    "item": _text(event, "item"), "costUsd": cost, "text": text, "ref": ref})
+                    "item": _text(event, "item"), "stage": _text(event, "stage"),
+                    "costUsd": cost, "text": text, "ref": ref})
 
     for event in _in_order(found):
         type_, item = event["type"], _text(event, "item")
@@ -411,12 +413,44 @@ def _still(sign_cases, act, data, found) -> list:
     return [] if _holds(act, row, len(sign_cases)) else sign_cases
 
 
+def _tries(ordered, kind, group, start, end) -> int:
+    """How often, after `start` and up to `end`, the trouble of the cases
+    `group` could have happened again and did not: for work that failed the
+    runs of the same steps that worked, for a review that was not shown all
+    the reviews, for a finished change that went back or was given up on the
+    changes that were built. 0 for what no update of the factory changes."""
+    built = kind == SENT_BACK or kind == PARKED and group[0]["cause"] in ("verify", "review",
+                                                                          "merge")
+    steps = {c["stage"] for c in group}
+    return sum(1 for e in ordered if start < e["ts"] <= end and (
+        e["type"] == "run-finished" and e.get("outcome") == "ok" and _text(e, "stage") in steps
+        if kind == FAILED else e["type"] == "reviewed" if kind == UNSEEN
+        else built and e["type"] == "built"))
+
+
+def _since(ordered, kind, group, end):
+    """{"version", "at", "tries"} of the first update of the factory after the
+    last case of `group`, when there were TRIES_LEAST tries since in which it
+    did not happen again, else None. It may have fixed the trouble; nothing
+    here says that it did, so the sign is marked and never left out."""
+    last = group[-1]["at"]
+    update = next((e for e in ordered if last < e["ts"] <= end and e["type"] == "plugin-updated"
+                   and store.is_plugin_version(e.get("to")) and e["to"] != e.get("from")), None)
+    if update is None:
+        return None
+    tries = _tries(ordered, kind, group, update["ts"], end)
+    return {"version": update["to"], "at": update["ts"], "tries": tries} \
+        if tries >= TRIES_LEAST else None
+
+
 def signs(found, cfg, data, acts, start, now) -> list:
     """The signs of the period from `start` to `now`: each {"key", "kind",
     "cause", "count", "items" (ids, oldest first), "costUsd" (or None),
-    "texts"}, what happened most first and then what cost most, a chance last.
-    Pure: `found` is the log since LOG_DAYS, `acts` the note file's."""
+    "texts"}, and "since" when it has not come back since the factory was
+    updated (_since). What happened most first and then what cost most, one
+    with "since" after those without, a chance last. Pure: `found` is the log since LOG_DAYS, `acts` the note file's."""
     lo, hi = store.iso(start), store.iso(now)
+    ordered = _in_order(found)
     groups: dict = {}
     for case in cases(found, cfg):
         if lo <= case["at"] <= hi:
@@ -436,7 +470,11 @@ def signs(found, cfg, data, acts, start, now) -> list:
         out.append({"key": key, "kind": kind, "cause": cause, "count": len(group),
                     "items": items, "costUsd": round(sum(spent), 4) if spent else None,
                     "texts": _some(c["text"] for c in reversed(group))})
-    out.sort(key=lambda s: (s["kind"] == CHANCE, -s["count"], -(s["costUsd"] or 0), s["key"]))
+        since = _since(ordered, kind, group, hi)
+        if since:
+            out[-1]["since"] = since
+    out.sort(key=lambda s: (s["kind"] == CHANCE, "since" in s, -s["count"],
+                            -(s["costUsd"] or 0), s["key"]))
     return out[:SIGNS_MAX]
 
 
@@ -574,7 +612,7 @@ def period(now, last=None) -> datetime:
 #  "note":   the last note, or None: {"at", "from", "to", "run" (or None),
 #            "signs" (how many there were), "dropped", "figures",
 #            "suggestions": [{"key", "kind", "about", "keeps", "do", "name"?,
-#            "description"?, "count", "items", "costUsd"}]},
+#            "description"?, "count", "items", "costUsd", "since"? (_since's)}]},
 #  "acts":   {sign key: {"act": "added" or "dismissed", "at", "note" (the
 #            note's "at"), "count", "item"?, "createdAt"?}}}
 #
@@ -606,6 +644,14 @@ def _is_times(value) -> bool:
     return _is_count(value) and value >= 1
 
 
+def _clean_since(value):
+    """A stored `since` (_since) as this module wrote it, or None."""
+    if isinstance(value, dict) and store.is_plugin_version(value.get("version")) \
+            and _is_time(value.get("at")) and _is_times(value.get("tries")):
+        return {k: value[k] for k in ("version", "at", "tries")}
+    return None
+
+
 def _clean_suggestion(value):
     """One stored suggestion as this module wrote it, or None. Half a
     character (a lone surrogate, only by hand) is replaced: no file could hold
@@ -619,6 +665,9 @@ def _clean_suggestion(value):
     kept.update((k, store.plain_text(value[k])) for k in ("keeps", "do"))
     kept["items"] = [store.plain_text(i) for i in value["items"] if isinstance(i, str)]
     kept["costUsd"] = _cost(value)
+    since = _clean_since(value.get("since"))
+    if since:
+        kept["since"] = since
     if all(isinstance(value.get(k), str) and value[k].strip() for k in ("name", "description")):
         kept.update((k, store.plain_text(value[k])) for k in ("name", "description"))
     return kept
@@ -884,6 +933,8 @@ def _input(cfg, data, backlog_path, context) -> dict:
             "items": [{"id": i, "name": fgit.clean(rows[i].get("name"), NAME_MAX)
                        if i in rows else ""} for i in sign["items"]],
             "recorded": _some([*sign["texts"], *(t for row in of for t in _row_texts(sign, row))])})
+        if "since" in sign:
+            given[-1]["since"] = sign["since"]
     merge = cfg.get("merge") or {}
     return {"from": store.iso(start), "to": store.iso(now), "signs": given,
             "figures": figures(log, cfg, data, start, now),
@@ -937,6 +988,9 @@ def kept(result, given) -> tuple:
                "keeps": _said(entry.get("keeps"), KEEPS_MAX) or sign["what"], "do": do,
                "count": sign["count"], "items": [i["id"] for i in sign["items"]],
                "costUsd": sign["costUsd"]}
+        since = _clean_since(sign.get("since"))
+        if since:
+            one["since"] = since
         name = _said(entry.get("name"), NAME_MAX)
         description = _said(entry.get("description"), DESCRIPTION_MAX)
         if one["about"] == "project" and name and description:
@@ -1008,6 +1062,13 @@ def _standing(suggestion, record, data):
 
 def _local_day(at) -> str:
     return asks.long_day(_day(at))
+
+
+def _line(one) -> str:
+    """The line of numbers under the suggestion `one`: all of it is code's."""
+    since = one.get("since")
+    return asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"],
+                          since and dict(since, day=_local_day(since["at"])))
 
 
 def _next_look(record, now):
@@ -1091,7 +1152,7 @@ def _shown_note(record, data, on) -> dict:
     groups: dict = {}
     for n, one in enumerate(_in_view(note), 1):
         act = _standing(one, record, data)
-        line = asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"])
+        line = _line(one)
         project = one["about"] == "project"
         settled = None
         if act is not None:
@@ -1182,7 +1243,7 @@ def add(backlog_path, cfg, key, note_at, now) -> dict:
                 "line": None, "events": []}
     if "name" not in one:
         raise core.BacklogError(asks.NOTE["not addable"])
-    line = asks.sign_line(one["kind"], one["count"], one["items"], one["costUsd"])
+    line = _line(one)
     origin = asks.NOTE["origin"].format(day=_local_day(note_at), line=line)
     stamp = now.astimezone(core.ET).isoformat(timespec="seconds")     # as core.now_iso
     item = core.add_item(data, name=one["name"], _now=stamp,

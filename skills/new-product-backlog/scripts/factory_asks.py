@@ -2383,6 +2383,8 @@ NOTE = {
     "added, closed": "This was added to the backlog as {item}, which is closed now.",
     "dismissed": "You said this is not worth it. It comes back only when it happens at least {n} "
                  "times.",
+    "since": "It has not happened again since the factory was updated on {day} (to {version}), "
+             "in {tries} tries, so an update may have fixed it.",
     "origin": "From the factory's weekly note of {day}. {line}",
     "copy": "{keeps}\n{do}\n{line}\nFrom the factory's weekly note of {day}.",
     "changed": "there is another note since you looked: look at it again",
@@ -2442,10 +2444,11 @@ def _times(n) -> str:
     return "once" if n == 1 else "twice" if n == 2 else f"{_number(n)} times"
 
 
-def sign_line(kind, count, items, cost=None) -> str:
+def sign_line(kind, count, items, cost=None, since=None) -> str:
     """The line under a suggestion: how often it happened, to which items,
     and what it cost when that is known. `items` are ids, most recent last.
-    Never raises."""
+    `since` ({"version", "day", "tries"}, or None): it has not come back since
+    the factory was updated. Never raises for the first four."""
     count = count if _whole(count) else 0
     items = items if isinstance(items, (list, tuple)) else []
     names = [store.one_line(i, ID_SHOWN) for i in items if isinstance(i, str)][::-1]
@@ -2462,6 +2465,8 @@ def sign_line(kind, count, items, cost=None) -> str:
     said += "."
     if _amount(cost) and cost >= 0.005:
         said += f" It cost {_money(cost)}."
+    if since:
+        said += " " + NOTE["since"].format(**since)
     return said
 
 

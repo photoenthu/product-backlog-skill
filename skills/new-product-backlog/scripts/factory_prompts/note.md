@@ -18,6 +18,9 @@ Nothing is changed because of what you write. The operator reads it and decides.
      - `count`, `items` and `costUsd`: how often, to which items, and what it cost in
        dollars when that is known.
      - `recorded`: what was recorded when it happened. The best clue to the cause.
+     - `since`: only there when it has not happened again since the factory itself was updated:
+       to which `version`, when (`at`), and in how many `tries` it could have happened again
+       and did not. That update, or a later one, may have fixed it.
      - `key`: a value for the launcher, not for you. Ignore it.
    - `figures`: what became of the work from `from` to `to`.
    - `settings`: `merges` says whether the factory may merge by itself at all, and
@@ -54,6 +57,9 @@ Each is about exactly one sign, and no two about the same one.
   one press. `name` says the change in at most 120 characters. `description` says what to
   change, where, and how to tell that it is done, as one paragraph of at most 1000
   characters. Whoever builds it has not read this note.
+
+A sign with `since` may be over. Write about it only when you find its cause still in this
+repository, and after the suggestions about the others. One about the factory itself gets none.
 
 Do not advise to loosen a check only because it stopped something: ask first whether it was
 right to. Never suggest to skip a test, a review or the operator's own decision.

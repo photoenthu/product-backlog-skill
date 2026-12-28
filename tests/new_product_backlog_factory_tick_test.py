@@ -228,6 +228,61 @@ class StateFileTest(Project):
         self.assertNotIn(store.RESET_NOTE, json.loads(store.state_path(self.path).read_text()))
 
 
+class PluginUpdateTest(Project):
+    """The tick writes one event when the plugin's version is another one than
+    at the last tick: the weekly note tells an old trouble from a new one by it."""
+
+    def at(self, version, **more):
+        with mock.patch.object(store, "plugin_version", return_value=version):
+            self.tick(**more)
+        return [(e["from"], e["to"]) for e in reversed(events.recent(self.path, 50))
+                if e["type"] == "plugin-updated"]
+
+    def test_the_first_tick_only_remembers_it(self):
+        self.assertEqual(self.at("0.27.0"), [])
+        self.assertEqual(self.state()["plugin"], "0.27.0")
+
+    def test_another_version_is_one_event(self):
+        self.at("0.27.0")
+        self.assertEqual(self.at("0.28.0"), [("0.27.0", "0.28.0")])
+        self.assertEqual(self.at("0.28.0"), [("0.27.0", "0.28.0")])
+
+    def test_a_version_nobody_can_read_changes_nothing(self):
+        self.at("0.27.0")
+        self.assertEqual(self.at(None), [])
+        self.assertEqual(self.state()["plugin"], "0.27.0")
+
+    def test_an_event_that_cannot_be_written_is_tried_again(self):
+        self.at("0.27.0")
+        real = events.append
+
+        def refuse(path, type_, *args, **fields):
+            if type_ == "plugin-updated":
+                raise OSError("disk full")
+            return real(path, type_, *args, **fields)
+        with mock.patch.object(events, "append", refuse), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.at("0.28.0"), [])
+        self.assertEqual(self.at("0.28.0"), [("0.27.0", "0.28.0")])
+
+    def test_a_damaged_memory_is_as_none(self):
+        store.save_state(self.path, dict(self.state(), plugin=["x"]))
+        self.assertEqual(self.at("0.28.0"), [])
+
+    def test_the_version_is_the_plugins_own(self):
+        plugin = json.loads((SCRIPTS.parents[2] / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual(store.plugin_version(), plugin["version"])
+
+    def test_a_file_that_holds_none_is_none(self):
+        for text in (None, "{", "[]", "{}", '{"version": 5}', '{"version": "a\\nb"}',
+                     '{"version": "%s"}' % ("9" * 99)):
+            file = self.root / "plugin.json"
+            file.unlink(missing_ok=True)
+            if text is not None:
+                file.write_text(text)
+            self.assertIsNone(store.plugin_version(file), text)
+
+
 class MissingBacklogTest(Project):
     def test_a_tick_on_a_backlog_that_is_gone_creates_nothing(self):
         gone = self.root / "elsewhere" / "docs" / "backlog" / "product-backlog.json"

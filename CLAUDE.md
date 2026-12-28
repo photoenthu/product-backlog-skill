@@ -2220,6 +2220,16 @@ planning" and "Settled while building" sections override its earlier text).
   to accept (`NOTHING_TO_ACCEPT`: every reason of `asks.CARDS` with no `accept` sentence) is not
   counted, neither as a sign nor in the figures. `review-settled` of a send-back holds the card's
   `reason` for it; an event from before that is judged by the `build-blocked` in front of it.
+- **A trouble that has not come back since the plugin was updated is marked (`since`), never hidden
+  by code.** The tick writes `plugin-updated` (`from`, `to`) when `store.plugin_version()` is not
+  `state["plugin"]`; the first sight of a version writes none. `_since` needs `TRIES_LEAST` (5)
+  tries after the first update that follows the last case, counted by kind (`_tries`: ok runs of the
+  same steps, `reviewed`, `built`). Such a sign comes after the others, `sign_line` says it, and the
+  prompt tells the run to leave it out unless its cause is still in the repository. Why: two of the
+  first real note's suggestions were about what 0.23.1 had already ended. Why not hide it: releases
+  can come several a day, so an update alone proves nothing, and the sentence says "an update may
+  have fixed it" because the first one is often not the one that did. Unseen: a real note with the
+  mark.
 - **`escalated` beside `withheld`** counts as a reason the pull request came to the operator only
   when the review's event names another cause (`offDrawing`, `undrawn`, `notPlain`, `unfinished`, or
   the verdict `escalate`). Alone it is the sign `unseen` said twice.

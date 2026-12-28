@@ -72,6 +72,80 @@ def kinds(found, **more):
     return [(s["kind"], s["cause"], s["count"]) for s in signs(found, **more)]
 
 
+class SinceTest(unittest.TestCase):
+    """A trouble that has not come back since the factory was updated says so
+    (`since`), once there was work in which it could have."""
+
+    LINE = {"version": "0.28.0", "tries": 5}
+
+    def failed(self, *days, stage="review"):
+        return [event("stage-failed", d, item="BL-001", stage=stage, error=FENCE) for d in days]
+
+    def updated(self, days=3.0, to="0.28.0", **more):
+        return event("plugin-updated", days, **dict({"from": "0.27.0", "to": to}, **more))
+
+    def tries(self, n=5, type_="run-finished", days=2.0, **fields):
+        fields = fields or {"stage": "review", "outcome": "ok"}
+        return [event(type_, days - k / 100, item="BL-002", **fields) for k in range(n)]
+
+    def since(self, found, **more):
+        [sign] = [s for s in signs(found, **more) if s["kind"] != "chance"]
+        return sign.get("since")
+
+    def test_quiet_since_the_update_with_enough_tries(self):
+        found = self.failed(5, 4) + [self.updated()] + self.tries()
+        self.assertEqual(self.since(found), dict(self.LINE, at=found[2]["ts"]))
+
+    def test_too_few_tries_say_nothing(self):
+        self.assertIsNone(self.since(self.failed(5, 4) + [self.updated()] + self.tries(4)))
+
+    def test_once_after_the_update_it_is_not_quiet(self):
+        self.assertIsNone(self.since(self.failed(5, 1) + [self.updated()] + self.tries()))
+
+    def test_without_an_update_nothing_is_said(self):
+        self.assertIsNone(self.since(self.failed(5, 4) + self.tries()))
+
+    def test_the_first_update_after_the_last_case_counts(self):
+        found = self.failed(5, 4) + [self.updated(4.5, "0.27.1"), self.updated(3, "0.28.0"),
+                                     self.updated(1.5, "0.29.0")] + self.tries()
+        self.assertEqual(self.since(found)["version"], "0.28.0")
+
+    def test_only_work_in_which_it_could_have_happened_is_a_try(self):
+        other = [dict(stage="groom", outcome="ok"), dict(stage="review", outcome="stopped"),
+                 dict(stage="review", outcome="error")]
+        for fields in other:
+            found = self.failed(5, 4) + [self.updated()] + self.tries(9, **fields)
+            self.assertIsNone(self.since(found), fields)
+
+    def test_what_a_try_is_for_each_kind(self):
+        for trouble, type_ in ((dict(type_="reviewed", withheld=1), "reviewed"),
+                               (dict(type_="sent-back-to-build", **{"from": "merge"}), "built"),
+                               (dict(type_="item-parked", stage="merge", reason="closed"),
+                                "built")):
+            cases = [event(days=d, item="BL-001", **trouble) for d in (5, 4)]
+            found = cases + [self.updated()] + self.tries(5, type_, verdict="pass")
+            self.assertEqual(self.since(found)["tries"], 5, type_)
+            found = cases + [self.updated()] + self.tries(5)
+            self.assertIsNone(self.since(found), type_)
+
+    def test_what_the_operator_decides_is_no_matter_of_an_update(self):
+        found = [event("pr-sent-back", d, item="BL-001") for d in (5, 4)]
+        found += [self.updated()] + self.tries() + self.tries(5, "built")
+        self.assertIsNone(self.since(found))
+
+    def test_a_damaged_update_is_none(self):
+        for bad in (dict(to=None), dict(to=5), dict(to="0.27.0"), dict(to="x\ny"),
+                    dict(to="9" * 99)):
+            found = self.failed(5, 4) + [self.updated(**bad)] + self.tries()
+            self.assertIsNone(self.since(found), bad)
+
+    def test_what_still_happens_comes_first(self):
+        found = self.failed(6, 5, 4) + [self.updated()] + self.tries()
+        found += [event("sent-back-to-build", d, item="BL-003", **{"from": "merge"})
+                  for d in (2, 1)]
+        self.assertEqual([s["kind"] for s in signs(found)], ["sent-back", "failed"])
+
+
 class ComparableTest(unittest.TestCase):
     def test_the_same_trouble_is_one_cause_whatever_it_names(self):
         for one, other in (
@@ -611,6 +685,13 @@ class WordsTest(unittest.TestCase):
                          "10 in a row, on BL-001.")
         self.assertEqual(asks.sign_line("failed", 2, [], 0.001), "This happened twice.")
 
+    def test_the_line_says_when_an_update_may_have_fixed_it(self):
+        since = {"version": "0.28.0", "day": "30 December 2026", "tries": 7}
+        self.assertEqual(asks.sign_line("failed", 2, ["BL-013"], 2.0108, since),
+                         "This happened twice, on BL-013. It cost $2.01. It has not happened "
+                         "again since the factory was updated on 30 December 2026 (to 0.28.0), "
+                         "in 7 tries, so an update may have fixed it.")
+
     def test_the_two_lines_about_the_work(self):
         full = {"merged": 3, "mergedByYou": 2, "sentBack": 1, "parked": 1, "failed": 2,
                 "disagreed": 1, "costUsd": 12.5, "costBy": [["build", 9.0], ["review", 3.5]],
@@ -1019,6 +1100,40 @@ class LookTest(Project):
                                              store.DEFAULT_CONFIG["merge"]["auto"]})
         self.assertEqual(given["figures"]["merged"], 0)
 
+    def test_a_trouble_an_update_may_have_fixed_is_marked_to_the_end(self):
+        """From the log to the run, the stored note, the shown line and the item."""
+        self.store_record()
+        self.happened(*(event("stage-failed", d, item="BL-001", stage="review", error=FENCE)
+                        for d in (5, 4)),
+                      event("plugin-updated", 3, to="0.28.0", **{"from": "0.27.0"}),
+                      *(event("run-finished", 2 - n / 100, item="BL-002", stage="review",
+                              outcome="ok") for n in range(6)))
+        self.answer["suggestions"][0].update(about="project", name="Mind it", description="So.")
+        self.tick()
+        since = {"version": "0.28.0", "at": store.iso(NOW - timedelta(days=3)), "tries": 6}
+        self.assertEqual(self.inputs[0]["signs"][0]["since"], since)
+        self.assertEqual(self.stored()["note"]["suggestions"][0]["since"], since)
+        shown = note.shown(self.path, self.cfg, core.load(self.path), {}, NOW)
+        [one] = shown["note"]["groups"][0]["suggestions"]
+        said = ("It has not happened again since the factory was updated on 25 December 2026 "
+                "(to 0.28.0), in 6 tries, so an update may have fixed it.")
+        self.assertIn(said, one["line"])
+        with core.write_lock(self.path):
+            note.add(self.path, self.cfg, one["sign"], shown["note"]["at"], NOW)
+        self.assertIn(said, core.load(self.path)["items"][0]["description"])
+
+    def test_a_damaged_mark_is_left_out_and_costs_nothing_else(self):
+        good = {"key": "failed-1", "kind": "failed", "about": "factory", "keeps": "K.",
+                "do": "D.", "count": 2, "items": ["BL-001"], "costUsd": None}
+        at = store.iso(NOW)
+        self.assertEqual(note._clean_suggestion(
+            dict(good, since={"version": "0.28.0", "at": at, "tries": 5, "x": 1}))["since"],
+            {"version": "0.28.0", "at": at, "tries": 5})
+        for bad in (None, 5, {}, {"version": "a\nb", "at": at, "tries": 5},
+                    {"version": "1", "at": "soon", "tries": 5},
+                    {"version": "1", "at": at, "tries": 0}):
+            self.assertEqual(note._clean_suggestion(dict(good, since=bad)), good, bad)
+
     def assert_done(self, now):
         stored, said = self.stored(), self.written()
         self.assertIsNotNone(note._due(self.cfg, {"items": []}, {}, now, self.path))
@@ -1354,7 +1469,7 @@ class PromptTest(unittest.TestCase):
     def test_it_names_what_it_reads_and_what_it_returns(self):
         text = self.text()
         for key in ("signs", "id", "kind", "what", "count", "items", "costUsd", "recorded", "key",
-                    "figures", "from", "to", "settings", "merges", "mergesAlone",
+                    "since", "version", "at", "tries", "figures", "from", "to", "settings", "merges", "mergesAlone",
                     "previousProblem", "suggestions",
                     *note.NOTE_SCHEMA["properties"]["suggestions"]["items"]["properties"],
                     *note.ABOUT, note.CHANCE):
