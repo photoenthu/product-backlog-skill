@@ -165,3 +165,21 @@ restart both right after the upgrade.
 
 - Presets ("careful", "hands-free"), a history of changes, or copying settings to another project.
 - Changing a setting from Telegram.
+
+## Settled while planning
+
+1. **A refused save (409) carries the settings as they are now**, and the names of those that moved.
+   The page keeps the operator's unsaved values, marks those settings, and offers "Keep mine" and
+   "Take the other". Save waits for that choice.
+2. **A value somebody else already set to the same thing is no conflict.**
+3. **The save answers with the settings, not with the factory's status**, which may spend seconds on
+   git. The Factory tab's on/off button asks for the status after it.
+4. **The old address stays, as a refusal** (`PUT /api/factory/config`, 410), so that a page left open
+   from before is told to reload and not only "not found". The other way round, a new page beside an
+   editor that was not restarted says to restart it.
+5. **Blank lines and spaces around a line are dropped** from a list before it is compared or sent.
+6. **A new name counts when the field is left**, not at each letter: two kinds of change with one name
+   for a moment would be one.
+7. **A refusal in the checker's words is put in plain ones** where it names the file's shape and not a
+   value ("A name is lower-case letters, digits and hyphens").
+8. **A small dot on the tab** says that something in it is not saved.
