@@ -261,7 +261,10 @@ class ShownTest(Case):
                 if t["id"] == topic][0].get("note")
 
     def test_the_telegram_topic_says_whether_a_bot_is_set_up(self):
-        self.assertIn(f"factory telegram '{self.path}' setup", self.note("telegram"))
+        self.assertIn("No bot is set up", self.note("telegram"))
+        topic = next(t for g in settings.shown(self.path)["groups"] for t in g["topics"]
+                     if t["id"] == "telegram")
+        self.assertTrue(topic["command"].endswith(f"factory telegram '{self.path}' setup"))
         secret = {"token": "123:very-secret", "senderId": 42, "chatId": 43,
                   "botUsername": "a_bot"}
         with mock.patch.object(telegram, "load_secret", return_value=secret):
@@ -439,7 +442,8 @@ class PageTest(unittest.TestCase):
 
     def test_what_a_field_shows_comes_back_as_the_same_number(self):
         cases = [{"limit": limit, "value": value} for _n, limit, _c in numbers()
-                 for value in (limit["min"], limit["max"] or 7, limit["min"] * 7)]
+                 for value in (limit["min"], limit["max"] or 7,
+                               min(limit["min"] * 7, limit["max"] or 7))]
         got = run_tab(["fsNumber", "fsNumberText"],
                       "fsNumber(c.limit, fsNumberText(c.limit, c.value))", cases)
         for case, answer in zip(cases, got):

@@ -28,7 +28,6 @@ const prioritizePrompt = extract("prioritizePrompt");
 const proposalDecisions = extract("proposalDecisions");
 const projectedDistribution = extract("projectedDistribution");
 const factoryHealth = extract("factoryHealth");
-const fxDraftAfterToggle = extract("fxDraftAfterToggle");
 const fxBudgetRows = extract("fxBudgetRows");
 const fxHoldResumable = extract("fxHoldResumable");
 const fxReviewCard = extract("fxReviewCard");
@@ -39,7 +38,6 @@ const fxShareText = extract("fxShareText");
 const fxDailyText = extract("fxDailyText");
 const fxParkedRows = extract("fxParkedRows");
 const fxEventText = extract("fxEventText");
-const fxDraftAfterRemove = extract("fxDraftAfterRemove");
 const dxCards = extract("dxCards");
 const dxDeadlineText = extract("dxDeadlineText");
 const dxAskLines = extract("dxAskLines");
@@ -105,15 +103,17 @@ assert.doesNotThrow(
 // looks at the helper's own definition. `>=` rather than `=== 2` because a
 // helper legitimately gaining a second call site later must not fail this.
 for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBacklogIds",
-                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxDraftAfterToggle", "fxBudgetRows",
+                    "prioritizePrompt", "proposalDecisions", "projectedDistribution", "factoryHealth", "fxBudgetRows",
                     "fxHoldResumable", "fxReviewCard", "fxReadyRows", "fxStaleRows", "fxShareText",
-                    "fxDailyText", "fxParkedRows", "fxEventText", "fxDraftAfterRemove",
+                    "fxDailyText", "fxParkedRows", "fxEventText",
                     "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows", "dxDrawable", "dxRefusedText", "dxDrawingLeft",
                     "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText", "fxPausedDrawings",
-                    "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "stepPrompt"]) {
+                    "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "stepPrompt",
+                    "fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges", "fsProblem",
+                    "fsSearch", "fsRename", "fsSubjects", "fsValueText"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
   assert.ok(
     occurrences >= 2,
@@ -620,30 +620,96 @@ assert.equal(factoryHealth(fx({
   config: { enabled: true, tickMinutes: 10, probe: { enabled: true } },
   state: { lastTick: "2026-12-14T14:55:00Z", run: null, probe: { at: "x", ok: false, error: "old" } } }), T).state, "error");
 
-/* ---------- fxDraftAfterToggle: the settings box follows the on/off switch ---------- */
-const draftIn = JSON.stringify({ enabled: true, tickMinutes: 12, blackout: [] }, null, 2);
-const draftOut = JSON.parse(fxDraftAfterToggle(draftIn, false));
-assert.equal(draftOut.enabled, false);
-assert.equal(draftOut.tickMinutes, 12);
-assert.deepEqual(draftOut.blackout, []);
-assert.equal(JSON.parse(fxDraftAfterToggle(JSON.stringify({ tickMinutes: 5 }), true)).enabled, true);
-for (const bad of ["{ not json", "[]", "null", "7", "\"x\"", ""]) {
-  assert.equal(fxDraftAfterToggle(bad, false), bad);
+/* ---------- Factory settings: the helpers of the settings tab ----------
+   Whether fsNumber takes what the validator takes is tested from Python, on every
+   number the tab has (new_product_backlog_factory_settings_test.py). */
+const [fsNumber, fsNumberText, fsClean, fsSame, fsAt, fsChanges, fsProblem, fsSearch, fsRename,
+       fsSubjects, fsValueText] = ["fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges",
+       "fsProblem", "fsSearch", "fsRename", "fsSubjects", "fsValueText"].map(extract);
+const whole = { min: 0, max: 50, whole: true, scale: 1 };
+const seconds = { min: 30, max: 14400, whole: true, scale: 60, unit: "minutes" };
+assert.deepEqual(fsNumber(whole, " 4 "), { value: 4 });
+for (const bad of ["", " ", "x", "-1", "51", "1.5", "1e1", "0x1", "1,5", "Infinity"]) {
+  assert.equal(fsNumber(whole, bad).problem, "Enter a whole number from 0 to 50.", bad);
+}
+assert.deepEqual(fsNumber(seconds, "1.5"), { value: 90 });
+assert.equal(fsNumber(seconds, "0").problem, "Enter a number of minutes from 0.5 to 240.");
+assert.equal(fsNumber({ min: 0.01, max: null, whole: false, scale: 1 }, "0").problem, "Enter an amount of at least 0.01.");
+assert.equal(fsNumberText(seconds, 100), "1.67");
+assert.deepEqual(fsNumber(seconds, "1.67"), { value: 100 });
+assert.equal(fsNumberText(whole, "4x"), "4x");         // typed badly: kept as typed
+
+assert.deepEqual(fsClean("lines", [" a ", "", "  "]), ["a"]);
+assert.deepEqual(fsClean("commands", [{ name: "", run: " ", timeoutSeconds: 5 }, { name: " t", run: "x ", timeoutSeconds: 5 }]),
+                 [{ name: "t", run: "x", timeoutSeconds: 5 }]);
+assert.deepEqual(fsClean("subjects", [{ name: "a", words: ["", "w "], paths: [""] }]), [{ name: "a", words: ["w"], paths: [] }]);
+assert.deepEqual(fsClean("kinds", { docs: ["d ", ""] }), { docs: ["d"] });
+assert.equal(fsClean("number", 4), 4);
+assert.ok(fsSame({ a: 1, b: [1, { c: null }] }, { b: [1, { c: null }], a: 1 }));
+for (const [a, b] of [[1, true], [[], {}], [{ a: 1 }, { b: 1 }], [[1, 2], [2, 1]], [null, {}], [{ a: 1 }, { a: 1, b: 2 }]]) {
+  assert.equal(fsSame(a, b), false, JSON.stringify([a, b]));
 }
 
-/* ---------- fxDraftAfterRemove: a draft keeps a Remove's exclusion ---------- */
-const removeIn = JSON.stringify({ enabled: true, stages: { select: { mode: "on", exclude: [] },
-  groom: { mode: "report" } } }, null, 2);
-const removeOut = JSON.parse(fxDraftAfterRemove(removeIn, ["BL-003", "BL-007"]));
-assert.deepEqual(removeOut.stages.select.exclude, ["BL-003", "BL-007"]);
-assert.equal(removeOut.stages.select.mode, "on");
-assert.equal(removeOut.stages.groom.mode, "report");
-assert.equal(removeOut.enabled, true);
-for (const bad of ["{ not json", "[]", "null", "7", "", JSON.stringify({ tickMinutes: 5 }),
-                   JSON.stringify({ stages: [] }), JSON.stringify({ stages: { select: "on" } })]) {
-  assert.equal(fxDraftAfterRemove(bad, ["BL-003"]), bad);
+const fsSetting = (path, control, more) => ({ path: path.split("."), control, label: path, help: "", ...more });
+const fsList = [fsSetting("on", "switch"), fsSetting("a.n", "number", whole), fsSetting("a.list", "lines")];
+const fsConfig = { on: false, a: { n: 3, list: ["x"] } };
+assert.deepEqual(fsChanges(fsList, fsConfig, {}, fsAt, fsClean, fsSame), []);
+assert.deepEqual(fsChanges(fsList, fsConfig, { on: true, "a.n": 3, "a.list": ["x", ""] }, fsAt, fsClean, fsSame),
+                 [{ path: ["on"], was: false, to: true }]);
+assert.deepEqual(fsChanges(fsList, fsConfig, { "a.list": [] }, fsAt, fsClean, fsSame),
+                 [{ path: ["a", "list"], was: ["x"], to: [] }]);
+
+assert.equal(fsProblem(fsList[1], 4, fsNumber), "");
+assert.equal(fsProblem(fsList[1], "4x", fsNumber), "Enter a whole number from 0 to 50.");
+assert.equal(fsProblem(fsSetting("l", "levels", { rows: [["s", "Small"]], columns: [{ key: "n", label: "Most steps", control: "number", ...whole }] }),
+                       { s: { n: "z" } }, fsNumber), "Small, most steps: enter a whole number from 0 to 50.");
+assert.match(fsProblem(fsSetting("c", "commands", { limit: seconds }), [{ timeoutSeconds: 60 }, { timeoutSeconds: "" }], fsNumber), /^Line 2: enter/);
+assert.match(fsProblem(fsSetting("p", "pairs", { limit: whole, options: [["opus", "Opus"]] }), { opus: "?" }, fsNumber), /^Opus: enter/);
+const fsWindow = { days: ["mon"], start: "09:00", end: "17:00", tz: "UTC" };
+for (const [change, said] of [[{}, ""], [{ days: [] }, "Line 1: choose at least one day."], [{ end: "" }, "Line 1: enter both times."],
+                              [{ end: "09:00" }, "Line 1: the two times must differ."]]) {
+  assert.equal(fsProblem(fsSetting("w", "windows"), [{ ...fsWindow, ...change }], fsNumber), said);
 }
-assert.equal(fxDraftAfterRemove(removeIn, "BL-003"), removeIn);   // not a list: left alone
+assert.equal(fsProblem(fsSetting("t", "time"), "", fsNumber), "Enter a time.");
+
+const fsMode = fsSetting("stages.build.mode", "switch", { label: "Build it", options: [["off", "Off", "Nothing is built."]] });
+const fsGroups = [{ name: "g", topics: [
+  { id: "build", name: "Build it", sum: "Writes the change.", mode: fsMode,
+    settings: [fsSetting("stages.build.maxRework", "number", { label: "Times to try again", help: "After this it stops." })] },
+  { id: "merge", name: "Merge it", sum: "Merges.", settings: [
+    fsSetting("merge.method", "choice", { label: "How commits are merged", help: "Pick one.", options: [["squash", "As one commit"]] })] }] }];
+const fsHits = (q) => fsSearch(fsGroups, q).map((hit) => [hit.id, ...hit.keys]);
+assert.deepEqual(fsHits("  "), []);
+assert.deepEqual(fsHits("AGAIN try"), [["build", "stages.build.maxRework"]]);          // every word, any order
+assert.deepEqual(fsHits("maxrework"), [["build", "stages.build.maxRework"]]);          // the name in the file
+assert.deepEqual(fsHits("one commit"), [["merge", "merge.method"]]);                   // a choice
+assert.deepEqual(fsHits("build it"), [["build", "stages.build.mode", "stages.build.maxRework"]]);
+assert.deepEqual(fsHits("nothing is built"), [["build", "stages.build.mode"]]);        // what a choice means
+assert.deepEqual(fsHits("zebra"), []);
+
+assert.deepEqual(Object.keys(fsRename({ a: 1, b: 2, c: 3 }, "b", "z")), ["a", "z", "c"]);
+assert.equal(fsRename({ a: 1, b: 2 }, "b", "a"), null);
+assert.equal(fsRename({ a: 1 }, "a", ""), null);
+assert.equal(fsRename({ a: 1 }, "a", "__proto__"), null);
+
+const fsBase = [{ name: "money", title: "Money", words: ["pay"], paths: ["**/pay/**"] }];
+const fsCopied = fsSubjects([], fsBase, "money", "words", ["pay", "coins"]);
+assert.deepEqual(fsCopied, [{ name: "money", words: ["pay", "coins"], paths: ["**/pay/**"] }]);
+assert.deepEqual(fsSubjects(fsCopied, fsBase, "money", "words", ["pay"]), []);         // as built in: no copy
+assert.deepEqual(fsBase[0].words, ["pay"]);
+assert.deepEqual(fsSubjects([{ name: "own", words: [], paths: [] }], fsBase, "own", "paths", ["x"]),
+                 [{ name: "own", words: [], paths: ["x"] }]);
+
+assert.equal(fsValueText(fsSetting("a", "number", seconds), 90, fsNumberText), "1.5 minutes");
+assert.equal(fsValueText(fsSetting("a", "number", { ...whole, unit: "%" }), 80, fsNumberText), "80%");
+assert.equal(fsValueText(fsSetting("a", "number", { ...whole, unit: "times" }), 1, fsNumberText), "1 time");
+assert.equal(fsValueText(fsSetting("a", "number", { ...whole, unit: "tries" }), 1, fsNumberText), "1 try");
+assert.equal(fsValueText(fsSetting("a", "number", { ...whole, unit: "tries" }), 2, fsNumberText), "2 tries");
+assert.equal(fsValueText(fsSetting("a", "number", { ...whole, prefix: "$" }), 3, fsNumberText), "$3");
+assert.equal(fsValueText(fsSetting("a", "switch", { options: [[true, "On"]] }), true, fsNumberText), "On");
+assert.equal(fsValueText(fsSetting("a", "lines"), [], fsNumberText), "nothing");
+assert.equal(fsValueText(fsSetting("a", "lines"), ["x", "y"], fsNumberText), "x, y");
+assert.equal(fsValueText(fsSetting("a", "kinds"), { docs: ["d"] }, fsNumberText), '{"docs":["d"]}');
 
 /* ---------- fxEventText: what the Recent events panel says ---------- */
 assert.equal(fxEventText({ type: "selected", items: ["BL-001", "BL-002"] }),

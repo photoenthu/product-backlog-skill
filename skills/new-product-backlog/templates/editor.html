@@ -18,6 +18,7 @@
   --bg:        #eef1f8;
   --surface:   #ffffff;
   --surface-2: #f4f6fb;
+  --scheme: light;
   --surface-3: #e9edf6;
   --border:    #d3dae8;
   --border-2:  #c2cbdd;
@@ -51,6 +52,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
+    --scheme: dark;
     --bg:        #0a0e17;
     --surface:   #131a28;
     --surface-2: #1a2333;
@@ -87,6 +89,7 @@
 
 /* Explicit overrides win regardless of OS preference. */
 :root[data-theme="light"] {
+  --scheme: light;
   --bg:#eef1f8; --surface:#ffffff; --surface-2:#f4f6fb; --surface-3:#e9edf6;
   --border:#d3dae8; --border-2:#c2cbdd; --text:#182338; --muted:#5c6b85; --faint:#8794ac;
   --accent:#5646f0; --accent-2:#7c74ff; --accent-ink:#ffffff; --focus:#5646f0; --chip-bg:#f4f6fb;
@@ -96,6 +99,7 @@
   --shadow: 0 1px 2px rgba(20,30,55,.06), 0 12px 32px rgba(20,30,55,.10);
 }
 :root[data-theme="dark"] {
+  --scheme: dark;
   --bg:#0a0e17; --surface:#131a28; --surface-2:#1a2333; --surface-3:#202b3e;
   --border:#2a3547; --border-2:#384660; --text:#e6ecf6; --muted:#93a1bb; --faint:#63718c;
   --accent:#7c74ff; --accent-2:#9a93ff; --accent-ink:#0a0e17; --focus:#9a93ff; --chip-bg:#1a2333;
@@ -610,11 +614,13 @@ tr.detail-row > td.detail-cell { padding: 0; }
   display: flex; gap: 2px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 22px;
+  overflow-x: auto; overflow-y: hidden;      /* five tabs do not fit a narrow window */
+  scrollbar-width: none;
 }
 .tab {
   all: unset; box-sizing: border-box; cursor: pointer;
   font-size: 14px; font-weight: 600; color: var(--muted);
-  padding: 10px 14px 11px; margin-bottom: -1px;
+  padding: 10px 14px 11px; white-space: nowrap; flex: none;
   border-bottom: 2px solid transparent;
   display: inline-flex; align-items: center; gap: 8px;
 }
@@ -675,13 +681,6 @@ table.fx-table { width: 100%; min-width: 0; border-collapse: collapse; font-size
 .fx-list li { padding: 5px 0; overflow-wrap: anywhere; }
 .fx-list li + li { border-top: 1px dashed var(--border); }
 .fx-list .ts { font-family: ui-monospace, monospace; color: var(--muted); margin-right: 8px; }
-.fx-config {
-  display: block; width: 100%; min-height: 280px; box-sizing: border-box; resize: vertical;
-  font-family: ui-monospace, monospace; font-size: 12.5px; line-height: 1.5;
-  padding: 10px 12px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
-}
-.fx-config:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 /* Review cards: text a model wrote is shown whole, wrapped, never as markup. */
 .fx-cards { display: flex; flex-direction: column; gap: 14px; }
 .fx-card {
@@ -927,6 +926,146 @@ tr.why-row > td.rail-col { padding: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- Factory settings: the topics beside the open one ----------
+   One accent idea: the path. Each step of an item's way carries a mark that is
+   empty, half or full, for how much it may do without the operator. */
+.fs-head { display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap; margin: 0 0 20px; }
+.fs-head h2 { margin: 0; font-size: 20px; letter-spacing: -.01em; }
+.fs-head p { margin: 0; color: var(--muted); font-size: 14px; flex: 1 1 300px; }
+.fs-head .fs-marks { flex-basis: 100%; }
+.fs-cols { display: grid; grid-template-columns: 290px minmax(0, 860px); gap: 32px; align-items: start; }
+.fs-side { position: sticky; top: 14px; max-height: calc(100vh - 100px); overflow-y: auto; padding: 3px; }
+.fs-in {
+  font: inherit; font-size: 14px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--border-2); border-radius: 7px; padding: 7px 10px; min-width: 0;
+  box-sizing: border-box; max-width: 100%;
+  color-scheme: var(--scheme);                 /* the browser's own icons and lists */
+}
+.fs-in:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.fs-in.num { width: 92px; text-align: right; font-variant-numeric: tabular-nums; }
+.fs-in.bad { border-color: var(--block); }
+.fs-in.mono { font-family: ui-monospace, monospace; font-size: 12.5px; }
+.fs-side #fs-search { width: 100%; padding: 9px 12px; }
+.fs-found { margin: 8px 2px 0; font-size: 13px; color: var(--muted); }
+.fs-pick { display: none; width: 100%; margin-top: 10px; }
+.fs-list h3 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 18px 0 6px; }
+.fs-topic {
+  all: unset; box-sizing: border-box; width: 100%; cursor: pointer; position: relative;
+  display: grid; grid-template-columns: 1fr auto; gap: 11px; align-items: center;
+  padding: 8px 10px; border-radius: 8px; font-size: 14px;
+}
+.fs-path .fs-topic { grid-template-columns: 14px 1fr auto; }
+.fs-topic:hover { background: var(--surface-3); }
+.fs-topic[aria-current="true"] { background: var(--surface); font-weight: 650; box-shadow: 0 0 0 1px var(--border-2); }
+.fs-topic:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.fs-path.whole .fs-topic:not(:last-child)::after {
+  content: ""; position: absolute; left: 16px; top: calc(50% + 9px); height: calc(100% - 18px);
+  width: 2px; background: var(--border-2); z-index: 1; pointer-events: none;
+}
+.fs-topic .word { font-size: 12px; color: var(--muted); font-weight: 400; }
+.fs-dot { color: var(--accent); font-weight: 700; }
+.fs-mark {
+  width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--faint);
+  box-sizing: border-box; flex: none; background: var(--surface); display: inline-block;
+}
+.fs-mark.report { border-color: var(--accent); background: linear-gradient(90deg, var(--accent) 50%, var(--surface) 50%); }
+.fs-mark.on { border-color: var(--accent); background: var(--accent); }
+.fs-pane { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px 26px; min-width: 0; }
+.fs-pane h2 { margin: 0; font-size: 20px; letter-spacing: -.01em; }
+.fs-pane .sum { color: var(--muted); margin: 4px 0 16px; max-width: 68ch; font-size: 14px; }
+.fs-pane .note { margin: 0 0 14px; max-width: 76ch; font-size: 14px; overflow-wrap: anywhere; }
+.fs-hit + .fs-hit { border-top: 1px solid var(--border-2); margin-top: 14px; padding-top: 18px; }
+.fs-hit h3 { margin: 0 0 8px; font-size: 16px; }
+.fs-mode { background: var(--surface-2); border-radius: 10px; padding: 14px 16px; margin: 0 0 6px; }
+.fs-mode p { margin: 9px 0 0; font-size: 14px; max-width: 68ch; }
+.fs-mode p:first-child { margin-top: 0; }
+.fs-seg {
+  display: inline-flex; border: 1px solid var(--border-2); border-radius: 9px;
+  background: var(--surface-2); padding: 3px; gap: 2px; flex-wrap: wrap;
+}
+.fs-seg label {
+  position: relative; display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px;
+  font-weight: 600; color: var(--muted); padding: 6px 12px; border-radius: 6px; cursor: pointer;
+}
+.fs-seg input, .fs-days input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.fs-seg label:has(input:checked) { background: var(--surface); color: var(--text); box-shadow: 0 0 0 1px var(--border-2); }
+.fs-seg label:has(input:focus-visible), .fs-days label:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 1px; }
+.fs-unit { color: var(--muted); font-size: 13.5px; }
+.fs-ctl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fs-ctl.tight { flex-wrap: nowrap; }
+.fs-tick { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; margin-right: 8px; overflow-wrap: anywhere; }
+.fs-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 320px); gap: 8px 40px;
+  padding: 16px 0; border-top: 1px solid var(--border);
+}
+.fs-rows > .fs-row:first-child { border-top: 0; }
+.fs-row > div { min-width: 0; }
+.fs-row.wide { grid-template-columns: minmax(0, 1fr); }
+.fs-row .name { font-weight: 650; font-size: 14.5px; }
+.fs-row .help { color: var(--muted); font-size: 13.5px; margin-top: 3px; max-width: 62ch; }
+.fs-row { position: relative; }
+.fs-row.changed::before {
+  content: ""; position: absolute; left: -13px; top: 14px; bottom: 14px; width: 3px;
+  border-radius: 2px; background: var(--accent);
+}
+.fs-marks > div { font-size: 13px; margin-top: 6px; color: var(--muted); overflow-wrap: anywhere; }
+.fs-marks .err { color: var(--block); }
+.fs-marks .moved { color: var(--text); border-left: 3px solid var(--warn); padding-left: 10px; }
+.fs-link { all: unset; cursor: pointer; color: var(--accent); font-weight: 600; font-size: 13px; }
+.fs-link:hover { text-decoration: underline; }
+.fs-link:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+.fs-marks .fs-link { margin-right: 14px; }
+.fs-sub { font-weight: 650; font-size: 13.5px; margin: 18px 0 4px; }
+.fs-more { border-top: 1px solid var(--border); padding-top: 14px; }
+.fs-more > summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--accent); }
+.fs-more > summary:focus-visible, .fs-card > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.fs-lines { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.fs-lines > div { display: flex; gap: 6px; width: 100%; }
+.fs-lines .fs-in { flex: 1; }
+.fs-x {
+  all: unset; cursor: pointer; color: var(--muted); width: 30px; text-align: center;
+  border-radius: 6px; font-size: 17px; flex: none;
+}
+.fs-x:hover { color: var(--block); }
+.fs-x:focus-visible { outline: 2px solid var(--focus); }
+.fs-scroll { overflow-x: auto; position: relative; }      /* holds its .sr-only heading in */
+table.fs-table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13.5px; }
+.fs-table thead th {
+  position: static; text-align: left; font-weight: 600; color: var(--muted); font-size: 12.5px;
+  padding: 4px 8px 6px 0; background: none; border: 0; letter-spacing: 0; text-transform: none;
+}
+.fs-table td, .fs-table tbody th { padding: 4px 8px 4px 0; border: 0; vertical-align: middle; text-align: left; }
+.fs-table td .fs-in:not(.num) { width: 100%; }
+.fs-table .fs-in.num { width: 80px; }
+.fs-card { border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; margin-top: 8px; }
+.fs-card > summary { cursor: pointer; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.fs-card .count { color: var(--muted); font-weight: 400; font-size: 13px; }
+.fs-card .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 10px; }
+.fs-card textarea { width: 100%; min-height: 96px; margin-top: 4px; resize: vertical; }
+.fs-card .fs-lines { margin-top: 10px; max-width: 440px; }
+.fs-add { margin-top: 10px; }
+.fs-days { display: inline-flex; gap: 3px; flex-wrap: wrap; }
+.fs-days label {
+  position: relative; font-size: 12.5px; font-weight: 600; border: 1px solid var(--border-2);
+  border-radius: 6px; padding: 5px 7px; color: var(--muted); cursor: pointer;
+}
+.fs-days label:has(input:checked) { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.fs-command { display: block; margin: 8px 0; font-family: ui-monospace, monospace; font-size: 12.5px; overflow-wrap: anywhere; user-select: all; }
+.fs-bar {
+  position: sticky; bottom: 0; z-index: 25; margin-top: 24px; background: var(--surface);
+  border: 1px solid var(--border-2); border-radius: 12px 12px 0 0; box-shadow: var(--shadow);
+  padding: 13px 20px; display: flex; gap: 12px; align-items: center; justify-content: flex-end; flex-wrap: wrap;
+}
+.fs-bar .what { font-size: 14px; flex: 1 1 260px; overflow-wrap: anywhere; }
+@media (max-width: 860px) {
+  .fs-cols { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .fs-side { position: static; max-height: none; }
+  .fs-list { display: none; }
+  .fs-pick { display: block; }
+  .fs-row, .fs-card .two { grid-template-columns: minmax(0, 1fr); }
+  .fs-pane { padding: 18px 16px; }
+}
 </style>
 </head>
 <body>
@@ -963,6 +1102,9 @@ tr.why-row > td.rail-col { padding: 0; }
     <button class="tab" id="tab-decisions" type="button" role="tab"
             aria-controls="view-decisions" aria-selected="false">Decisions<span
             class="tab-count" id="decisions-count" hidden></span></button>
+    <button class="tab" id="tab-settings" type="button" role="tab"
+            aria-controls="view-settings" aria-selected="false">Factory settings<span
+            class="fs-dot" id="settings-dot" title="Not saved" aria-label="not saved" hidden>•</span></button>
   </nav>
 
   <section id="view-backlog" role="tabpanel" aria-labelledby="tab-backlog">
@@ -1016,6 +1158,10 @@ tr.why-row > td.rail-col { padding: 0; }
 
   <section id="view-decisions" role="tabpanel" aria-labelledby="tab-decisions" hidden>
     <div id="decisions-root"></div>
+  </section>
+
+  <section id="view-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+    <div id="settings-root"></div>
   </section>
 </div>
 
@@ -1149,6 +1295,7 @@ async function api(method, url, body) {
   if (!res.ok) {
     const err = new Error(data.error || ("HTTP " + res.status));
     err.status = res.status;           // a 409 means the item changed since it was drawn
+    err.body = data;
     throw err;
   }
   return data;
@@ -3864,7 +4011,7 @@ function showModalError(errBox, msg) {
 /* ============================================================= *
  *  Views: Backlog and Auto-prioritize.
  * ============================================================= */
-const VIEWS = ["backlog", "prioritize", "factory", "decisions"];
+const VIEWS = ["backlog", "prioritize", "factory", "decisions", "settings"];
 function viewFromHash() {
   const name = location.hash.replace(/^#/, "");
   return VIEWS.indexOf(name) > 0 ? name : "backlog";
@@ -3876,6 +4023,11 @@ function setView(name) {
     document.getElementById("view-" + v).hidden = v !== state.view;
     document.getElementById("tab-" + v).setAttribute("aria-selected", v === state.view ? "true" : "false");
   });
+  // On a narrow window the strip scrolls: bring the open tab into it.
+  const tab = document.getElementById("tab-" + state.view);
+  const strip = tab.parentNode;
+  strip.scrollLeft += Math.min(0, tab.getBoundingClientRect().left - strip.getBoundingClientRect().left) +
+    Math.max(0, tab.getBoundingClientRect().right - strip.getBoundingClientRect().right);
   // Mirror the tab in the hash so a reload stays put.
   const want = state.view === "backlog" ? "" : "#" + state.view;
   if (location.hash !== want) {
@@ -3885,6 +4037,7 @@ function setView(name) {
   if (state.view === "prioritize") { renderPrioritize(); loadPrioritize(); }
   if (state.view === "factory") { renderFactory(); loadFactory(); }
   if (state.view === "decisions") { renderDecisions(); loadDecisions(); }
+  if (state.view === "settings") { fsUI.said = null; renderSettings(); loadSettings(); }
   syncFactoryTimer();
 }
 
@@ -4590,7 +4743,7 @@ function initTheme() {
 // details: {id: true}, the pull requests whose full detail is open: the tab is
 //   drawn again every 30 seconds, and must not close what is being read.
 // weekly: why the last action on the weekly note was refused, or null.
-const fxUI = { loadError: null, error: null, notice: null, configDraft: null,
+const fxUI = { loadError: null, error: null, notice: null,
                msgs: {}, busy: {}, notes: {}, open: {}, details: {}, weekly: null };
 let fxTimer = null;
 // Bumped when a review action's status becomes the tab's data: a GET sent
@@ -4644,12 +4797,11 @@ async function fxFetch() {
   syncDecisionsBadge();
   return "new";
 }
-/* Whether the operator is typing: a note field with focus and text in it, or
-   the settings box. A focused button, select or empty field is not typing. */
+/* Whether the operator is typing: a note field with focus and text in it. A
+   focused button, select or empty field is not typing. */
 function fxTyping() {
   const a = document.activeElement;
   if (!a) return false;
-  if (a.id === "fx-config") return true;
   return !!(a.classList && a.classList.contains("fx-note") && a.value !== "");
 }
 async function loadFactory() {
@@ -4680,45 +4832,9 @@ function fxSay(id, tone, text, fx) {
   delete fxUI.msgs[id];
   fxUI.msgs[id] = { tone: tone, text: text, at: fxWhere(fx, id) };
 }
-// <fxDraftAfterToggle>
-/* The settings box holds the whole config, "enabled" included. After the on/off
-   switch the server's value wins: set it in an unsaved draft too, or the next
-   Save would put the old value back. A draft that is not a JSON object stays. */
-function fxDraftAfterToggle(draft, enabled) {
-  let obj;
-  try {
-    obj = JSON.parse(draft);
-  } catch (e) {
-    return draft;
-  }
-  if (obj === null || typeof obj !== "object" || Array.isArray(obj)) return draft;
-  obj.enabled = enabled;
-  return JSON.stringify(obj, null, 2);
-}
-// </fxDraftAfterToggle>
-
-// <fxDraftAfterRemove>
-/* A Remove adds the item to stages.select.exclude on the server. Set the
-   server's list in an unsaved draft too, or the next Save would take the
-   exclusion away again. A draft without a stages.select object stays. */
-function fxDraftAfterRemove(draft, exclude) {
-  if (!Array.isArray(exclude)) return draft;
-  let obj;
-  try {
-    obj = JSON.parse(draft);
-  } catch (e) {
-    return draft;
-  }
-  const isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
-  if (!isObj(obj) || !isObj(obj.stages) || !isObj(obj.stages.select)) return draft;
-  obj.stages.select.exclude = exclude.slice();
-  return JSON.stringify(obj, null, 2);
-}
-// </fxDraftAfterRemove>
-
 /* One operator action: send it, keep the status it returns, say what happened.
    afterOk, if given, runs once the request has succeeded, before the redraw. */
-async function fxSend(method, url, body, notice, fromSave, afterOk) {
+async function fxSend(method, url, body, notice, afterOk) {
   fxUI.error = null;
   fxUI.notice = null;
   try {
@@ -4727,13 +4843,30 @@ async function fxSend(method, url, body, notice, fromSave, afterOk) {
     state.fx = data;
     syncDecisionsBadge();
     fxUI.notice = notice;
-    if (fromSave) fxUI.configDraft = null;      // only the Save button's text is spent
     if (afterOk) afterOk();
     refreshGit();
   } catch (e) {
     fxUI.error = e.message;
   }
   renderFactory();
+}
+
+/* The on/off button: the one setting of the Factory tab, saved as the settings
+   tab saves, so nothing else in the file is touched. */
+async function fxSwitch(on) {
+  let error = null;
+  try {
+    await api("POST", "/api/factory/settings",
+              { changes: [{ path: ["enabled"], was: !on, to: on }] });
+    refreshGit();
+  } catch (e) {
+    error = fsRestart(e);
+  }
+  fxGen += 1;              // a GET sent before this is older than it: it is dropped
+  await fxFetch();
+  fxUI.error = error;
+  fxUI.notice = error ? null : on ? "The factory is switched on." : "The factory is switched off.";
+  if (state.view === "factory") renderFactory();
 }
 
 function renderFactory() {
@@ -4776,7 +4909,7 @@ function renderFactory() {
   });
   root.append(h("div", { class: "fx" },
     fxHealthPanel(fx), fxNeedsYouPanel(fx), fxReadyPanel(fx), fxNotePanel(fx), fxBudgetPanel(fx), fxBoardPanel(fx),
-    fxRecordPanel(fx), fxEventsPanel(fx), fxSettingsPanel(fx)));
+    fxRecordPanel(fx), fxEventsPanel(fx)));
   const again = noteId ? document.getElementById(noteId) : null;
   if (again) again.focus();
 }
@@ -4836,7 +4969,7 @@ function fxHealthPanel(fx) {
   const stop = (fx.stopped || fxHoldResumable(st.hold))
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () {
-          fxSend("POST", "/api/factory/resume", {}, "Resumed.", false, function () {
+          fxSend("POST", "/api/factory/resume", {}, "Resumed.", function () {
             fxUI.notice = fxResumeNotice(state.fx.resume);
             const stuck = fxHoldResumable(state.fx.state && state.fx.state.hold);
             if ((state.fx.resume && state.fx.resume.busy) || stuck) {
@@ -4850,17 +4983,7 @@ function fxHealthPanel(fx) {
           fxSend("POST", "/api/factory/stop", {}, "Stopped. Nothing runs until you resume.");
         } }, "Stop");
   const toggle = h("button", { class: "btn small", type: "button", id: "fx-toggle",
-    onClick: function () {
-      const next = JSON.parse(JSON.stringify(cfg));
-      next.enabled = !cfg.enabled;
-      fxSend("PUT", "/api/factory/config", { config: next },
-        next.enabled ? "The factory is switched on." : "The factory is switched off.",
-        false, function () {
-          if (fxUI.configDraft !== null) {
-            fxUI.configDraft = fxDraftAfterToggle(fxUI.configDraft, state.fx.config.enabled);
-          }
-        });
-    } }, cfg.enabled ? "Switch off" : "Switch on");
+    onClick: function () { fxSwitch(!cfg.enabled); } }, cfg.enabled ? "Switch off" : "Switch on");
   const refresh = h("button", { class: "btn small ghost", type: "button", onClick: loadFactory }, "Refresh");
   return fxPanel("Factory", "What the launcher is doing in this project.", [stop, toggle, refresh], [
     h("div", { class: "fx-state " + health.state },
@@ -4951,10 +5074,6 @@ async function fxReview(body, ui, url) {
   syncDecisionsBadge();
   delete fxUI.notes[id];
   delete fxUI.open[id];
-  if (body.action === "remove" && fxUI.configDraft != null && data.config &&
-      data.config.stages && data.config.stages.select) {
-    fxUI.configDraft = fxDraftAfterRemove(fxUI.configDraft, data.config.stages.select.exclude);
-  }
   fxSay(id, "ok", fxSettledText(data.settled, id), data);
   if (state.view === "factory") renderFactory();
   refreshGit();
@@ -5673,47 +5792,6 @@ function fxNotePanel(fx) {
   return panel;
 }
 
-function fxSettingsPanel(fx) {
-  const stored = JSON.stringify(fx.config, null, 2);
-  const ta = h("textarea", { class: "fx-config", id: "fx-config", spellcheck: "false",
-    "aria-label": "Factory settings as JSON" });
-  ta.value = fxUI.configDraft != null ? fxUI.configDraft : stored;
-  ta.addEventListener("input", function () {
-    fxUI.configDraft = ta.value === stored ? null : ta.value;
-  });
-  const errBox = h("div", { class: "band error", hidden: true });
-  const save = h("button", { class: "btn primary small", type: "button", id: "fx-save",
-    onClick: function () {
-      let cfg;
-      try {
-        cfg = JSON.parse(ta.value);
-      } catch (e) {
-        errBox.hidden = false;
-        errBox.textContent = "This is not valid JSON. " + e.message;
-        return;
-      }
-      fxUI.configDraft = ta.value;      // kept if the server refuses it
-      fxSend("PUT", "/api/factory/config", { config: cfg }, "Settings saved.", true);
-    } }, "Save settings");
-  return fxPanel("Settings",
-    "Blackout windows, the tick interval, log retention, the login check, the governor " +
-    "(the account reserve, the project share, the rate per point, how old a usage reading may be), " +
-    "the stage modes in \"stages\" (off, report or on for prioritize, select, groom, triage and " +
-    "questions, with their models and limits; screen has a model and limits and follows questions; off or on " +
-    "for note, the weekly note), " +
-    "the one-way doors in \"oneWayDoors\" (empty means the built-in list), the hours a reversible " +
-    "decision waits before it takes its recommended answer in \"decisions\" (deadlineHours), " +
-    "Telegram messages in \"notify\" (telegram off or on, detail full or minimal, quiet hours, the daily digest), " +
-    "the execution stages in \"stages\" (build, verify, review and merge, with select.inFlight, how many " +
-    "items may be in flight), the remote and branch a build starts from and how local main is brought up " +
-    "to date in \"git\", set-up commands for a fresh checkout in \"workspace\", the paths a build may not " +
-    "change in \"protected\", and the rules for merging without you in \"merge\". " +
-    "Saved to docs/backlog/factory/config.json and committed. " +
-    "A changed tickMinutes takes effect after " +
-    "\"backlog.py factory launchd <path> install\" is run again.",
-    [save], [errBox, ta]);
-}
-
 /* ============================================================= *
  *  Decisions view. The same GET /api/factory as the Factory tab
  *  (state.fx), fetched on switching to the tab, on window focus,
@@ -5901,10 +5979,6 @@ async function dxSend(id, url, body, ui, forget) {
   state.fx = data;
   syncDecisionsBadge();
   if (forget) dxForget(forget);
-  if (body.action === "remove" && fxUI.configDraft != null && data.config &&
-      data.config.stages && data.config.stages.select) {
-    fxUI.configDraft = fxDraftAfterRemove(fxUI.configDraft, data.config.stages.select.exclude);
-  }
   dxSay(id, "ok", dxSettledText(data.settled, id), data, null);
   if (state.view === "decisions") renderDecisions();
   refreshGit();
@@ -6456,6 +6530,1065 @@ function renderDecisions() {
   }
 }
 
+/* ============================================================= *
+ *  Factory settings view (#settings). Everything it says and every
+ *  control comes from GET /api/factory/settings: this page holds no
+ *  setting's name, help or limit. What the operator changes is kept
+ *  in fsUI.draft until Save, which sends only the changes, each with
+ *  what it was, so a change made elsewhere is never undone.
+ * ============================================================= */
+
+// <fsNumber>
+/* What was typed for a number: {value}, in the file's own unit, or {problem}. */
+function fsNumber(limit, text) {
+  const typed = String(text).trim();
+  const scale = limit.scale || 1;
+  const read = /^(\d+\.?\d*|\.\d+)$/.test(typed);
+  let value = read ? Number(typed) * scale : NaN;
+  if (scale !== 1) value = Math.round(value);
+  if (read && value >= limit.min && (limit.max == null || value <= limit.max) &&
+      (!limit.whole || Math.floor(value) === value)) return { value: value };
+  const show = function (n) { return String(+(n / scale).toFixed(2)); };
+  const what = scale !== 1 ? "a number of minutes" : limit.whole ? "a whole number" : "an amount";
+  return { problem: "Enter " + what + (limit.max == null
+    ? " of at least " + show(limit.min)
+    : " from " + show(limit.min) + " to " + show(limit.max)) + "." };
+}
+// </fsNumber>
+
+// <fsNumberText>
+/* A number as its field shows it. One typed badly is kept as the text typed. */
+function fsNumberText(limit, value) {
+  if (typeof value === "string") return value;
+  const scale = limit.scale || 1;
+  return scale === 1 ? String(value) : String(+(value / scale).toFixed(2));
+}
+// </fsNumberText>
+
+// <fsClean>
+/* A value as it is compared and sent: no blank lines, no spaces around a line. */
+function fsClean(control, value) {
+  const lines = function (list) {
+    return list.map(function (t) { return t.trim(); }).filter(function (t) { return t !== ""; });
+  };
+  if (control === "text") return value.trim();
+  if (control === "lines") return lines(value);
+  if (control === "commands") {
+    return value.map(function (c) {
+      return { name: c.name.trim(), run: c.run.trim(), timeoutSeconds: c.timeoutSeconds };
+    }).filter(function (c) { return c.name !== "" || c.run !== ""; });
+  }
+  if (control === "subjects") {
+    return value.map(function (s) {
+      return { name: s.name, words: lines(s.words), paths: lines(s.paths) };
+    });
+  }
+  if (control === "kinds") {
+    const out = {};
+    Object.keys(value).forEach(function (name) { out[name] = lines(value[name]); });
+    return out;
+  }
+  return value;
+}
+// </fsClean>
+
+// <fsSame>
+/* Whether two JSON values are one value, whatever the order of an object's keys. */
+function fsSame(a, b) {
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return a === b;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every(function (k) {
+    return Object.prototype.hasOwnProperty.call(b, k) && fsSame(a[k], b[k]);
+  });
+}
+// </fsSame>
+
+// <fsAt>
+function fsAt(config, path) {
+  return path.reduce(function (value, name) { return value[name]; }, config);
+}
+// </fsAt>
+
+// <fsChanges>
+/* What Save sends: the settings whose value differs from the file's as the page
+   knows it. at, clean and same are fsAt, fsClean and fsSame. */
+function fsChanges(settings, config, draft, at, clean, same) {
+  const out = [];
+  settings.forEach(function (s) {
+    const key = s.path.join(".");
+    if (!Object.prototype.hasOwnProperty.call(draft, key)) return;
+    const was = at(config, s.path);
+    const to = clean(s.control, draft[key]);
+    if (!same(was, to)) out.push({ path: s.path, was: was, to: to });
+  });
+  return out;
+}
+// </fsChanges>
+
+// <fsProblem>
+/* Why a value cannot be saved, as far as the page can tell, or "". number is
+   fsNumber. Everything else is the server's to judge. */
+function fsProblem(setting, value, number) {
+  const bad = function (limit, v, where) {
+    if (typeof v !== "string") return "";
+    const text = number(limit, v).problem || "";
+    return text && where ? where + ": " + text.charAt(0).toLowerCase() + text.slice(1) : text;
+  };
+  let found = "";
+  const first = function (text) { if (!found) found = text; };
+  if (setting.control === "number") return bad(setting, value, "");
+  if (setting.control === "time") return value === "" ? "Enter a time." : "";
+  if (setting.control === "levels") {
+    setting.rows.forEach(function (row) {
+      setting.columns.forEach(function (c) {
+        if (c.control === "number") first(bad(c, value[row[0]][c.key], row[1] + ", " + c.label.toLowerCase()));
+      });
+    });
+  }
+  if (setting.control === "commands") {
+    value.forEach(function (c, n) { first(bad(setting.limit, c.timeoutSeconds, "Line " + (n + 1))); });
+  }
+  if (setting.control === "pairs") {
+    Object.keys(value).forEach(function (k) {
+      const named = setting.options.filter(function (o) { return o[0] === k; })[0];
+      first(bad(setting.limit, value[k], named ? named[1] : k));
+    });
+  }
+  if (setting.control === "windows") {
+    value.forEach(function (w, n) {
+      const line = "Line " + (n + 1) + ": ";
+      if (!w.days.length) first(line + "choose at least one day.");
+      if (!w.start || !w.end) first(line + "enter both times.");
+      else if (w.start === w.end) first(line + "the two times must differ.");
+    });
+  }
+  return found;
+}
+// </fsProblem>
+
+// <fsSearch>
+/* The settings that hold every word of the query, by topic: [{id, keys, count}].
+   Looks in the name, the help, the choices, the topic and the name in the file. */
+function fsSearch(groups, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(function (w) { return w !== ""; });
+  const out = [];
+  if (!words.length) return out;
+  groups.forEach(function (group) {
+    group.topics.forEach(function (topic) {
+      const keys = [];
+      (topic.mode ? [topic.mode] : []).concat(topic.settings).forEach(function (s) {
+        const parts = [s.label, s.help, s.path.join("."), s.sub, topic.name];
+        if (s === topic.mode) parts.push(topic.sum);
+        (s.options || []).forEach(function (o) { parts.push(o[1], o[2]); });
+        (s.columns || []).forEach(function (c) {
+          parts.push(c.label, c.key);
+          (c.options || []).forEach(function (o) { parts.push(o[1]); });
+        });
+        const text = parts.filter(function (p) { return typeof p === "string"; }).join("\n").toLowerCase();
+        if (words.every(function (w) { return text.indexOf(w) >= 0; })) keys.push(s.path.join("."));
+      });
+      if (keys.length) out.push({ id: topic.id, keys: keys, count: keys.length });
+    });
+  });
+  return out;
+}
+// </fsSearch>
+
+// <fsRename>
+/* The object with one key renamed and every key in its place, or null when the
+   new name is empty or taken. */
+function fsRename(object, from, to) {
+  const taken = Object.prototype.hasOwnProperty.call(object, to);
+  if (to === "" || to === "__proto__" || (to !== from && taken)) return null;
+  const out = {};
+  Object.keys(object).forEach(function (k) { out[k === from ? to : k] = object[k]; });
+  return out;
+}
+// </fsRename>
+
+// <fsSubjects>
+/* The project's own list of subjects after one list of one subject was edited.
+   A built-in subject gets a copy in it, which starts from the built-in lists
+   and goes again once it says the same as they do. */
+function fsSubjects(list, builtIn, name, field, lines) {
+  const base = builtIn.filter(function (s) { return s.name === name; })[0];
+  const out = list.map(function (s) { return { name: s.name, words: s.words, paths: s.paths }; });
+  let mine = out.filter(function (s) { return s.name === name; })[0];
+  if (!mine) {
+    mine = { name: name, words: base.words, paths: base.paths };
+    out.push(mine);
+  }
+  mine[field] = lines;
+  const same = function (a, b) { return a.join("\n") === b.join("\n"); };
+  if (base && same(mine.words, base.words) && same(mine.paths, base.paths)) {
+    out.splice(out.indexOf(mine), 1);
+  }
+  return out;
+}
+// </fsSubjects>
+
+// <fsValueText>
+/* A value in words: for a default, and for two values side by side. numberText
+   is fsNumberText. */
+function fsValueText(setting, value, numberText) {
+  if (setting.control === "number") {
+    const text = numberText(setting, value);
+    let unit = setting.unit || "";
+    if (text === "1") unit = unit.replace(/ies$/, "y").replace(/s$/, "");
+    return (setting.prefix || "") + text + (unit && unit !== "%" ? " " : "") + unit;
+  }
+  const named = (setting.options || []).filter(function (o) { return o[0] === value; })[0];
+  if (named) return named[1];
+  if (Array.isArray(value) && value.every(function (v) { return typeof v === "string"; })) {
+    return value.length ? value.join(", ") : "nothing";
+  }
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+// </fsValueText>
+
+// data: what the server last sent. all: its settings, flat: {key, setting, topic}.
+// draft: {key: value}, what is changed and not saved. refused: {key: why the server
+//   said no}. moved: {key: true}, changed elsewhere, and not yet chosen between.
+// marks, cells: what is drawn now: updaters, and {key: redraw its control}.
+// open: {topic id: whether its fold is open}. gen: bumped by a save, so that an
+//   answer that was on its way before it is dropped.
+const fsUI = { data: null, all: [], draft: {}, refused: {}, moved: {}, topic: null, search: "",
+               open: {}, loadError: null, error: null, said: null, install: false, busy: false,
+               marks: [], cells: {}, gen: 0, uid: 0 };
+
+function fsCopy(value) { return JSON.parse(JSON.stringify(value)); }
+function fsKey(setting) { return setting.path.join("."); }
+function fsStored(setting) { return fsAt(fsUI.data.config, setting.path); }
+function fsValue(setting) {
+  const key = fsKey(setting);
+  return Object.prototype.hasOwnProperty.call(fsUI.draft, key) ? fsUI.draft[key] : fsStored(setting);
+}
+function fsFind(key) {
+  return fsUI.all.filter(function (e) { return e.key === key; })[0];
+}
+function fsDirty() { return Object.keys(fsUI.draft).length > 0; }
+function fsPending() {
+  return fsChanges(fsUI.all.map(function (e) { return e.setting; }), fsUI.data.config,
+                   fsUI.draft, fsAt, fsClean, fsSame);
+}
+/* Why this setting cannot be saved as it is now, or "". */
+function fsWhyNot(entry) {
+  if (!Object.prototype.hasOwnProperty.call(fsUI.draft, entry.key)) return "";
+  return fsProblem(entry.setting, fsUI.draft[entry.key], fsNumber) || fsUI.refused[entry.key] || "";
+}
+function fsSet(setting, value) {
+  const key = fsKey(setting);
+  if (fsSame(fsClean(setting.control, value), fsStored(setting))) {
+    delete fsUI.draft[key];
+    delete fsUI.moved[key];
+  } else {
+    fsUI.draft[key] = fsCopy(value);
+  }
+  delete fsUI.refused[key];
+  fsUI.said = null;
+  fsSync();
+}
+
+function fsTake(data) {
+  fsUI.data = data;
+  fsUI.loadError = null;
+  fsUI.all = [];
+  if (data.problem) return;
+  const add = function (setting, topic) {
+    fsUI.all.push({ key: fsKey(setting), setting: setting, topic: topic });
+  };
+  add(data.master, null);
+  data.groups.forEach(function (group) {
+    group.topics.forEach(function (topic) {
+      if (topic.mode) add(topic.mode, topic.id);
+      topic.settings.forEach(function (s) { add(s, topic.id); });
+      if (!fsUI.topic) fsUI.topic = topic.id;
+    });
+  });
+}
+function fsRestart(e) {
+  return e.status === 404
+    ? "This editor was started before the settings tab was added. Restart it." : e.message;
+}
+/* Load the settings, unless something is unsaved: what is typed stays, and a
+   change made elsewhere is found when it is saved. */
+async function loadSettings() {
+  if (fsDirty() || fsUI.busy) return;
+  const gen = fsUI.gen;
+  let data = null;
+  let failed = null;
+  try {
+    data = await api("GET", "/api/factory/settings");
+  } catch (e) {
+    failed = fsRestart(e);
+  }
+  if (gen !== fsUI.gen || fsDirty() || fsUI.busy) return;
+  const same = data !== null && fsUI.data !== null && !fsUI.loadError && fsSame(data, fsUI.data);
+  if (data) fsTake(data);
+  else fsUI.loadError = failed;
+  if (state.view === "settings" && !same) renderSettings();
+}
+
+function renderSettings() {
+  const root = document.getElementById("settings-root");
+  root.textContent = "";
+  fsUI.marks = [];
+  fsUI.cells = {};
+  if (fsUI.loadError || !fsUI.data) {
+    root.append(h("div", { class: "panel" }, h("div", { class: "empty" }, fsUI.loadError
+      ? [h("div", { class: "big" }, "Could not load the settings"),
+         h("div", { class: "sub" }, fsUI.loadError),
+         h("button", { class: "btn", type: "button", onClick: loadSettings }, "Try again")]
+      : h("div", { class: "sub" }, "Loading…"))));
+    return;
+  }
+  const data = fsUI.data;
+  if (data.problem) {
+    root.append(fxPanel("Factory settings", null, null, [
+      h("div", { class: "band error" }, h("div", null,
+        "The settings file cannot be read, so there is nothing to show here.",
+        h("pre", { class: "fs-command" }, data.problem.text), "The file: ",
+        h("code", { class: "fs-command" }, data.file))),
+      h("p", null, "Repair a copy of it, then put it back with this command, naming your copy at the end:"),
+      fsCommand(data.problem.command)]));
+    return;
+  }
+  const bands = h("div", { id: "fs-bands" });
+  if (fsUI.error) bands.append(h("div", { class: "band error", role: "alert" }, fsUI.error));
+  if (fsUI.install) {
+    bands.append(h("div", { class: "band warn", id: "fs-install" }, h("div", null,
+      "One more step: the new pace counts once you run this in a terminal.",
+      fsCommand(data.install),
+      h("button", { class: "fs-link", type: "button", onClick: function () {
+        fsUI.install = false;
+        renderSettings();
+      } }, "Done"))));
+  }
+  const search = h("input", { class: "fs-in", id: "fs-search", type: "search", autocomplete: "off",
+    placeholder: "Find a setting", "aria-label": "Find a setting" });
+  search.value = fsUI.search;
+  const typed = function () {
+    if (search.value === fsUI.search) return;
+    fsUI.search = search.value;
+    fsDrawPane();
+    fsSync();
+  };
+  search.addEventListener("input", typed);
+  search.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { search.value = ""; typed(); }
+  });
+  const pick = h("select", { class: "fs-in fs-pick", id: "fs-pick", "aria-label": "Topic" });
+  pick.addEventListener("change", function () { fsOpen(pick.value); });
+  root.append(
+    h("div", { class: "fs-head" }, h("h2", null, "Factory settings"),
+      h("p", null, "For this project only. A saved change counts from the next time the factory looks for work."),
+      fsSeg(data.master, false), fsMarks(data.master, null)),
+    bands,
+    h("div", { class: "fs-cols", id: "fs-cols" },
+      h("div", { class: "fs-side" }, search,
+        h("p", { class: "fs-found", id: "fs-found", role: "status" }), pick,
+        h("nav", { class: "fs-list", id: "fs-list", "aria-label": "Topics" })),
+      h("section", { class: "fs-pane", id: "fs-pane", tabindex: "-1" })),
+    h("datalist", { id: "fs-zones" }, data.zones.map(function (z) { return h("option", { value: z }); })),
+    h("div", { class: "fs-bar", id: "fs-bar", hidden: true },
+      h("span", { class: "what", id: "fs-what", role: "status", tabindex: "-1" }),
+      h("button", { class: "btn small", type: "button", id: "fs-show", onClick: function () {
+        const at = fsStuck();
+        if (at) fsShow(at.key);
+      } }, "Show it"),
+      h("button", { class: "btn small", type: "button", id: "fs-discard", onClick: fsDiscard }, "Discard"),
+      h("button", { class: "btn small primary", type: "button", id: "fs-save", onClick: fsSave }, "Save changes")));
+  fsDrawPane();
+  fsSync();
+}
+function fsCommand(text) {
+  const label = h("span", null, "Copy");
+  const btn = h("button", { class: "btn small", type: "button", onClick: function () {
+    flashCopy(btn, label, text, "Copy");
+  } }, label);
+  return h("div", null, h("code", { class: "fs-command" }, text), btn);
+}
+function fsOpen(id) {
+  fsUI.topic = id;
+  fsUI.said = null;
+  fsUI.search = "";
+  document.getElementById("fs-search").value = "";
+  fsDrawPane();
+  fsSync();
+  const pane = document.getElementById("fs-pane");
+  if (pane.getBoundingClientRect().top < 0) pane.scrollIntoView({ block: "start" });
+}
+/* Open a setting's topic, its fold too, and bring it into view with the focus. */
+function fsShow(key) {
+  const entry = fsFind(key);
+  if (entry && entry.topic) {
+    if (entry.setting.more) fsUI.open[entry.topic] = true;
+    fsOpen(entry.topic);
+  }
+  const els = document.querySelectorAll("#settings-root [data-key]");
+  for (let i = 0; i < els.length; i++) {
+    if (els[i].getAttribute("data-key") !== key) continue;
+    els[i].scrollIntoView({ block: "center" });
+    const field = els[i].querySelector(".bad") || els[i].querySelector("input:not([type=radio]), select, textarea, input:checked");
+    if (field) field.focus({ preventScroll: true });
+    return;
+  }
+}
+
+/* After a value changed: the list, the bar, and the marks beside the controls.
+   Never a control: the operator may be typing in it. */
+function fsSync() {
+  fsUI.marks.forEach(function (update) { update(); });
+  fsDrawList();
+  fsDrawBar();
+  const dot = document.getElementById("settings-dot");
+  dot.hidden = !fsDirty();
+}
+function fsTopicWord(topic) {
+  const mode = topic.follows ? fsFind("stages." + topic.follows + ".mode").setting : topic.mode;
+  if (!mode) return null;
+  const value = fsValue(mode);
+  const named = mode.options.filter(function (o) { return o[0] === value; })[0];
+  return { value: value, word: named ? named[1] : String(value) };
+}
+function fsDrawList() {
+  const list = document.getElementById("fs-list");
+  const pick = document.getElementById("fs-pick");
+  const focused = document.activeElement;
+  const had = focused && list.contains(focused) ? focused.getAttribute("data-topic") : null;
+  const hits = fsUI.search.trim() ? fsSearch(fsUI.data.groups, fsUI.search) : null;
+  const count = {};
+  (hits || []).forEach(function (hit) { count[hit.id] = hit.count; });
+  const changed = {};
+  fsUI.all.forEach(function (e) {
+    if (e.topic && Object.prototype.hasOwnProperty.call(fsUI.draft, e.key)) changed[e.topic] = true;
+  });
+  list.textContent = "";
+  pick.textContent = "";
+  if (hits) pick.append(h("option", { value: "" }, "Search results"));
+  let total = 0;
+  fsUI.data.groups.forEach(function (group) {
+    const topics = group.topics.filter(function (t) { return !hits || count[t.id]; });
+    if (!topics.length) return;
+    const choices = h("optgroup", { label: group.name });
+    const box = h("div", { class: (group.topics.some(function (t) { return fsTopicWord(t); }) ? "fs-path" : "") +
+      (group.path && !hits ? " whole" : "") });
+    topics.forEach(function (topic) {
+      const mode = fsTopicWord(topic);
+      const word = hits ? count[topic.id] + " found" : mode ? mode.word : null;
+      total += count[topic.id] || 0;
+      box.append(h("button", { class: "fs-topic", type: "button", "data-topic": topic.id,
+        "aria-current": !hits && topic.id === fsUI.topic ? "true" : "false",
+        onClick: function () { fsOpen(topic.id); } },
+        mode ? h("span", { class: "fs-mark " + mode.value, "aria-hidden": "true" }) : null,
+        h("span", null, topic.name, changed[topic.id]
+          ? [h("span", { class: "fs-dot", "aria-hidden": "true" }, " •"), h("span", { class: "sr-only" }, " (not saved)")]
+          : null),
+        word ? h("span", { class: "word" }, word) : null));
+      choices.append(h("option", { value: topic.id },
+        topic.name + (word ? " (" + word + ")" : "") + (changed[topic.id] ? " •" : "")));
+    });
+    list.append(h("h3", null, group.name), box);
+    pick.append(choices);
+  });
+  pick.value = hits ? "" : fsUI.topic;
+  document.getElementById("fs-found").textContent = !hits ? "" : total === 0
+    ? "No setting matches." : total + (total === 1 ? " setting" : " settings") + " found";
+  if (had) {
+    const again = Array.from(list.querySelectorAll("[data-topic]")).filter(function (b) {
+      return b.getAttribute("data-topic") === had;
+    })[0];
+    if (again) again.focus({ preventScroll: true });
+  }
+}
+/* The first setting that keeps the rest from being saved, or null. */
+function fsStuck() {
+  return fsUI.all.filter(function (e) { return fsUI.moved[e.key] || fsWhyNot(e); })[0] || null;
+}
+function fsDrawBar() {
+  const what = document.getElementById("fs-what");
+  const changes = fsPending();
+  const stuck = fsStuck();
+  document.getElementById("fs-bar").hidden = !fsDirty() && !fsUI.said;
+  document.getElementById("fs-show").hidden = !stuck;
+  document.getElementById("fs-discard").hidden = !fsDirty();
+  document.getElementById("fs-discard").disabled = fsUI.busy;
+  const save = document.getElementById("fs-save");
+  save.hidden = !fsDirty();
+  // A value the server refused may be saved again: something else may have been the cause.
+  save.disabled = fsUI.busy || !!(stuck && (fsUI.moved[stuck.key] || !fsUI.refused[stuck.key]));
+  save.textContent = fsUI.busy ? "Saving…" : "Save changes";
+  const names = changes.map(function (c) { return fsFind(c.path.join(".")).setting.label; });
+  let text = fsUI.said || "";
+  if (fsDirty()) {
+    text = stuck && fsUI.moved[stuck.key]
+      ? "Changed somewhere else meanwhile: " + stuck.setting.label + ". Choose which to keep."
+      : stuck ? "One value needs fixing: " + stuck.setting.label + "."
+      : names.length + (names.length === 1 ? " change" : " changes") + " not saved: " +
+        names.slice(0, 3).join(", ") + (names.length > 3 ? " and " + (names.length - 3) + " more" : "") + ".";
+  }
+  if (what.textContent !== text) what.textContent = text;
+}
+
+function fsDiscard() {
+  fsUI.draft = {};
+  fsUI.refused = {};
+  fsUI.moved = {};
+  fsUI.error = null;
+  renderSettings();
+  loadSettings();
+}
+async function fsSave() {
+  const changes = fsPending();
+  if (!changes.length || fsUI.busy) return;
+  fsUI.busy = true;
+  fsUI.error = null;
+  fsUI.refused = {};
+  document.getElementById("settings-root").inert = true;     // nothing is changed under a save
+  fsDrawBar();
+  let show = null;
+  try {
+    const data = await api("POST", "/api/factory/settings", { changes: changes });
+    fsTake(data);
+    fsUI.draft = {};
+    fsUI.moved = {};
+    fsUI.said = "Saved.";
+    if (changes.some(function (c) { return c.path.join(".") === "tickMinutes"; })) fsUI.install = true;
+    refreshGit();
+  } catch (e) {
+    const body = e.body || {};
+    if (e.status === 409 && body.settings && Array.isArray(body.keys)) {
+      fsTake(body.settings);
+      body.keys.forEach(function (key) { fsUI.moved[key] = true; });
+      show = body.keys[0];
+    } else if (Array.isArray(body.problems)) {
+      const lost = [];
+      body.problems.forEach(function (p) {
+        // One beside a setting that was not changed here is said on top as well.
+        if (p.key && Object.prototype.hasOwnProperty.call(fsUI.draft, p.key)) {
+          fsUI.refused[p.key] = p.text;
+          show = show || p.key;
+        } else {
+          const at = p.key && fsFind(p.key);
+          lost.push((at ? at.setting.label + ": " : "") + p.text);
+        }
+      });
+      if (lost.length) fsUI.error = "Not saved. " + lost.join(" ");
+    } else {
+      fsUI.error = "Not saved. " + fsRestart(e);
+    }
+  }
+  fsUI.busy = false;
+  fsUI.gen += 1;
+  document.getElementById("settings-root").inert = false;
+  if (state.view !== "settings") return;
+  renderSettings();
+  if (fsUI.error || (fsUI.install && fsUI.said)) {
+    document.getElementById("fs-bands").scrollIntoView({ block: "center" });
+  } else if (show) fsShow(show);
+  if (fsUI.said) document.getElementById("fs-what").focus({ preventScroll: true });
+}
+
+/* ---- the open topic, or what the search found ---- */
+function fsDrawPane() {
+  const pane = document.getElementById("fs-pane");
+  pane.textContent = "";
+  fsUI.cells = {};
+  fsUI.marks = fsUI.marks.filter(function (update) { return update.stays; });
+  const topics = [];
+  fsUI.data.groups.forEach(function (g) { g.topics.forEach(function (t) { topics.push(t); }); });
+  const named = function (id) { return topics.filter(function (t) { return t.id === id; })[0]; };
+  if (fsUI.search.trim()) {
+    const hits = fsSearch(fsUI.data.groups, fsUI.search);
+    if (!hits.length) {
+      pane.append(h("p", { class: "sum" }, "Nothing is called that. Try another word, such as “cost” or “merge”."));
+    }
+    hits.forEach(function (hit) {
+      const topic = named(hit.id);
+      const found = topic.settings.filter(function (s) { return hit.keys.indexOf(fsKey(s)) >= 0; });
+      pane.append(h("div", { class: "fs-hit" }, h("h3", null, topic.name),
+        topic.mode && hit.keys.indexOf(fsKey(topic.mode)) >= 0 ? fsModeBox(topic) : null,
+        fsRows(found)));
+    });
+    return;
+  }
+  const topic = named(fsUI.topic) || topics[0];
+  const plain = topic.settings.filter(function (s) { return !s.more; });
+  const more = topic.settings.filter(function (s) { return s.more; });
+  pane.append(h("h2", null, topic.name), h("p", { class: "sum" }, topic.sum));
+  if (topic.note) {
+    pane.append(h("div", { class: "note" }, topic.note, topic.command ? fsCommand(topic.command) : null));
+  }
+  if (topic.mode) pane.append(fsModeBox(topic));
+  if (topic.follows) {
+    const other = named(topic.follows);
+    const line = h("p", null);
+    fsMark(function () {
+      line.textContent = "This runs whenever “" + other.name + "” does, which is now set to “" +
+        fsTopicWord(topic).word + "”. ";
+      line.append(h("button", { class: "fs-link", type: "button",
+        onClick: function () { fsOpen(other.id); } }, "Go to " + other.name));
+    });
+    pane.append(h("div", { class: "fs-mode" }, line));
+  }
+  pane.append(fsRows(plain));
+  if (more.length) {
+    const fold = h("details", { class: "fs-more", open: !!fsUI.open[topic.id] || !plain.length },
+      h("summary", null, topic.fold), fsRows(more));
+    fold.addEventListener("toggle", function () { fsUI.open[topic.id] = fold.open; });
+    pane.append(fold);
+  }
+}
+/* Call update now and after every change, while the pane is as it is. */
+function fsMark(update) {
+  fsUI.marks.push(update);
+  update();
+}
+function fsRows(settings) {
+  let sub = null;
+  const rows = [];
+  settings.forEach(function (s) {
+    if (s.sub && s.sub !== sub) rows.push(h("div", { class: "fs-sub" }, s.sub));
+    sub = s.sub;
+    rows.push(fsRow(s));
+  });
+  return h("div", { class: "fs-rows" }, rows);
+}
+function fsModeBox(topic) {
+  const said = h("p", null);
+  const later = h("p", { class: "fs-unit" }, "Off, so the settings below count once it is on.");
+  fsMark(function () {
+    const value = fsValue(topic.mode);
+    const now = topic.mode.options.filter(function (o) { return o[0] === value; })[0];
+    said.textContent = now ? now[2] : "";
+    later.hidden = value !== "off";
+  });
+  return h("div", { class: "fs-mode", "data-key": fsKey(topic.mode) },
+    fsSeg(topic.mode, true), said, later, fsMarks(topic.mode, null));
+}
+function fsRow(setting) {
+  const key = fsKey(setting);
+  const id = "fs-help-" + (++fsUI.uid);
+  const cell = h("div", { role: "group", "aria-label": setting.label, "aria-describedby": id });
+  const draw = function () { cell.textContent = ""; cell.append(fsControl(setting)); };
+  fsUI.cells[key] = draw;
+  draw();
+  const row = h("div", { class: "fs-row" + (setting.wide ? " wide" : ""), "data-key": key },
+    h("div", null, h("div", { class: "name" }, setting.label), h("div", { class: "help", id: id }, setting.help)),
+    h("div", null, cell, fsMarks(setting, draw)));
+  fsMark(function () {
+    row.classList.toggle("changed", Object.prototype.hasOwnProperty.call(fsUI.draft, key));
+  });
+  return row;
+}
+/* Under a control: what is wrong with it, a change made elsewhere, its default. */
+function fsMarks(setting, redraw) {
+  const key = fsKey(setting);
+  const entry = fsFind(key);
+  const box = h("div", { class: "fs-marks" });
+  const simple = redraw && ["number", "choice", "switch", "text", "time", "zone"].indexOf(setting.control) >= 0;
+  let last = null;
+  const update = function () {
+    const why = fsWhyNot(entry);
+    const moved = !!fsUI.moved[key];
+    const value = fsValue(setting);
+    const usual = fsAt(fsUI.data.defaults, setting.path);
+    const other = simple && !fsSame(value, usual);
+    // Drawn again only when it says something else: a button in it may have the focus.
+    const now = JSON.stringify([why, moved && value, other]);
+    if (now === last) return;
+    last = now;
+    box.textContent = "";
+    if (why) box.append(h("div", { class: "err", role: "alert" }, why));
+    if (moved) {
+      box.append(h("div", { class: "moved", role: "alert" },
+        "This was changed somewhere else meanwhile. Yours: " + fsValueText(setting, value, fsNumberText) +
+        ". There now: " + fsValueText(setting, fsStored(setting), fsNumberText) + ". ",
+        h("button", { class: "fs-link", type: "button", onClick: function () {
+          delete fsUI.moved[key];
+          fsSync();
+        } }, "Keep mine"),
+        h("button", { class: "fs-link", type: "button", onClick: function () {
+          delete fsUI.draft[key];
+          delete fsUI.moved[key];
+          renderSettings();
+        } }, "Take the other")));
+    }
+    if (other) {
+      box.append(h("div", null, "Default: " + fsValueText(setting, usual, fsNumberText) + ". ",
+        h("button", { class: "fs-link", type: "button", onClick: function () {
+          fsSet(setting, usual);
+          redraw();
+          const field = box.parentNode.querySelector("input, select");
+          if (field) field.focus({ preventScroll: true });
+        } }, "Use the default")));
+    }
+  };
+  update.stays = !redraw && setting === fsUI.data.master;     // the head outlives the pane
+  fsMark(update);
+  return box;
+}
+
+/* ---- the controls ---- */
+function fsSeg(setting, marks) {
+  const name = "fs-seg-" + (++fsUI.uid);
+  const value = fsValue(setting);
+  return h("div", { class: "fs-seg", role: "radiogroup", "aria-label": setting.label },
+    setting.options.map(function (o) {
+      const radio = h("input", { type: "radio", name: name, onChange: function () { fsSet(setting, o[0]); } });
+      radio.checked = o[0] === value;
+      return h("label", null, radio,
+        marks ? h("span", { class: "fs-mark " + o[0], "aria-hidden": "true" }) : null, o[1]);
+    }));
+}
+function fsSelect(options, value, label, onPick) {
+  const known = options.some(function (o) { return o[0] === value; });
+  const el = h("select", { class: "fs-in", "aria-label": label },
+    (known ? options : options.concat([[value, String(value)]])).map(function (o) {
+      return h("option", { value: o[0] }, o[1]);
+    }));
+  el.value = value;
+  el.addEventListener("change", function () { onPick(el.value); });
+  return el;
+}
+/* A number's field. onValue gets the number, or the text when it is not one. */
+function fsNumberField(limit, value, label, onValue) {
+  const el = h("input", { class: "fs-in num", inputmode: limit.whole && (limit.scale || 1) === 1 ? "numeric" : "decimal",
+    autocomplete: "off", "aria-label": label });
+  const mark = function () {
+    const bad = !!fsNumber(limit, el.value).problem;
+    el.classList.toggle("bad", bad);
+    el.setAttribute("aria-invalid", bad ? "true" : "false");
+  };
+  el.value = fsNumberText(limit, value);
+  mark();
+  el.addEventListener("input", function () {
+    const read = fsNumber(limit, el.value);
+    mark();
+    onValue(read.problem ? el.value : read.value);
+  });
+  return h("span", { class: "fs-ctl tight" },
+    limit.prefix ? h("span", { class: "fs-unit" }, limit.prefix) : null, el,
+    limit.unit ? h("span", { class: "fs-unit" }, limit.unit) : null);
+}
+function fsField(value, label, onInput, attrs) {
+  const el = h("input", Object.assign({ class: "fs-in", autocomplete: "off", spellcheck: "false",
+    "aria-label": label }, attrs || {}));
+  el.value = value;
+  el.addEventListener("input", function () { onInput(el.value); });
+  return el;
+}
+function fsButton(text, onClick) {
+  return h("button", { class: "fs-link", type: "button", onClick: onClick }, text);
+}
+function fsDelete(label, onClick) {
+  return h("button", { class: "fs-x", type: "button", "aria-label": label, title: label, onClick: onClick }, "×");
+}
+/* One field a line. values is changed in place, and onChange called. */
+function fsLines(values, label, add, placeholder, onChange) {
+  const box = h("div", { class: "fs-lines" });
+  const draw = function (focus) {
+    box.textContent = "";
+    values.forEach(function (v, n) {
+      box.append(h("div", null,
+        fsField(v, label + ", line " + (n + 1), function (t) { values[n] = t; onChange(); }, { placeholder: placeholder }),
+        fsDelete("Delete " + (v || "this line"), function () {
+          values.splice(n, 1);
+          onChange();
+          draw(Math.min(n, values.length - 1));
+        })));
+    });
+    const more = fsButton(add, function () { values.push(""); draw(values.length - 1); });
+    box.append(more);
+    if (focus === undefined) return;
+    const field = box.querySelectorAll("input")[focus];
+    (field || more).focus();
+  };
+  draw();
+  return box;
+}
+/* A name to type and a button that adds it. refuse(name) says why not, or "". */
+function fsAdder(text, placeholder, refuse, onAdd) {
+  const err = h("div", { class: "err", role: "alert" });
+  const field = h("input", { class: "fs-in", placeholder: placeholder, "aria-label": placeholder, autocomplete: "off" });
+  const add = function () {
+    const name = field.value.trim();
+    err.textContent = name === "" ? "Type a name first." : refuse(name);
+    if (err.textContent) field.focus();
+    else onAdd(name);
+  };
+  field.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  return h("div", { class: "fs-add" },
+    h("div", { class: "fs-ctl" }, field, h("button", { class: "btn small", type: "button", onClick: add }, text)),
+    h("div", { class: "fs-marks" }, err));
+}
+
+function fsControl(setting) {
+  const draw = FS_CONTROLS[setting.control];
+  return draw ? draw(setting, fsCopy(fsValue(setting)), function (v) { fsSet(setting, v); })
+    : h("span", { class: "fs-unit" }, "This page is older than the editor. Reload it.");
+}
+const FS_DAYS = [["mon", "Mo"], ["tue", "Tu"], ["wed", "We"], ["thu", "Th"], ["fri", "Fr"], ["sat", "Sa"], ["sun", "Su"]];
+// Each gets a copy of the value to work on, and set(value) after every change.
+const FS_CONTROLS = {
+  number: function (s, value, set) { return fsNumberField(s, value, s.label, set); },
+  "switch": function (s) { return fsSeg(s, false); },
+  choice: function (s, value, set) { return fsSelect(s.options, value, s.label, set); },
+  text: function (s, value, set) { return fsField(value, s.label, set); },
+  time: function (s, value, set) { return fsField(value, s.label, set, { type: "time" }); },
+  zone: function (s, value, set) { return fsField(value, s.label, set, { list: "fs-zones" }); },
+  lines: function (s, value, set) {
+    return fsLines(value, s.label, s.add, s.placeholder, function () { set(value); });
+  },
+  commands: function (s, value, set) {
+    const box = h("div");
+    const draw = function (focus) {
+      box.textContent = "";
+      if (value.length) {
+        box.append(h("div", { class: "fs-scroll" }, h("table", { class: "fs-table" },
+          h("thead", null, h("tr", null, h("th", { style: "width:150px" }, "Name"), h("th", null, "Command"),
+            h("th", { style: "width:130px" }, "Give up after"), h("th", { style: "width:36px" }, h("span", { class: "sr-only" }, "Delete")))),
+          h("tbody", null, value.map(function (c, n) {
+            const line = "line " + (n + 1);
+            return h("tr", null,
+              h("td", null, fsField(c.name, "Name, " + line, function (t) { c.name = t; set(value); })),
+              h("td", null, fsField(c.run, "Command, " + line, function (t) { c.run = t; set(value); }, { "class": "fs-in mono" })),
+              h("td", null, fsNumberField(s.limit, c.timeoutSeconds, "Give up after, " + line, function (v) { c.timeoutSeconds = v; set(value); })),
+              h("td", null, fsDelete("Delete " + (c.name || "this command"), function () {
+                value.splice(n, 1);
+                set(value);
+                draw();
+              })));
+          })))));
+      }
+      box.append(fsButton("Add a command", function () {
+        value.push({ name: "", run: "", timeoutSeconds: Math.min(300, s.limit.max) });
+        set(value);
+        draw(true);
+      }));
+      const rows = box.querySelectorAll("tbody tr");
+      if (focus && rows.length) rows[rows.length - 1].querySelector("input").focus();
+    };
+    draw();
+    return box;
+  },
+  windows: function (s, value, set) {
+    const box = h("div");
+    const draw = function () {
+      box.textContent = "";
+      if (!value.length) box.append(h("p", { class: "fs-unit", style: "margin:0 0 6px" }, s.empty));
+      value.forEach(function (w, n) {
+        const line = "line " + (n + 1);
+        box.append(h("div", { class: "fs-ctl fs-card" },
+          h("span", { class: "fs-days", role: "group", "aria-label": "Days, " + line }, FS_DAYS.map(function (d) {
+            const tick = h("input", { type: "checkbox", "aria-label": d[0] });
+            tick.checked = w.days.indexOf(d[0]) >= 0;
+            tick.addEventListener("change", function () {
+              w.days = FS_DAYS.map(function (x) { return x[0]; }).filter(function (day) {
+                return day === d[0] ? tick.checked : w.days.indexOf(day) >= 0;
+              });
+              set(value);
+            });
+            return h("label", null, tick, d[1]);
+          })),
+          fsField(w.start, "From, " + line, function (t) { w.start = t; set(value); }, { type: "time" }),
+          h("span", { class: "fs-unit" }, "to"),
+          fsField(w.end, "To, " + line, function (t) { w.end = t; set(value); }, { type: "time" }),
+          fsField(w.tz, "Time zone, " + line, function (t) { w.tz = t; set(value); }, { list: "fs-zones" }),
+          fsDelete("Delete these times", function () { value.splice(n, 1); set(value); draw(); })));
+      });
+      box.append(h("div", { class: "fs-add" }, fsButton("Add times", function () {
+        let tz = "";
+        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (_) {}
+        value.push({ days: ["mon", "tue", "wed", "thu", "fri"], start: "09:00", end: "17:00", tz: tz || "UTC" });
+        set(value);
+        draw();
+      })));
+    };
+    draw();
+    return box;
+  },
+  pairs: function (s, value, set) {
+    const box = h("div");
+    const draw = function () {
+      box.textContent = "";
+      Object.keys(value).forEach(function (name) {
+        const free = s.options.filter(function (o) { return o[0] === name || !(o[0] in value); });
+        box.append(h("div", { class: "fs-ctl", style: "margin-bottom:6px" },
+          fsSelect(free, name, s.label, function (to) { value = fsRename(value, name, to) || value; set(value); draw(); }),
+          fsNumberField(s.limit, value[name], name, function (v) { value[name] = v; set(value); }),
+          fsDelete("Delete", function () { delete value[name]; set(value); draw(); })));
+      });
+      const left = s.options.filter(function (o) { return !(o[0] in value); });
+      if (left.length) box.append(fsButton(s.add, function () { value[left[0][0]] = s.start; set(value); draw(); }));
+    };
+    draw();
+    return box;
+  },
+  picks: function (s, value, set) {
+    const from = fsFind(s.from.join(".")).setting;
+    const names = s.first.concat(Object.keys(fsValue(from)).map(function (n) { return [n, n]; }));
+    return h("div", { class: "fs-ctl" }, names.map(function (o) {
+      const tick = h("input", { type: "checkbox" });
+      tick.checked = value.indexOf(o[0]) >= 0;
+      tick.addEventListener("change", function () {
+        const stored = fsStored(s);
+        value = value.filter(function (n) { return n !== o[0]; }).concat(tick.checked ? [o[0]] : []);
+        // In the file's own order, so that ticking twice is no change.
+        value.sort(function (a, b) {
+          const at = function (n) { return stored.indexOf(n) < 0 ? stored.length : stored.indexOf(n); };
+          return at(a) - at(b);
+        });
+        set(value);
+      });
+      return h("label", { class: "fs-tick" }, tick, o[1]);
+    }));
+  },
+  kinds: function (s, value, set) {
+    const key = fsKey(s);
+    const picks = fsUI.all.filter(function (e) { return e.setting.control === "picks" && e.setting.from.join(".") === key; })[0].setting;
+    const reserved = picks.first.map(function (o) { return o[0]; });
+    const clean = function (name) { return name.trim().toLowerCase().replace(/\s+/g, "-"); };
+    const box = h("div");
+    // A name that changes or goes, changes or goes among the ticked ones too.
+    const follow = function (from, to) {
+      const ticked = fsCopy(fsValue(picks));
+      const at = ticked.indexOf(from);
+      if (at >= 0) {
+        ticked.splice(at, 1);
+        if (to !== null) ticked.splice(at, 0, to);
+        fsSet(picks, ticked);
+      }
+      if (fsUI.cells[fsKey(picks)]) fsUI.cells[fsKey(picks)]();
+    };
+    const refuse = function (name) {
+      const kind = clean(name);
+      return !/^[a-z0-9-]{1,40}$/.test(kind) ? "Use letters, digits and hyphens, at most 40."
+        : reserved.indexOf(kind) >= 0 || kind in value ? "There is already a kind with that name." : "";
+    };
+    const draw = function () {
+      box.textContent = "";
+      Object.keys(value).forEach(function (first) {
+        let name = first;
+        const err = h("div", { class: "err", role: "alert" });
+        const field = h("input", { class: "fs-in", "aria-label": "Name of this kind", autocomplete: "off" });
+        field.value = name;
+        // Not at each letter: two kinds may not have one name, even for a moment.
+        field.addEventListener("change", function () {
+          const to = clean(field.value);
+          const why = to === name ? "" : refuse(to);
+          err.textContent = why;
+          if (why) { field.value = name; return; }
+          field.value = to;
+          if (to === name) return;
+          value = fsRename(value, name, to);
+          const from = name;
+          name = to;
+          set(value);
+          follow(from, to);
+        });
+        box.append(h("div", { class: "fs-card" },
+          h("div", { class: "fs-ctl" }, field, fsDelete("Delete this kind", function () {
+            delete value[name];
+            set(value);
+            follow(name, null);
+            draw();
+          })), h("div", { class: "fs-marks" }, err),
+          fsLines(value[name], "Files", "Add a pattern", "docs/**", function () { set(value); })));
+      });
+      box.append(fsAdder("Add a kind of change", "Name of a new kind", refuse, function (name) {
+        value[clean(name)] = [];
+        set(value);
+        follow(null, null);
+        draw();
+      }));
+    };
+    draw();
+    return box;
+  },
+  subjects: function (s, value, set) {
+    const builtIn = fsUI.data.subjects;
+    const box = h("div");
+    const mine = function (name) { return value.filter(function (d) { return d.name === name; })[0]; };
+    const base = function (name) { return builtIn.filter(function (d) { return d.name === name; })[0]; };
+    const open = {};
+    const card = function (name) {
+      const known = base(name);
+      const count = h("span", { class: "count" });
+      const none = h("div", { class: "moved" }, "Nothing is listed, so this is no longer watched for.");
+      const back = known ? fsButton("Use the built-in list", function () {
+        value = value.filter(function (d) { return d.name !== name; });
+        set(value);
+        open[name] = true;
+        draw(name);
+      }) : fsButton("Delete this subject", function () {
+        value = value.filter(function (d) { return d.name !== name; });
+        set(value);
+        draw();
+      });
+      const say = function () {
+        const now = fsClean("subjects", [mine(name) || known])[0];
+        count.textContent = " " + now.words.length + (now.words.length === 1 ? " word, " : " words, ") +
+          now.paths.length + (now.paths.length === 1 ? " file pattern" : " file patterns") +
+          (!known ? ", added by you" : mine(name) ? ", changed for this project" : "");
+        none.hidden = now.words.length + now.paths.length > 0;
+        back.hidden = !!known && !mine(name);
+      };
+      const area = function (field, label) {
+        const el = h("textarea", { class: "fs-in", spellcheck: "false", rows: "6" });
+        el.value = (mine(name) || known)[field].join("\n");
+        el.addEventListener("input", function () {
+          value = fsSubjects(value, builtIn, name, field, el.value.split("\n"));
+          set(value);
+          say();
+        });
+        return h("label", { class: "fs-unit" }, label, el);
+      };
+      say();
+      const fold = h("details", { class: "fs-card", open: !!open[name] },
+        h("summary", null, known ? known.title : name, count),
+        h("div", { class: "two" }, area("words", "Words, one a line"), area("paths", "File patterns, one a line")),
+        h("div", { class: "fs-marks" }, none), h("div", { class: "fs-add" }, back));
+      fold.addEventListener("toggle", function () { open[name] = fold.open; });
+      return fold;
+    };
+    const draw = function (focus) {
+      box.textContent = "";
+      const names = builtIn.map(function (d) { return d.name; });
+      value.forEach(function (d) { if (names.indexOf(d.name) < 0) names.push(d.name); });
+      names.forEach(function (name) {
+        const el = card(name);
+        box.append(el);
+        if (name === focus) el.querySelector("textarea").focus();
+      });
+      box.append(fsAdder("Add a subject", "Name of a new subject", function (name) {
+        return mine(name) || base(name) ? "There is already a subject with that name." : "";
+      }, function (name) {
+        value = value.concat([{ name: name, words: [], paths: [] }]);
+        set(value);
+        open[name] = true;
+        draw(name);
+      }));
+    };
+    draw();
+    return box;
+  },
+  levels: function (s, value, set) {
+    return h("div", { class: "fs-scroll" }, h("table", { class: "fs-table", style: "min-width:660px" },
+      h("thead", null, h("tr", null, h("th", null, "Size"), s.columns.map(function (c) { return h("th", null, c.label); }))),
+      h("tbody", null, s.rows.map(function (row) {
+        return h("tr", null, h("th", { scope: "row" }, row[1]), s.columns.map(function (c) {
+          const label = row[1] + ", " + c.label.toLowerCase();
+          const put = function (v) { value[row[0]][c.key] = v; set(value); };
+          return h("td", null, c.control === "number"
+            ? fsNumberField(c, value[row[0]][c.key], label, put)
+            : fsSelect(c.options, value[row[0]][c.key], label, put));
+        }));
+      }))));
+  },
+};
+
 /* ---------- Boot ---------- */
 async function boot() {
   initTheme();
@@ -6468,6 +7601,7 @@ async function boot() {
   document.getElementById("tab-prioritize").addEventListener("click", function () { setView("prioritize"); });
   document.getElementById("tab-factory").addEventListener("click", function () { setView("factory"); });
   document.getElementById("tab-decisions").addEventListener("click", function () { setView("decisions"); });
+  document.getElementById("tab-settings").addEventListener("click", function () { setView("settings"); });
   window.addEventListener("hashchange", function () { setView(viewFromHash()); });
   // The skill writes its proposal while the operator is over in Claude, so
   // coming back to this window is the moment to look for one.
@@ -6476,6 +7610,13 @@ async function boot() {
     if (state.view === "factory") loadFactory();
     else if (state.view === "decisions") loadDecisions();
     else loadDecisionsBadge();          // the Decisions badge, as the Auto-prioritize one
+    if (state.view === "settings") loadSettings();
+  });
+  // Settings that are changed and not saved live in this page only.
+  window.addEventListener("beforeunload", function (e) {
+    if (!fsDirty()) return;
+    e.preventDefault();
+    e.returnValue = "";
   });
   const searchInput = document.getElementById("search");
   searchInput.addEventListener("input", function (e) {

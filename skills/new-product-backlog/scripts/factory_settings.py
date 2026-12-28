@@ -489,15 +489,16 @@ def _script() -> str:
     return "python3 " + shlex.quote(str(Path(__file__).resolve().parent / "backlog.py"))
 
 
-def _telegram_note(where: str) -> str:
-    """Whether the computer's one bot is set up. Its name and nothing else of
-    the secret leaves this function."""
+def _telegram_note(where: str) -> dict:
+    """Whether the computer's one bot is set up, and the command that does it.
+    The bot's name and nothing else of the secret leaves this function."""
     secret = telegram.load_secret()
     if secret is None:
-        return ("No bot is set up on this computer yet, so nothing is sent. In a terminal, run: "
-                f"{_script()} factory telegram {where} setup")
+        return {"note": "No bot is set up on this computer yet, so nothing is sent. "
+                        "To set one up, run this in a terminal:",
+                "command": f"{_script()} factory telegram {where} setup"}
     name = store.one_line(secret.get("botUsername"), NAME_SHOWN)
-    return f"The bot {'@' + name + ' ' if name else ''}is set up on this computer."
+    return {"note": f"The bot {'@' + name + ' ' if name else ''}is set up on this computer."}
 
 
 def shown(backlog_path) -> dict:
@@ -517,7 +518,7 @@ def shown(backlog_path) -> dict:
     for group in groups:
         for topic in group["topics"]:
             if topic["id"] == "telegram":
-                topic["note"] = _telegram_note(where)
+                topic.update(_telegram_note(where))
     return {
         "file": file, "problem": None, "config": cfg,
         "defaults": copy.deepcopy(store.DEFAULT_CONFIG),
