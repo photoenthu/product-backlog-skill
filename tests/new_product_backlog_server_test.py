@@ -317,6 +317,7 @@ import subprocess  # noqa: E402
 import factory  # noqa: E402
 import factory_asks  # noqa: E402
 import factory_events  # noqa: E402
+import factory_settings  # noqa: E402
 import factory_mock  # noqa: E402
 import factory_stages  # noqa: E402
 import factory_store  # noqa: E402
@@ -786,60 +787,98 @@ class FactoryRoutesTest(_Served):
             with urllib.request.urlopen(r, timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
 
-    def test_save_config(self):
-        cfg = self.config()
-        cfg["enabled"] = True
-        cfg["blackout"] = MARKET
-        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+    def change(self, *changes):
+        """POST changes given as (path, was, to), the path joined with dots."""
+        return self.req("POST", "/api/factory/settings", {"changes": [
+            {"path": path.split("."), "was": was, "to": to} for path, was, to in changes]})
+
+    def test_the_settings_tab_is_sent_the_settings_and_its_words(self):
+        status, body = self.req("GET", "/api/factory/settings")
         self.assertEqual(status, 200, body)
+        self.assertEqual(body, json.loads(json.dumps(factory_settings.shown(self.path))))
+        self.assertEqual(body["config"], self.config())
+
+    def test_save_settings(self):
+        status, body = self.change(("enabled", False, True), ("blackout", [], MARKET))
+        self.assertEqual(status, 200, body)
+        cfg = factory_store.load_config(self.path)
+        self.assertEqual((cfg["enabled"], cfg["blackout"]), (True, MARKET))
         self.assertEqual(body["config"], cfg)
-        self.assertEqual(factory_store.load_config(self.path), cfg)
-        self.assertEqual(body["recent"][0]["type"], "config-changed")
+        self.assertEqual(self.req("GET", "/api/factory")[1]["recent"][0]["type"],
+                         "config-changed")
 
-    def test_a_saved_config_answers_with_a_status_worked_out_after_the_lock(self):
-        # The status may spend seconds on git: never under the write lock the
-        # tick and the command line wait on.
-        cfg = self.config()
-        cfg["enabled"] = True
-        seen, real = [], factory.status
+    def test_the_answer_to_a_save_is_worked_out_after_the_lock(self):
+        seen, real = [], factory_settings.shown
 
-        def status(*args, **kw):
+        def shown(path):
             seen.append(_flock_held(self.path.parent))
-            return real(*args, **kw)
+            return real(path)
 
-        with mock.patch.object(server.factory, "status", status):
-            code, body = self.req("PUT", "/api/factory/config", {"config": cfg})
-        self.assertEqual(code, 200, body)
-        self.assertEqual(seen, [False])
-        self.assertEqual(body["config"], cfg)
+        with mock.patch.object(server.factory_settings, "shown", shown):
+            self.assertEqual(self.change(("enabled", False, True))[0], 200)
+            self.assertEqual(self.change(("enabled", False, "x"))[0], 409)
+        self.assertEqual(seen, [False, False])
 
-    def test_save_a_changed_governor_block(self):
-        cfg = self.config()
-        cfg["governor"]["reserve"]["weekly"] = 70
-        cfg["governor"]["share"] = {"mode": "on", "default": 10, "models": {"opus": 30}}
-        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+    def test_a_save_holds_the_write_lock(self):
+        seen, real = [], factory_settings.apply
+
+        def apply(path, changes):
+            seen.append(_flock_held(self.path.parent))
+            return real(path, changes)
+
+        with mock.patch.object(server.factory_settings, "apply", apply):
+            self.change(("enabled", False, True))
+        self.assertEqual(seen, [True])
+
+    def test_a_changed_limit_reaches_the_budget(self):
+        status, body = self.change(("governor.reserve.weekly", 80, 70),
+                                   ("governor.share.mode", "report", "on"),
+                                   ("governor.share.models", {}, {"opus": 30}))
         self.assertEqual(status, 200, body)
-        self.assertEqual(body["config"]["governor"], cfg["governor"])
-        self.assertEqual(body["budget"]["shareMode"], "on")
-        self.assertEqual(factory_store.load_config(self.path)["governor"], cfg["governor"])
+        self.assertEqual(self.req("GET", "/api/factory")[1]["budget"]["shareMode"], "on")
 
-    def test_a_bad_governor_block_is_a_400_with_the_validators_message(self):
+    def test_a_setting_changed_elsewhere_is_a_409_with_what_it_is_now(self):
         cfg = self.config()
-        cfg["governor"]["share"]["mode"] = "sometimes"
-        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        cfg["tickMinutes"] = 20
+        factory_store.save_config(self.path, cfg)
+        status, body = self.change(("tickMinutes", 10, 5), ("maxAttempts", 2, 3))
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body["keys"], ["tickMinutes"])
+        self.assertIn("Look for work every", body["error"])
+        self.assertEqual(body["settings"]["config"], cfg)
+        self.assertEqual(factory_store.load_config(self.path), cfg)
+
+    def test_a_refused_value_is_a_400_that_names_its_setting(self):
+        status, body = self.change(("governor.share.mode", "report", "sometimes"))
         self.assertEqual(status, 400)
-        self.assertIn("config.governor.share.mode: must be off, report or on", body["error"])
+        self.assertEqual(body["problems"], [{"key": "governor.share.mode",
+                                             "text": "Must be off, report or on."}])
+        self.assertIn("Limit for this project", body["error"])
         self.assertFalse(factory_store.config_path(self.path).exists())
 
-    def test_an_invalid_config_is_a_400_and_writes_nothing(self):
-        cfg = self.config()
-        cfg["tickMinutes"] = 0
-        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
-        self.assertEqual(status, 400)
-        self.assertIn("tickMinutes", body["error"])
-        status, body = self.req("PUT", "/api/factory/config", {})
-        self.assertEqual(status, 400)
+    def test_a_body_that_is_no_change_is_a_400_and_writes_nothing(self):
+        for body in ({}, {"changes": []}, {"config": self.config()},
+                     {"changes": [{"path": ["version"], "was": 1, "to": 2}]},
+                     {"changes": [{"path": ["tickMinutes"], "was": 10, "to": 5}], "more": 1}):
+            status, answer = self.req("POST", "/api/factory/settings", body)
+            self.assertEqual(status, 400, body)
+            self.assertTrue(answer["error"])
         self.assertFalse(factory_store.config_path(self.path).exists())
+
+    def test_a_page_from_before_is_told_to_reload(self):
+        status, body = self.req("PUT", "/api/factory/config", {"config": self.config()})
+        self.assertEqual(status, 410)
+        self.assertIn("reload", body["error"])
+        self.assertFalse(factory_store.config_path(self.path).exists())
+
+    def test_a_corrupt_config_still_opens_the_settings_tab(self):
+        factory_store.ensure_dir(self.path)
+        factory_store.config_path(self.path).write_text("{not json")
+        status, body = self.req("GET", "/api/factory/settings")
+        self.assertEqual(status, 200)
+        self.assertIn("not valid JSON", body["problem"]["text"])
+        status, body = self.change(("tickMinutes", 10, 5))
+        self.assertEqual(status, 400)
 
     def test_a_corrupt_config_is_a_400_on_read(self):
         factory_store.ensure_dir(self.path)
@@ -889,25 +928,33 @@ class FactoryBodyAndNoteTest(_Served):
             self.assertIn("not valid JSON", body["error"])
         self.assertIsNone(factory_store.stopped(self.path))
 
-    def test_a_config_save_whose_event_append_fails_is_still_saved_and_noted(self):
-        cfg = factory_store.load_config(self.path)
-        cfg["enabled"] = True
-        with mock.patch.object(factory_events, "append", side_effect=OSError("disk full")):
-            status, body = self.raw("PUT", "/api/factory/config",
-                                    json.dumps({"config": cfg}).encode())
-        self.assertIn(status, (200, 400))
-        self.assertIsInstance(body, dict)
-        self.assertTrue(factory_store.load_config(self.path)["enabled"])
-        self.assertIn("factory settings updated", self.committer.lines)
+    SWITCH_ON = json.dumps({"changes": [{"path": ["enabled"], "was": False, "to": True}]}).encode()
 
-    def test_a_config_that_cannot_be_written_is_a_400(self):
-        cfg = factory_store.load_config(self.path)
+    def test_a_save_whose_event_append_fails_is_still_saved_and_noted(self):
+        with mock.patch.object(factory_events, "append", side_effect=OSError("disk full")):
+            status, _body = self.raw("POST", "/api/factory/settings", self.SWITCH_ON)
+        self.assertEqual(status, 200)
+        self.assertTrue(factory_store.load_config(self.path)["enabled"])
+        self.assertEqual(self.committer.lines, ["factory settings updated"])
+
+    def test_settings_that_cannot_be_written_are_a_400(self):
         with mock.patch.object(factory_store, "write_json", side_effect=OSError("read-only")):
-            status, body = self.raw("PUT", "/api/factory/config",
-                                    json.dumps({"config": cfg}).encode())
+            status, body = self.raw("POST", "/api/factory/settings", self.SWITCH_ON)
         self.assertEqual(status, 400)
         self.assertIn("read-only", body["error"])
         self.assertEqual(self.committer.lines, [])
+
+    def test_a_save_that_changes_nothing_is_not_noted(self):
+        self.raw("POST", "/api/factory/settings", self.SWITCH_ON)
+        status, _body = self.raw("POST", "/api/factory/settings", self.SWITCH_ON)
+        self.assertEqual(status, 200)               # already what was asked for
+        self.assertEqual(self.committer.lines, ["factory settings updated"])
+
+    def test_a_failure_nobody_expected_is_answered(self):
+        with mock.patch.object(server.factory_settings, "apply", side_effect=KeyError("x")):
+            status, body = self.raw("POST", "/api/factory/settings", self.SWITCH_ON)
+        self.assertEqual(status, 500)
+        self.assertTrue(body["error"])
 
 
 class RequestOriginTest(_Served):
@@ -951,6 +998,8 @@ class RequestOriginTest(_Served):
                 ("DELETE", f"/api/items/{item}", None),
                 ("PUT", "/api/prioritize/goals", {"text": "x"}),
                 ("PUT", "/api/factory/config", {"config": {}}),
+                ("POST", "/api/factory/settings", {"changes": [
+                    {"path": ["enabled"], "was": False, "to": True}]}),
                 ("POST", "/api/factory/decide", {"id": item, "since": "x", "continue": True}),
                 ("POST", "/api/factory/precedents/retire", {"id": "D-001"}),
                 ("POST", "/api/factory/pr", {"id": item, "since": "x", "action": "send-back",
@@ -962,6 +1011,7 @@ class RequestOriginTest(_Served):
             self.assertEqual(status, 403, (method, route))
         self.assertEqual(core.get_item(core.load(self.path), item)["status"], "new")
         self.assertIsNone(factory_store.stopped(self.path))
+        self.assertFalse(factory_store.config_path(self.path).exists())
 
     def test_a_foreign_host_is_refused_for_reads(self):
         for route in ("/api/factory", "/"):
@@ -1051,10 +1101,8 @@ class FactoryCommitTest(_Served):
                                            delay=3600)
 
     def test_saved_settings_are_committed_with_the_gitignore(self):
-        status, body = self.req("GET", "/api/factory")
-        cfg = body["config"]
-        cfg["enabled"] = True
-        status, body = self.req("PUT", "/api/factory/config", {"config": cfg})
+        status, body = self.req("POST", "/api/factory/settings", {
+            "changes": [{"path": ["enabled"], "was": False, "to": True}]})
         self.assertEqual(status, 200, body)
         self.req("POST", "/api/factory/stop")              # writes only ignored files
         status, body = self.req("POST", "/api/git/commit")

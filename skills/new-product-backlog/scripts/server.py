@@ -47,7 +47,16 @@ Routes:
                                    operator can end or one raised on a model;
                                    the status, plus resume:
                                    {cleared, holdCleared, busy, hold}
-  PUT    /api/factory/config    -> validate and save settings (body: {config})
+  GET    /api/factory/settings  -> what the settings tab draws: the settings,
+                                   their defaults, the topics with their words
+                                   and controls (factory_settings.shown); it
+                                   runs no git, unlike /api/factory
+  POST   /api/factory/settings  -> save what changed, all or none (body:
+                                   {changes: [{path, was, to}]}); the same as the
+                                   GET. 409 when a setting is no longer its `was`:
+                                   {error, keys, settings}. 400 for a value that
+                                   is refused: {error, problems: [{key, text}]}
+  PUT    /api/factory/config    -> 410: what a page from before 0.27.0 sends
   POST   /api/factory/review    -> the operator's answer to an item waiting at
                                    decide (body: {id, action: accept|send-back|
                                    remove, since, route?, groom?, note?, stale?};
@@ -134,6 +143,7 @@ import factory_intake
 import factory_merge
 import factory_mock
 import factory_note
+import factory_settings
 import factory_stages
 import factory_steps
 import factory_store
@@ -563,6 +573,11 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     self._send_json(200, self._factory_status())
                 except (core.BacklogError, OSError) as e:
                     self._send_json(400, {"error": str(e)})
+            elif route == "/api/factory/settings":
+                try:
+                    self._send_json(200, factory_settings.shown(path))
+                except (core.BacklogError, OSError) as e:
+                    self._send_json(400, {"error": str(e)})
             elif route == "/api/factory/mock":
                 self._serve_mock(parse_qs(urlparse(self.path).query).get("id", [""])[0])
             elif route == "/api/git":
@@ -722,6 +737,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return self._post_factory_drawing()
             if route == "/api/factory/note":
                 return self._post_factory_note()
+            if route == "/api/factory/settings":
+                return self._post_factory_settings()
             if route == "/api/factory/precedents/retire":
                 return self._post_precedent_retire()
             if route == "/api/factory/pr":
@@ -775,7 +792,10 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 return
             route = urlparse(self.path).path
             if route == "/api/factory/config":
-                return self._put_factory_config()
+                # It wrote the whole file as it was when the page was loaded,
+                # over whatever had changed since.
+                return self._send_json(410, {"error": "this page is older than the editor: "
+                                                      "reload it, then change the setting again"})
             if route != "/api/prioritize/goals":
                 return self._send_json(404, {"error": "not found"})
             try:
@@ -787,20 +807,29 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 
-        def _put_factory_config(self):
+        def _post_factory_settings(self):
             try:
-                body = self._read_body()
+                body = self._read_body()                # before the lock
+                for key in body:
+                    if key != "changes":
+                        raise core.BacklogError(f"unknown field: {key}")
                 with writing():
-                    factory_store.save_config(path, body.get("config"))
-                    self._note("factory settings updated")   # the file is written: note it
-                    try:
-                        factory_events.append(path, "config-changed", by="editor")
-                    except OSError:
-                        pass            # the log is not worth failing a saved setting for
-                # After the lock: the status may spend seconds on git.
-                self._send_json(200, self._factory_status())
+                    if factory_settings.apply(path, body.get("changes")):
+                        self._note("factory settings updated")   # the file is written: note it
+                        try:
+                            factory_events.append(path, "config-changed", by="editor")
+                        except OSError:
+                            pass        # the log is not worth failing a saved setting for
+                self._send_json(200, factory_settings.shown(path))
+            except factory_settings.Moved as e:
+                self._send_json(409, {"error": str(e), "keys": e.keys,
+                                      "settings": factory_settings.shown(path)})
+            except factory_settings.Refused as e:
+                self._send_json(400, {"error": str(e), "problems": e.problems})
             except (core.BacklogError, OSError) as e:
                 self._send_json(400, {"error": str(e)})
+            except Exception as e:      # any other failure is answered, not dropped
+                self._send_json(500, {"error": f"the settings could not be saved: {e!r}"})
 
         def _post_factory_review(self):
             try:
