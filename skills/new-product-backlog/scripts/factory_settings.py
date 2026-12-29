@@ -156,8 +156,8 @@ GROUPS = [
              report="Every suggested change to an item waits for you.",
              on="Adds the missing detail, and marks an item as shipped when it finds the work already "
                 "done. Renaming, closing as not needed, splitting and combining wait for you, unless "
-                "the factory settles its own questions. An item it added itself it may always "
-                "drop."),
+                "the factory settles its own questions. An item it added itself, and that nobody "
+                "has touched since, it may drop without asking."),
          "settings": [
              _setting("stages.groom.yourSteps", "List the steps only I can do",
                       "For example, creating an account or a key. An item is not built until the "

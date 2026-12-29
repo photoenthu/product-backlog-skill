@@ -2157,6 +2157,24 @@ class DrawingBeforeBuildTest(Disk):
                 decisions.tick_step(self.path, cfg, {}, late)
                 self.assertEqual("answer" in self.obj(a)["decisions"][0], record is None)
 
+    def test_where_the_factory_answers_no_question_says_it_waits_for_you(self):
+        self.set_mode("on", "on")
+        cfg = store.load_config(self.path)
+        cfg["decisions"]["settledBy"] = "factory"
+        for reversible in (True, False):
+            for record in (None, WIREFRAME):
+                with self.subTest(reversible=reversible, drawn=record is not None):
+                    a = self.put([waiting_decision(1, reversible=reversible)], wireframe=record)
+                    data = core.load(self.path)
+                    obj = core.get_item(data, a)["factory"]
+                    obj["questions"]["screenedAt"] = obj["stageSince"]
+                    core.save(self.path, data)
+                    waits = decisions.waits_text(self.item(a), obj["decisions"][0], cfg, NOW, "")
+                    self.assertEqual(waits["key"] == "settles", record is None)
+                    self.assertFalse(waits["clock"])
+                    decisions.tick_step(self.path, cfg, {}, NOW)
+                    self.assertEqual("answer" in self.obj(a)["decisions"][0], record is None)
+
     def test_a_disputed_assumption_does_the_same(self):
         self.set_mode("report", "on")
         a = self.put([], stage="build", triage=NEW_SCREEN, wireframe=APPROVED, confirmed=RAISED)

@@ -1390,6 +1390,10 @@ def review_next(item, result, ctx) -> dict:
         record["undrawn"] = True
     rating = risk.kept(result.get(risk.FIELD)) if facts.get("asksRisk") is True else None
     if rating is not None:
+        # "cleared" is an answer to a flag: beside none it would be there to
+        # clear one that the item gets later.
+        if not risk.flags(item):
+            rating.pop("cleared", None)
         record["risk"] = rating
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}

@@ -739,7 +739,7 @@ class FullDayIsolationTest(unittest.TestCase):
                          ["chart.part_1()", None, "chart.part_3()"])
         self.assertEqual(self.last_event("questions-listed")["dropped"], 1)
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.PLAIN_SCHEMA_VERSION)
+                         core.AUTONOMY_SCHEMA_VERSION)
         card = self.entry("BL-002", now)[0]["questionsAsk"]
         self.assertEqual(card["headline"], "3 questions need your answer before this can be built")
         self.assertEqual([d["id"] for d in card["open"]], ["Q1", "Q2", "Q3"])
@@ -1418,7 +1418,7 @@ class FullDayIsolationTest(unittest.TestCase):
                          [(s["kind"], s["status"]) for s in full_surfaces()])
         self.assertTrue(core._needs_version_6(self.row("BL-002")))
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
+                         core.AUTONOMY_SCHEMA_VERSION)     # the Accept's: never back from it
         branch = record["branch"]
         self.assertEqual(self.git("diff", "--name-only", base, record["head"]).split(),
                          ["src/chart.py"])
@@ -1504,7 +1504,7 @@ class FullDayIsolationTest(unittest.TestCase):
             [{"path": "src/chart.py", "status": "A", "old": None}], cfg))
         self.assertTrue(core._needs_version_8(self.row("BL-002")))
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
+                         core.AUTONOMY_SCHEMA_VERSION)     # the Accept's: never back from it
         built = [e for e in events.recent(self.path, 200) if e["type"] == "built"]
         self.assertEqual(built[-1]["instructions"], edits)
         branch = record["branch"]
@@ -1541,7 +1541,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(reviewed["ask"], dict(ASK, points=ASK["points"][:2]))
         self.assertTrue(core._needs_version_9(self.row("BL-002")))
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.PLAIN_SCHEMA_VERSION)        # never back from the questions run's
+                         core.AUTONOMY_SCHEMA_VERSION)     # the Accept's: never back from it
         said = [e for e in events.recent(self.path, 200) if e["type"] == "reviewed"]
         self.assertEqual(said[-1]["ask"], {"points": 2, "dropped": 1})
         self.assertEqual(self.pushed_refs(), [])
@@ -1664,7 +1664,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(row["wireframe"]["round"], 1)
         self.assertNotIn("confirmedAt", row)
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.WIREFRAME_SCHEMA_VERSION)
+                         core.AUTONOMY_SCHEMA_VERSION)
         shown, status = self.entry("BL-002", now)
         self.assertEqual((shown["drawingAsk"]["state"], status["drawings"]["waiting"]),
                          ("waits", 1))
@@ -1934,7 +1934,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in row["wireframe"].items() if k != "mock"}, drawn)
         self.assertEqual(row["wireframe"]["mock"]["state"], "made")
         self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
-                         core.MOCK_SCHEMA_VERSION)
+                         core.AUTONOMY_SCHEMA_VERSION)
         self.assertTrue(self.entry("BL-002", now)[0]["drawingAsk"]["mockOpen"])
         code, headers, text = self.open_mock("BL-002")
         self.assertEqual((code, text), (200, factory_mock.checked(MOCK_GOOD)[0]))

@@ -505,6 +505,13 @@ class StageTest(Project):
             "sentBack": 1})
         self.assertEqual(self.item(a)["factory"], item["factory"])
 
+    def test_an_item_put_back_at_review_is_reviewed_again(self):
+        old = {"stage": "merge", "stageSince": "x", "attempts": {},
+               "reviewed": {"head": "a" * 40, "verdict": "pass", "carried": True}}
+        self.assertEqual(factory._staged(old, "review", NOW)["reviewed"],
+                         {"head": "a" * 40, "verdict": "pass"})
+        self.assertIn("carried", old["reviewed"])
+
     def test_a_stage_before_build_takes_the_approval_and_keeps_the_drawing(self):
         a = self.add("A")
         for stage, kept in (("decide", False), ("wireframe", False), ("triage", False),
@@ -656,8 +663,8 @@ class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
         self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "config", "counts",
-                                          "daily", "days", "decisions", "drawings", "main",
-                                          "mergeError",
+                                          "daily", "days", "decisions", "deploy", "drawings",
+                                          "main", "mergeError",
                                           "notNow", "note", "noticed", "now", "precedents", "prs", "recent",
                                           "review", "state", "steps", "stopped", "stoppedEverywhere",
                                           "telegram"])
@@ -674,7 +681,7 @@ class StatusTest(Project):
         self.assertEqual(status["counts"], {"waiting": 0, "inFlight": 0, "limit": 5,
                                             "inFlightLimit": None})
         self.assertEqual(status["decisions"], {
-            "mode": "off", "open": 0, "overdue": 0,
+            "mode": "off", "settledBy": "operator", "open": 0, "overdue": 0,
             "shares": {"recommended": {"agreed": 0, "total": 0},
                        "precedent": {"agreed": 0, "total": 0}}})
         # Drawings are off by default: nothing waits for one, and nothing is said.

@@ -24,6 +24,7 @@ import factory_intake as intake  # noqa: E402
 import factory_note as note  # noqa: E402
 import factory_settle as settle  # noqa: E402
 import factory_stages as stages  # noqa: E402
+import factory_steps as steps  # noqa: E402
 import factory_store as store  # noqa: E402
 import new_product_backlog_factory_decisions_test as asked  # noqa: E402
 import new_product_backlog_factory_intake_test as cards  # noqa: E402
@@ -129,8 +130,92 @@ class CardTest(cards.OneClickTest):
     def config(self, **modes):
         store.save_config(self.path, hands_free(store.load_config(self.path), **modes))
 
-    def settle(self):
-        return settle.settle(self.path, store.load_config(self.path), NOW)
+    def settle(self, state=None):
+        """{"events", "lines"} of one step; the events in the order they were written."""
+        found = []
+        lines = settle.settle(self.path, store.load_config(self.path),
+                              {} if state is None else state, NOW,
+                              lambda type_, fields: found.append([type_, fields]))
+        return {"events": found, "lines": lines}
+
+    def put(self, item_id, **over):
+        data = self.data()
+        core.set_factory(data, item_id, dict(self.obj(item_id), **over))
+        core.save(self.path, data)
+
+    def left_alone(self, item_id):
+        before = self.path.read_bytes()
+        self.assertEqual(self.settle(), {"events": [], "lines": []})
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.obj(item_id)["stage"], "decide")
+
+    def retire_card(self, **more):
+        return self.waiting(verdict="retire", triage=None, reasons=("groom-retire",),
+                            pending={"notes": cards.NOTE_LINE, "status": "discarded"}, **more)
+
+    def blocked_card(self):
+        a = self.waiting(reasons=("build-blocked",))
+        self.put(a, build={"at": store.iso(NOW), "run": "r-build", "outcome": "blocked",
+                           "model": "opus", "blocked": {"question": "Which date is meant?",
+                                                        "tried": "I read the code."}})
+        return a
+
+    def test_a_text_changed_since_is_looked_at_again_and_not_dropped(self):
+        a, b = self.retire_card(), self.merge_card(self.b, name="A repeat")
+        data = self.data()
+        for item_id in (a, b):
+            core.edit_item(data, item_id, description="What I really want is this.")
+        core.save(self.path, data)
+        self.settle()
+        for item_id in (a, b):
+            self.assertEqual(self.item(item_id)["status"], "new")
+            self.assertEqual((self.obj(item_id)["stage"], self.obj(item_id)["concern"]),
+                             ("groom", settle.CHANGED))
+
+    def test_an_item_another_one_waits_for_is_not_dropped(self):
+        a = self.retire_card()
+        data = self.data()
+        c = core.add_item(data, name="After it", dependencies=[a])["id"]
+        core.save(self.path, data)
+        self.left_alone(a)
+        data = self.data()
+        core.edit_item(data, c, status="discarded")
+        core.save(self.path, data)
+        self.settle()
+        self.assertEqual(self.item(a)["status"], "discarded")
+
+    def test_an_item_with_a_step_the_operator_wrote_is_not_dropped(self):
+        a = self.retire_card()
+        steps.add(self.path, a, "after", "Ask the bank for the form.", None, NOW)
+        self.left_alone(a)
+
+    def test_what_the_operator_said_is_not_thrown_away_by_another_look(self):
+        a = self.blocked_card()
+        obj = copy.deepcopy(self.obj(a))
+        words = {
+            "their choice to merge it": {"triage": dict(
+                obj["triage"], route="operator-merges", confirmedBy="editor", chosen=True)},
+            "their note": {"rework": {"count": 1, "from": "operator", "evidence": "Make it blue.",
+                                      "at": store.iso(NOW)}},
+            "their answer": {"decisions": [dict(asked.waiting_decision(1), answer={
+                "option": "a", "by": "operator", "via": "cli", "at": store.iso(NOW)})]},
+        }
+        for name, more in words.items():
+            with self.subTest(name):
+                self.put(a, **more)
+                self.left_alone(a)
+                data = self.data()
+                core.set_factory(data, a, obj)
+                core.save(self.path, data)
+        with mock.patch.object(settle.wireframe, "approved", return_value={}):
+            self.left_alone(a)
+        self.settle()
+        self.assertEqual(self.obj(a)["stage"], "groom")
+
+    def test_an_accept_that_is_refused_keeps_their_word_too(self):
+        a = self.merge_card("BL-999")
+        self.put(a, rework={"count": 1, "from": "operator", "evidence": "x", "at": store.iso(NOW)})
+        self.left_alone(a)
 
     def obj(self, item_id):
         return self.item(item_id).get("factory")
@@ -267,9 +352,25 @@ class CardTest(cards.OneClickTest):
                 raise core.BacklogError("no room")
             return real(path, item_id, *args, **kw)
 
+        state = {}
         with mock.patch.object(intake, "review", one_fails):
-            self.settle()
-        self.assertEqual((self.obj(a)["stage"], self.obj(b)["stage"]), ("decide", "build"))
+            self.assertEqual(self.settle(state)["events"],
+                             [["card-skipped", {"item": a, "error": "no room"}]])
+            self.assertEqual(self.settle(state)["events"], [])      # told once
+        self.assertEqual(state["cardsNoted"], [a])
+        self.settle(state)
+        self.assertEqual(state["cardsNoted"], [])
+        self.assertEqual((self.obj(a)["stage"], self.obj(b)["stage"]), ("build", "build"))
+
+    def test_an_event_is_written_before_a_later_item_fails(self):
+        a, b = self.blocked_card(), self.waiting(name="Another")
+        self.put(a, retried=True)
+        found = []
+        with mock.patch.object(intake, "review", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                settle.settle(self.path, store.load_config(self.path), {}, NOW,
+                              lambda type_, fields: found.append(type_))
+        self.assertEqual((found, self.obj(a)["stage"]), (["item-parked"], "parked"))
 
     def test_a_closed_item_and_a_damaged_card_are_left(self):
         for review in ("x", {"reasons": None}, {"reasons": []}, {"reasons": [5]},

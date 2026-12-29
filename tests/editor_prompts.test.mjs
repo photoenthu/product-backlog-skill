@@ -1010,6 +1010,17 @@ for (const [mergeBy, route, words] of [["risk", "operator-merges", RISK_WORD], [
   assert.equal(fxReadyRows({ build: [{ id: "BL-1", name: "x", mergeBy: mergeBy,
     triage: { route: route } }] })[0].route, words);
 }
+// Where the factory answers its own questions, nobody is asked "first".
+{
+  const own = "Its open questions first, which the factory answers itself";
+  assert.equal(fxReviewCard(reviewEntry({ answersItself: true })).route.words["needs-decisions"], own);
+  assert.equal(fxReadyRows({ questions: [{ id: "BL-1", name: "x", answersItself: true,
+    triage: { route: "needs-decisions" } }] })[0].route, own);
+  const flagged = Object.assign({}, reviewEntry({}).triage, { door: { name: "money", matched: "word pay" } });
+  assert.match(fxReviewCard(reviewEntry({ mergeBy: "risk", triage: flagged })).door,
+    /\(word pay\)\. That counts when its risk is judged\.$/);
+  assert.match(fxReviewCard(reviewEntry({ triage: flagged })).door, /will not merge it by itself\.$/);
+}
 // Nothing pending: no "without the groom changes" box.
 const applied = fxReviewCard(reviewEntry({ groom: Object.assign({}, reviewEntry({}).groom,
   { applied: true, pending: {} }) }));
@@ -1178,6 +1189,8 @@ assert.equal(fxSettledText({ item: "BL-015", action: "accept", mergedInto: "BL-0
   "BL-015: merged into BL-012. Its pull request #5 stays open on GitHub: merge or close it there.");
 assert.equal(fxSettledText({ item: "BL-015", action: "remove", left: "Its branch b stays on GitHub" }, "BL-015"),
   "BL-015: removed from the factory. It is not selected again. Its branch b stays on GitHub.");
+assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: "build", route: "operator-merges",
+  byRisk: true }, "BL-015"), "BL-015: accepted, merged by its risk, now at build.");
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: "wireframe" }, "BL-015"),
   "BL-015: accepted, now at drawing.");
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: null, route: null }, "BL-015"),
@@ -2273,6 +2286,8 @@ assert.deepEqual(fxDeployLine({ state: "waiting", url: "https://github.com/o/r/a
     url: "https://github.com/o/r/actions/runs/7", goOn: false });
 assert.deepEqual(fxDeployLine({ state: "failed", url: "javascript:x", canGoOn: true }, sent("off", "deploy-failed")),
   { text: "Sent <b>deploy-failed</b>.", warn: true, url: null, goOn: true });
+assert.match(fxDeployLine({ state: "failed", goingOn: true }, sent("deploy-failed")).text,
+  /^Sent <b>deploy-failed<\/b>\. You told it to go on: /);
 
 /* ---------- fxMergeErrorText: what stops the work on pull requests ---------- */
 assert.equal(fxMergeErrorText(sent("off", "merge")), "Sent <b>merge</b>.");

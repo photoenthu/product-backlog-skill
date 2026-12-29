@@ -631,7 +631,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         elif done["route"] is None:
             summary = f"accepted, shipped, {factory_wireframe.where(done['stage'], cfg)}"
         else:
-            summary = (f"accepted, route {done['route']}, "
+            goes = "merged by its risk" if done.get("byRisk") else f"route {done['route']}"
+            summary = (f"accepted, {goes}, "
                        f"{factory_wireframe.where(done['stage'], cfg)}")
             if done["lowered"]:
                 summary += " (hands-off was lowered: the groom changes were not applied)"
@@ -689,6 +690,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     out = {"item": item_id, "action": action, "stage": stage, "route": chosen,
            "status": core.get_item(trial, item_id)["status"], "summary": summary,
            "line": f"factory: {item_id} {summary}"}
+    if action == "accept" and done.get("byRisk"):
+        out["byRisk"] = True
     if fields.get("split"):
         out["split"] = fields["split"]
         out["line"] = f"factory: {item_id} split into {_and(fields['split'])}"
@@ -897,6 +900,8 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
             fresh["triage"]["door"] = copy.deepcopy(door)  # every later placement sees it
         placed = triage_stage.place_after_triage(dict(after, factory=fresh), cfg, now)
         result.update(route=chosen, door=door["name"] if door else None)
+        if route is None and not by_kind and chosen != "needs-decisions":
+            result["byRisk"] = True     # who merges it is decided on the finished change
     if placed is None or placed["stage"] not in ("questions", "wireframe", "build",
                                                     "done"):
         raise core.BacklogError(f"{item_id}: its records do not lead anywhere an accept can "
@@ -1203,7 +1208,13 @@ def _door_onto(data, target: str, item_id: str, door: dict) -> None:
     matched = store.one_line(f"carried from {item_id} by a merge: {door.get('matched')}",
                              store.DOOR_TEXT_MAX)
     carried = {"name": store.one_line(door.get("name"), store.DOOR_TEXT_MAX), "matched": matched}
-    core.set_factory(data, target, dict(obj, triage=dict(record, door=carried)))
+    obj = dict(obj, triage=dict(record, door=carried))
+    reviewed = obj.get("reviewed")
+    if isinstance(reviewed, dict) and isinstance(reviewed.get("risk"), dict):
+        # What a review cleared before was not this flag.
+        obj["reviewed"] = dict(reviewed, risk={k: v for k, v in reviewed["risk"].items()
+                                               if k != "cleared"})
+    core.set_factory(data, target, obj)
 
 
 def _rewrites(record, item) -> bool:

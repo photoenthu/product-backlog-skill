@@ -669,6 +669,7 @@ WAITS = {
     "report-passed": ("This waits for your answer. The factory chooses nothing by itself in this "
                       "project. Left to itself it would have gone with {label} by now."),
     "waits": "This waits for your answer. Nothing is chosen for you.",
+    "settles": "You need not answer this: the factory goes with {label} the next time it runs.",
     "doubted": ("An earlier answer of yours may fit here, but the factory is not sure it does. "
                 "This waits for your answer."),
     "door": ("This one waits for you, with no deadline: it was flagged as possibly hard to undo "

@@ -411,6 +411,14 @@ class ChanceTest(unittest.TestCase):
         self.assertEqual((sign["kind"], sign["cause"], sign["count"], len(sign["items"])),
                          ("chance", "docs", 10, 10))
 
+    def test_nothing_is_said_of_kinds_where_the_risk_decides(self):
+        cfg = config()
+        cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        cfg["merge"]["upTo"] = "low"
+        self.assertEqual(kinds(self.merged(10), cfg=cfg), [])
+        cfg["stages"]["merge"]["mode"] = "report"       # merging is off: the first step is by kind
+        self.assertEqual(len(kinds(self.merged(10), cfg=cfg)), 1)
+
     def went_back(self, days, item="BL-050"):
         """A review that asked for changes, as the engine logs it."""
         return [event("stage-advanced", days + 0.02, item=item, stage="verify", to="review"),

@@ -2858,6 +2858,12 @@ class RiskReviewTest(Project):
                          ("high", "medium", ["flag"]))
         self.assertEqual(got["factory"]["pr"]["why"], ["risk"])
 
+    def test_cleared_is_kept_only_as_the_answer_to_a_flag(self):
+        item = self.item()
+        item["factory"]["triage"]["door"] = None
+        got = self.answer(passed(risk=dict(self.RATING, cleared=True)), item)
+        self.assertEqual(got["factory"]["reviewed"]["risk"], self.RATING)
+
     def test_no_rating_costs_a_review(self):
         for value in (None, "low", {}, {"level": "none"}, {"level": "low", "why": ["x"]}):
             with self.subTest(value=value):

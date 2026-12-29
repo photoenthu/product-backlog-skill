@@ -864,7 +864,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 status["settled"] = {k: result[k]
                                      for k in ("item", "action", "stage", "route", "status")}
                 # A split's new ids, a merge's target: the tab says what was done.
-                status["settled"].update({k: result[k] for k in ("split", "mergedInto", "left")
+                status["settled"].update({k: result[k] for k in ("split", "mergedInto", "left", "byRisk")
                                           if k in result})
                 self._send_json(200, status)
             except factory_intake.Changed as e:

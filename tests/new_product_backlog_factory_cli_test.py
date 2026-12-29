@@ -557,6 +557,14 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("go-on").strip(),
                          "Deploy is passed over: the factory merges again from its next tick")
         self.assertNotIn("deploy:", self.ok("status"))
+        state = factory_store.load_state(self.path)
+        state["deploy"].update(state="failed", runs=[8], workflow="Deploy")
+        factory_store.save_state(self.path, state)
+        with factory_store.tick_lock(self.path):
+            self.assertEqual(self.ok("go-on").strip(), "Deploy is passed over: the factory merges "
+                             "again once it has finished what it is doing now")
+        self.assertIn(backlog.GOING_ON, self.ok("status"))
+        self.assertIn(backlog.GOING_ON, EDITOR.read_text(encoding="utf-8"))
 
     def test_a_stop_for_every_factory_is_shown_and_resumed(self):
         self.ok("enable")

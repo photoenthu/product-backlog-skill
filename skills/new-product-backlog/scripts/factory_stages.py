@@ -1653,9 +1653,11 @@ def _drops(item, verdict, data) -> bool:
     item depends on it, and nobody has ruled on it: it was not sent back (its
     concern) and the operator accepted no card of it. Nobody asked for such an item, so a card for each
     false alarm would cost the operator more than the item is worth. Once
-    only: an item that was dropped before (DROPPED_NOTE in its notes) and is
+    only: an item that was dropped before (DROPPED_NOTE in its notes, or
+    CLOSED_NOTE of a card the factory accepted itself) and is
     open again is one the operator wants, so it gets its card."""
     import factory_noticed          # here: this module loads the ones that load it
+    from factory_intake import CLOSED_NOTE
     obj = item.get("factory") or {}
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
     if any(step["by"] == "operator" for step in factory_steps.on_item(item)):
@@ -1664,7 +1666,8 @@ def _drops(item, verdict, data) -> bool:
             or obj.get("confirmedAt"):      # the factory's own accept is nobody's ruling
         return False
     return (verdict in ("retire", "merge") and factory_noticed.untouched(item)
-            and DROPPED_NOTE.strip() not in (item.get("notes") or "")
+            and not any(note.strip() in (item.get("notes") or "")
+                        for note in (DROPPED_NOTE, CLOSED_NOTE))
             and not any(item["id"] in (other.get("dependencies") or [])
                         for other in data["items"]))
 

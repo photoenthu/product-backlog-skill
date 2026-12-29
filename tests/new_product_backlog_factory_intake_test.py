@@ -1887,6 +1887,33 @@ class OneClickTest(Review):
         self.review(a, "accept")
         self.assertEqual(self.event_fields()["door"], "money second")
 
+    def test_a_flag_carried_onto_a_target_is_not_cleared_by_its_earlier_review(self):
+        target = self.merge_target_at_merge()
+        data = self.data()
+        obj = core.get_item(data, target)["factory"]
+        rating = {"level": "low", "why": "A page would read oddly."}
+        core.set_factory(data, target, dict(obj, reviewed=dict(
+            obj["reviewed"], risk=dict(rating, cleared=True))))
+        core.save(self.path, data)
+        self.review(self.merge_card(target, description="Needs a database change."), "accept")
+        self.assertEqual(self.item(target)["factory"]["reviewed"]["risk"], rating)
+        self.assertEqual(merge.gates(self.item(target), merge_fixtures.config(upTo="medium")),
+                         ["risk"])
+
+    def test_by_risk_an_accept_does_not_say_who_merges_it(self):
+        cfg = store.load_config(self.path)
+        for up_to, said, words in (("kinds", None, "route operator-merges"),
+                                   ("medium", True, "merged by its risk")):
+            cfg["merge"]["upTo"] = up_to
+            store.save_config(self.path, cfg)
+            a = self.waiting(name="By " + up_to, triage=triage_record("operator-merges"))
+            done = self.review(a, "accept")
+            self.assertEqual(done.get("byRisk"), said)
+            self.assertIn(words, done["summary"])
+        a = self.waiting(name="Mine", triage=triage_record("hands-off"))
+        self.assertIn("route operator-merges",
+                      self.review(a, "accept", route="operator-merges")["summary"])
+
     def test_a_crafted_matched_text_is_read_in_bounded_time(self):
         matched = 'word "' + '"' * 200000
         self.assertIsNone(intake._matched_word(matched))

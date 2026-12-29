@@ -115,7 +115,8 @@ CLASS_PATTERNS_MAX = 50
 USAGE_KEYS = ("inputTokens", "outputTokens", "cacheReadInputTokens",
               "cacheCreationInputTokens", "costUSD")
 GITIGNORE = ("state.json\nsummary.json\nlocal.json\nevents-*.jsonl\nevents-*.jsonl.gz\n"
-             "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\nnote.json\n*.tmp\n*.bad\n")
+             "tick.lock\nstop\nlaunchd.log\nruns/\ngroomed.json\nnote.json\ngo-on.json\n"
+             "*.tmp\n*.bad\n")
 _ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -269,6 +270,7 @@ EMPTY_STATE = {
     # returns, or when the stage is switched off or has no item left.
     "notNow": {},
     "plugin": None,            # the plugin's version at the last tick (plugin_version)
+    "cardsNoted": [],          # items whose card could not be settled, already logged
     "deploy": None,            # what the last merges' workflow runs did (factory_deploy)
 }
 PLUGIN_FILE = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"

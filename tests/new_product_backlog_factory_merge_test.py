@@ -1216,7 +1216,7 @@ class ViewTest(Gh):
         self.assertEqual(self.calls()[0]["args"],
                          ["pr", "view", "5", "--repo", SLUG, "--json",
                           "state,mergeable,headRefOid,baseRefName,baseRefOid,"
-                          "isCrossRepository,isDraft,statusCheckRollup,url,mergeCommit"])
+                          "isCrossRepository,isDraft,statusCheckRollup,url"])
 
     def test_no_checks(self):
         self.assertEqual(self.view([]), {"state": "OPEN", "mergeable": "MERGEABLE", "head": C2,
@@ -1464,8 +1464,11 @@ class DecideTest(unittest.TestCase):
         # A record an earlier tick, or an earlier release, made the operator's.
         self.assertEqual(decided(why=["base-moved"]), moved)
         # By kind it stays the operator's, as it was; so with merging not on.
+        # And with building not on: nothing would put it on the new base.
         for cfg in (config(), config(merge_mode="report", upTo="medium"),
-                    config(merge_mode="off", upTo="medium")):
+                    config(merge_mode="off", upTo="medium"),
+                    config(build_mode="report", upTo="medium"),
+                    config(build_mode="off", upTo="medium")):
             got = decided(cfg=cfg)
             self.assertEqual(got["do"], "note")
             self.assertIn("base-moved", got["pr"]["why"])
@@ -4540,7 +4543,9 @@ class DeployWaitTest(_Watching):
                          ["run", "list", "--repo", SLUG, "--branch", "main", "--event", "push",
                           "--limit", "50", "--json",
                           "databaseId,workflowDatabaseId,workflowName,status,conclusion,headSha,"
-                          "createdAt"])
+                          "createdAt,startedAt"])
+        asked = [c["args"][-1] for c in self.calls() if c["args"][:2] == ["pr", "view"]]
+        self.assertTrue(all(fields.endswith(",mergeCommit") for fields in asked))
         self.assertTrue(all(c["lockFree"] for c in self.calls()))
         self.assertEqual(len(self.merges()), 1)
         self.assertEqual(self.state["deploy"]["watch"]["item"], "BL-001")
@@ -4564,9 +4569,32 @@ class DeployWaitTest(_Watching):
         self.assertEqual(self.merges(), [])
         self.assertIn("gh run list", self.state["mergeError"]["reason"])
 
+    def test_a_merge_that_keeps_failing_is_given_up_although_it_waits_in_between(self):
+        # While the runs of the try before may still appear, nothing is merged:
+        # that waiting is no clean reading of what GitHub refused.
+        self.fake({"pr view": self.answer(), "run list": runs(),
+                   "pr merge": {"err": "GraphQL: Something went wrong\n", "code": 1}})
+        for n in range(4 * (merge.MERGE_RETRIES + 1)):
+            self.step(NOW + timedelta(minutes=2 * n), cfg=self.cfg_to())
+        pr = self.row()["factory"]["pr"]
+        self.assertEqual((pr["who"], pr["why"]), ("operator", ["refused"]))
+        self.assertEqual(len(self.merges()), merge.MERGE_RETRIES + 1)
+
+    def test_the_operators_word_is_taken_by_the_next_step(self):
+        self.fake({"pr view": self.answer(),
+                   "run list": runs(pushed_run(1, C1, "failure", minutes=-5))})
+        self.step(cfg=self.cfg_to())
+        self.assertEqual(self.merges(), [])
+        store.write_json(merge.deploy.word_path(self.backlog), {"runs": [1], "by": "editor"})
+        out = self.step(NOW + timedelta(minutes=10), cfg=self.cfg_to())
+        self.assertIn(["deploy-passed-over", {"state": "failed", "workflow": "Deploy", "item": None,
+                                              "by": "editor"}], out["events"])
+        self.assertEqual(len(self.merges()), 1)
+
     def test_a_project_that_merges_by_kind_asks_nothing(self):
         self.fake({"pr view": self.answer()})
         self.step(cfg=config(merge_mode="on"))
+        self.assertFalse(any("mergeCommit" in arg for c in self.calls() for arg in c["args"]))
         self.assertEqual((len(self.merges()), self.lists()), (1, []))
         self.assertIsNone(self.state["deploy"])
 

@@ -2634,6 +2634,14 @@ class GroomNextTest(GroomRepo):
             self.assertTrue(stages._drops(item, "retire", data))
             item["factory"].update(ruled)
             self.assertFalse(stages._drops(item, "retire", data), ruled)
+        # Or the factory closed it before, by a card or on its own, and it is open again.
+        import factory_intake as intake
+        for line in (stages.DROPPED_NOTE, intake.CLOSED_NOTE):
+            self.proposed()
+            data = self.data()
+            item = core.get_item(data, self.a)
+            item["notes"] = "Groomed." + line
+            self.assertFalse(stages._drops(item, "retire", data), line)
         self.proposed()
         data = self.data()
         core.edit_item(data, self.b, dependencies=[self.a])

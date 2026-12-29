@@ -2441,7 +2441,8 @@ function fxReviewCard(entry) {
   const byRisk = typeof entry.mergeBy === "string";
   const ROUTE_WORDS = { "hands-off": byRisk ? "By its risk, once it is built" : "The factory merges it",
                         "operator-merges": "You merge it",
-                        "needs-decisions": "Ask me questions first" };
+                        "needs-decisions": entry.answersItself === true
+                          ? "Its open questions first, which the factory answers itself" : "Ask me questions first" };
   const SCORES = [["selfContained", "Self-contained"], ["narrow", "Narrow"],
                   ["unambiguous", "Unambiguous"], ["checkable", "Checkable"]];
   const id = String(entry.id);
@@ -2518,7 +2519,7 @@ function fxReviewCard(entry) {
       doorFound = true;
       door = "This was flagged as possibly hard to undo" +
         (isText(triage.door.matched) ? " (" + triage.door.matched + ")" : "") +
-        ", so the factory will not merge it by itself.";
+        (byRisk ? ". That counts when its risk is judged." : ", so the factory will not merge it by itself.");
     }
   }
   // The flag a split or merge carries is said in the server's notes (ask.notes).
@@ -2603,6 +2604,9 @@ function fxReadyRows(board) {
       }
       // The operator merges what the factory proposed itself, whatever its route.
       if (route === "hands-off" && it.factoryProposed === true) route = "operator-merges";
+      if (route === "needs-decisions" && it.answersItself === true) {
+        route = "Its open questions first, which the factory answers itself";
+      }
       const count = function (v) {
         return Array.isArray(v) ? v.filter(function (x) { return !!x && typeof x === "object"; }).length : 0;
       };
@@ -2928,7 +2932,9 @@ function fxDeployLine(deploy, alerts) {
     return a && typeof a === "object" && a.kind === "deploy-" + deploy.state && typeof a.text === "string";
   })[0];
   const url = typeof deploy.url === "string" && deploy.url.indexOf("https://github.com/") === 0 ? deploy.url : null;
-  return { text: found ? found.text : "A deploy is running. The next merge waits for it.",
+  // backlog.GOING_ON's words (a test keeps them equal).
+  const going = deploy.goingOn === true ? " You told it to go on: it does once it has finished what it is doing now." : "";
+  return { text: found ? found.text + going : "A deploy is running. The next merge waits for it.",
            warn: !!found, url: url, goOn: deploy.canGoOn === true };
 }
 // </fxDeployLine>
@@ -4981,7 +4987,7 @@ function fxHealthPanel(fx) {
   const deploy = fxDeployLine(fx.deploy, fx.alerts);
   if (deploy) {
     lines.push(h("div", { class: "fx-detail" + (deploy.warn ? " fx-tone-warn" : ""), id: "fx-deploy" }, deploy.text,
-      deploy.url ? [" ", h("a", { href: deploy.url, target: "_blank", rel: "noopener noreferrer" }, "See it on GitHub")] : null,
+      deploy.url ? [" ", h("a", { class: "fx-pr-link", href: deploy.url, target: "_blank", rel: "noopener noreferrer" }, "See it on GitHub")] : null,
       deploy.goOn ? [" ", h("button", { class: "btn small", type: "button", id: "fx-go-on",
         onClick: function () {
           fxSend("POST", "/api/factory/go-on", {}, "The factory merges again from its next tick.");
@@ -5074,7 +5080,8 @@ function fxSettledText(settled, id) {
     return who + ": merged into " + settled.mergedInto + "." + left;
   }
   if (settled.action === "accept") {
-    return who + ": accepted" + (settled.route ? ", route " + settled.route : "") +
+    return who + ": accepted" + (settled.byRisk === true ? ", merged by its risk"
+      : settled.route ? ", route " + settled.route : "") +
       (settled.stage ? ", now at " + (settled.stage === "wireframe" ? "drawing" : settled.stage) : ", left the factory") + "." + left;
   }
   if (settled.action === "send-back") return who + ": sent back to groom.";

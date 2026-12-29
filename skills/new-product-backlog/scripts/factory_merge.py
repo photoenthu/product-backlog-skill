@@ -139,7 +139,8 @@ NOT_SYNCED = "main was not brought up to date"
 # Field names checked against the strings of gh 2.x on 2026-12-22 (offline,
 # without running it); the real answers are a hand trial.
 VIEW_FIELDS = ("state,mergeable,headRefOid,baseRefName,baseRefOid,isCrossRepository,isDraft,"
-               "statusCheckRollup,url,mergeCommit")
+               "statusCheckRollup,url")
+MERGED_AS = ",mergeCommit"      # asked for only where merges wait for deploys
 LIST_FIELDS = "number,url,isCrossRepository"
 GH_STATES = ("OPEN", "CLOSED", "MERGED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
@@ -460,7 +461,7 @@ def _answered(decision) -> tuple:
     else:
         said = answer.get("text") or ""
     by = {"operator": "the operator", "default": "its default, at the deadline",
-          "precedent": "a precedent"}.get(str(answer.get("by")))
+          "precedent": "a precedent", "factory": "the factory"}.get(str(answer.get("by")))
     return said, by
 
 
@@ -1518,7 +1519,7 @@ def _value(entry) -> str:
     return "no result"
 
 
-def view(slug, number) -> dict:
+def view(slug, number, merged_as=False) -> dict:
     """What GitHub says about pull request `number`: {"state" (OPEN, CLOSED
     or MERGED), "mergeable" (MERGEABLE, CONFLICTING, UNKNOWN or None),
     "head", "base" (its base branch's name), "baseOid" (that branch's
@@ -1529,7 +1530,8 @@ def view(slug, number) -> dict:
     core.FAILED_CHECKS_MAX, each one line, "mergeCommit" (the commit a merge
     made on the base, else None)}. GhError("other") for an answer
     it does not understand; Unreachable when gh got none."""
-    out = _gh(["pr", "view", str(number), "--repo", slug, "--json", VIEW_FIELDS])
+    out = _gh(["pr", "view", str(number), "--repo", slug, "--json",
+                VIEW_FIELDS + (MERGED_AS if merged_as else "")])
     found = _json(out, "gh pr view")
     rollup = found.get("statusCheckRollup") if isinstance(found, dict) else None
     if not (isinstance(found, dict) and found.get("state") in GH_STATES
@@ -1696,7 +1698,7 @@ def _taken_over(seen, pr) -> bool:
 
 def _only_moved(item, cfg, seen, record) -> bool:
     """Whether that main moved on is the one thing between this pull request
-    and its merge, in a project that merges by risk: the replay then puts the
+    and its merge, in a project that builds and merges by risk: the replay then puts the
     same change on the new base (factory_build.build_shortcut). Without it
     each merge would hand every other open pull request to the operator.
     `record` is _watched's. False once core.CONFLICTS_MAX returns of this kind
@@ -1705,7 +1707,7 @@ def _only_moved(item, cfg, seen, record) -> bool:
     rework = _rec(_obj(item), "rework")
     tried = rework.get("conflicts", 0)
     return (record["why"] == ["base-moved"] and store.merge_level(cfg) != "kinds"
-            and store.stage_mode(cfg, "merge") == "on"
+            and store.stage_mode(cfg, "merge") == "on" and store.stage_mode(cfg, "build") == "on"
             and record.get("base") == cfg["git"]["branch"]
             and _commit(seen.get("baseTip"))
             and seen["baseTip"] != _rec(_obj(item), "build").get("base")
@@ -1986,7 +1988,7 @@ class _Step:
             raise fgit.GitError("other", "the open pull request's record has no number")
         repo = self.repo()
         self.called = True
-        seen = view(repo, number)
+        seen = view(repo, number, deploy.asked(self.cfg))
         self.reached = True
         if seen["state"] == "OPEN" and pr.get("takenOver") is not True:
             # Only what could be merged needs the base's tip: a merge or a
@@ -2000,9 +2002,12 @@ class _Step:
             if self._may_merge():
                 self._merge(item, since, repo, number, seen)
                 return
+            # It waits its turn: a merge GitHub refused before is still to be
+            # tried again, so what is known of it stays (state["mergeRetries"]).
             decision = {"do": "nothing"} if decision["pr"] == pr \
                 else {"do": "note", "pr": decision["pr"]}
-        self._forget(item["id"])        # a clean reading: what failed before has passed
+        else:
+            self._forget(item["id"])    # a clean reading: what failed before has passed
         if "repo" not in pr:            # a row from before pr.repo: recorded at this view
             if decision["do"] == "nothing":
                 decision = {"do": "record", "pr": dict(pr, repo=repo)}
@@ -2027,7 +2032,7 @@ class _Step:
         close only. No push, no edit, no merge call."""
         repo = self.repo()
         self.called = True
-        seen = view(repo, number)
+        seen = view(repo, number, deploy.asked(self.cfg))
         self.reached = True
         if seen["state"] in ("MERGED", "CLOSED"):
             self._done(item, self._apply(item, since, decide(item, self.cfg, seen, self.now),
@@ -2487,6 +2492,8 @@ def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
     failure, stopped = None, False
     if not deploy.asked(cfg):
         state["deploy"] = None
+    else:
+        out["events"] += deploy.take_word(path, state, now)
     try:
         if deploy.active(state):        # a merge's deploy, or one that stands failed
             step.deploy_fine()

@@ -11,9 +11,12 @@ row) with a note that says what is missing, and is parked when that did not
 help: it never goes round in a loop, and the operator is told.
 
 A card stays with the operator where the stage it came from is in mode
-`report` now (they asked to look), where it would close or split an item that
-was closed without asking before and that they opened again, and where the row
-cannot be written.
+`report` now (they asked to look); where it would close or split an item that
+was closed without asking before and that they opened again; where it would
+drop an item another open one depends on, or drop or merge one they wrote a
+step on; where one more look would throw away their own words (_their_word);
+and where the row cannot be written. A verdict on a text that was changed
+since is not carried out: the item is looked at again.
 
 `settle` is a step of the tick. It imports what factory_intake imports, and
 factory.py only inside a function."""
@@ -26,7 +29,10 @@ import factory_asks as asks
 import factory_stages               # first of the stages' modules: it loads the rest in order
 import factory_decisions as decisions
 import factory_intake as intake
+import factory_risk as risk
+import factory_steps as steps
 import factory_store as store
+import factory_wireframe as wireframe
 
 BY = "factory"
 ENDS = ("retire", "merge", "split")     # verdicts that close the item itself
@@ -34,6 +40,10 @@ STAGE_OF = {"groom": "groom", "triage": "triage"}   # a reason's first word: who
 LOOK_AGAIN = ("triage-not-evaluated", "triage-send-back", "triage-sent-back-again")
 SPLIT_AGAIN = ("This item is already a part of a larger one that was split. Do not split it again: "
                "narrow it to what one change can hold, and say what is left out.")
+
+
+CHANGED = ("This item was changed after it was last looked at, so what was suggested then was not "
+           "done. Look at it as it is now.")
 
 
 def _stage(reason) -> str | None:
@@ -56,7 +66,28 @@ def _said(value, most) -> str:
     return store.one_line(value, most).strip()
 
 
-def action(item, cfg):
+def _their_word(item) -> bool:
+    """Whether the row holds something the operator said that one more look
+    would throw away (factory._staged and the groom that follows clear the
+    build's records, the answers and the drawing): their answer to a
+    question, their choice to merge it, the drawing they approved, or the
+    note they sent a build back with."""
+    obj = _rec(item.get("factory"))
+    answers = obj.get("decisions") if isinstance(obj.get("decisions"), list) else []
+    return (any(_rec(_rec(d).get("answer")).get("by") == "operator" for d in answers)
+            or risk.chose_to_merge(item) or wireframe.approved(obj) is not None
+            or _rec(obj.get("rework")).get("from") == "operator")
+
+
+def action(item, cfg, data=None):
+    """_action, but None where one more look would throw away what the
+    operator said (_their_word): the card is then theirs. `data` is the
+    backlog the item is in."""
+    found = _action(item, cfg, data if isinstance(data, dict) else {"items": [item]})
+    return None if found and found[0] == "again" and _their_word(item) else found
+
+
+def _action(item, cfg, data):
     """What becomes of the item's card: None (it is the operator's, or it has
     none), ("accept", None, None), or ("again", note, why): one more look with
     that note, and `why` it stops when it had one already."""
@@ -77,19 +108,29 @@ def action(item, cfg):
         return ("again", _cut(
             f"Building this stopped on a question: {question} Nobody will answer it: choose the "
             "answer that is easiest to undo later and write it into the item."),
-            f"building it stopped on a question again: {question}")
+            f"building it stopped on a question: {question}")
     if decisions.TOO_MANY in reasons:
         asked = _rec(obj.get("questions")).get("tooMany")
         asked = [q for q in asked if isinstance(q, str)] if isinstance(asked, list) else []
         return ("again", decisions._concern(asked),
-                "it is too open to build, also after a second look")
+                "it is too open to build")
     verdict = _rec(obj.get("groom")).get("verdict")
     notes = str(item.get("notes") or "")
     if verdict in ENDS and any(note.strip() in notes for note in (
             intake.CLOSED_NOTE, factory_stages.DROPPED_NOTE)):
         return None                     # they opened it again: they want it
+    if verdict in ("retire", "merge") and any(
+            step["by"] == "operator" for step in steps.on_item(item)):
+        return None                     # they wrote down what they will do for it
+    if verdict == "retire" and any(
+            item["id"] in (other.get("dependencies") or []) for other in data["items"]
+            if other.get("status") not in intake.CLOSED_STATUSES):
+        return None                     # something they still want waits for it
+    if verdict in ENDS + ("done",) and _rec(_rec(obj.get("groom")).get("basis")).get("item") \
+            != factory_stages.basis_hashes(item, data)[0]:
+        return ("again", CHANGED, "it was changed after the factory had looked at it")
     if verdict == "split" and intake.PART_NOTE.strip() in notes:
-        return "again", SPLIT_AGAIN, "it is too large for one change, and it was split once already"
+        return "again", SPLIT_AGAIN, "it is too large for one change, and it is already a part of one that was split"
     if verdict not in ENDS + ("done",) and any(r in LOOK_AGAIN for r in reasons):
         triage = _rec(obj.get("triage"))
         scores = _rec(triage.get("scores"))
@@ -97,7 +138,7 @@ def action(item, cfg):
             triage.get("reasons")).items() if scores.get(key) == 0)))
         return ("again", _cut("This was found not ready to be built. Make it specific enough to "
                               f"build and to check. {why}".strip()),
-                "it is still not ready to be built after a second look"
+                "it is not ready to be built"
                 + (f": {_said(why, 500)}" if why else ""))
     return "accept", None, None
 
@@ -129,7 +170,7 @@ def _one(path, item_id, now) -> tuple:
     holds core.write_lock. BacklogError when the row cannot be written."""
     cfg, data = store.load_config(path), core.load(path)
     item = next((i for i in data["items"] if i["id"] == item_id), None)
-    found = action(item, cfg) if item else None
+    found = action(item, cfg, data) if item else None
     if found is None:
         return [], []
     does, note, why = found
@@ -142,26 +183,38 @@ def _one(path, item_id, now) -> tuple:
             said = _said(str(e), 1000)
             note, why = _cut(f"What was suggested for this item could not be done: {said}"), \
                 f"what the factory suggested for it could not be done: {said}"
+            if _their_word(item):
+                return [], []           # the card stays: only they can say which goes
     return _again(path, item, note, why, now)
 
 
-def settle(path, cfg, now) -> dict:
-    """Settle each card that waits: {"events", "lines"}, for the caller to
-    write and commit (factory_intake.review writes its own event). The write
-    lock is taken once for each item, and not at all while there is nothing
-    to do. An item core refuses to write keeps its card, and the others go
-    ahead."""
+def settle(path, cfg, state, now, emit) -> list:
+    """Settle each card that waits, and return the lines to commit. `emit`
+    (type, fields) writes an event, called as soon as its row is saved
+    (factory_intake.review writes its own), so a failure at a later item loses
+    none. The write lock is taken once for each item, and not at all while
+    there is nothing to do. An item core refuses to write keeps its card, with
+    one card-skipped event (state["cardsNoted"], pruned to what is still so),
+    and the others go ahead."""
     path = Path(path).resolve()
-    out = {"events": [], "lines": []}
+    noted = state.get("cardsNoted") if isinstance(state.get("cardsNoted"), list) else []
+    out, still = [], []
     if not store.factory_settles(cfg):
+        state["cardsNoted"] = still
         return out
-    waiting = [item["id"] for item in core.load(path)["items"] if action(item, cfg)]
+    data = core.load(path)
+    waiting = [item["id"] for item in data["items"] if action(item, cfg, data)]
     for item_id in waiting:
         with core.write_lock(path):
             try:
                 found, lines = _one(path, item_id, now)
-            except core.BacklogError:
-                continue                    # the card stays, and the tab shows it
-        out["events"] += found
-        out["lines"] += lines
+            except core.BacklogError as e:  # the card stays, and the tab shows it
+                still.append(item_id)
+                found, lines = [], []
+                if item_id not in noted:
+                    found = [["card-skipped", {"item": item_id, "error": _said(str(e), 300)}]]
+        for type_, fields in found:
+            emit(type_, fields)
+        out += lines
+    state["cardsNoted"] = still
     return out

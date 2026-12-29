@@ -71,6 +71,9 @@ RULES = ("route", "risk", "class", "door", "tests-changed", "size", "base-moved"
 """Reasons that only hold a change back from being merged by the factory.
 They count while merge.mode is "on"; with the mode off every pull request is
 the operator's anyway, and these say nothing new."""
+BY_KIND = ("class", "door", "tests-changed", "size")
+"""Those of RULES that hold nothing back while merge.upTo is a level: what
+they held before that was set is no trouble any more."""
 
 NOTHING_TO_ACCEPT = tuple(reason for reason, words in asks.CARDS.items()
                           if words["accept"] is None)
@@ -172,7 +175,9 @@ def cases(found, cfg) -> list:
     |           | wireframe-change-asked            | "drawing"                   |
     | yours     | reviewed.why; pr-updated.why      | the reason, but `mode`, and |
     |           | while it is the operator's        | those of RULES only while   |
-    |           |                                   | merge.mode is "on"          |
+    |           |                                   | merge.mode is "on", and of  |
+    |           |                                   | BY_KIND only while merges   |
+    |           |                                   | go by kind                  |
 
     A card with nothing to accept is one of NOTHING_TO_ACCEPT, as
     review-settled says in `reason`; an event from before it did follows a
@@ -185,6 +190,7 @@ def cases(found, cfg) -> list:
     The money of a failure is the cost of the run before it: the last
     run-finished of the same item and stage that did not work."""
     merges = store.stage_mode(cfg, "merge") == "on"
+    by_risk = store.merge_level(cfg) != "kinds"
     out, runs, check = [], {}, {}
     blocked, unshown, unrated = set(), {}, {}
 
@@ -258,7 +264,8 @@ def cases(found, cfg) -> list:
                 if (reason == "escalated" and unshown.get(item)
                         or reason == "risk" and unrated.get(item)):
                     continue
-                if reason in asks.YOURS and (merges or reason not in RULES):
+                if reason in asks.YOURS and (merges or reason not in RULES) \
+                        and not (by_risk and reason in BY_KIND):
                     add(YOURS, reason, event, ref=reason)
     return out
 
@@ -301,6 +308,8 @@ def chances(found, cfg, data) -> list:
     from factory_merge import CLOSED_REASON, UNCLASSED  # here: it imports factory_stages
     auto = (cfg.get("merge") or {}).get("auto") or [] if isinstance(cfg, dict) else []
     merges = store.stage_mode(cfg, "merge") == "on"
+    if merges and store.merge_level(cfg) != "kinds":
+        return []                       # the kinds decide nothing: the risk does
     rows, known, returned, passed, merged = {}, {}, set(), set(), set()
     before_merge = core.FACTORY_STAGES[:core.FACTORY_STAGES.index("merge")]
     ordered = _in_order(found)

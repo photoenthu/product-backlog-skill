@@ -1063,10 +1063,17 @@ def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) 
     decision = decision if isinstance(decision, dict) else {}
     recorded = triage._recorded_door(obj)
     here = obj.get("stage") == "decide" and _screened_here(obj)
+    options = decision.get("options")
+    label = next((o.get("label") for o in options if isinstance(o, dict)
+                  and o.get("key") == decision.get("recommended")), None) \
+        if isinstance(options, list) else None
 
     def said(key, label="", at="", door=None, clock=False):
         return {"key": key, "text": asks.waits(key, label, at, door), "clock": clock}
 
+    if here and store.one_line(label) and factory_wireframe.drawing(obj) is None \
+            and store.factory_settles(cfg, "questions"):
+        return said("settles", label)       # _apply answers it, hard to undo or not
     if decision.get("reversible") is not True or (here and recorded):
         if decision.get("reversible") is not True:
             if decision.get("door") == STATED:
@@ -1080,10 +1087,6 @@ def waits_text(item: dict, decision: dict, cfg: dict, now, when, stopped=False) 
         return said("waits")
     if doubted(decision):
         return said("doubted")
-    options = decision.get("options")
-    label = next((o.get("label") for o in options if isinstance(o, dict)
-                  and o.get("key") == decision.get("recommended")), None) \
-        if isinstance(options, list) else None
     try:
         at = store.parse_iso(decision.get("deadline"))
     except (TypeError, ValueError):

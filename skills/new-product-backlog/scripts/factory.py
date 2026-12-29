@@ -805,11 +805,10 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         _commit(path, [step["line"]], state, now)
     # Then, in code: in a project where the factory settles what it would ask,
     # each card that waits is accepted, looked at once more, or parked.
-    step = factory_settle.settle(path, cfg, now)
-    for type_, fields in step["events"]:
-        events.append(path, type_, now=now, **fields)
-    if step["lines"]:
-        _commit(path, step["lines"], state, now)
+    lines = factory_settle.settle(path, cfg, state, now, lambda type_, fields: events.append(
+        path, type_, now=now, **fields))
+    if lines:
+        _commit(path, lines, state, now)
     # Then, in code and in every build mode: pull requests are opened and
     # watched, and local main is brought up to date. A git or gh failure is
     # recorded as mergeError, never the tick's; any other failure fails it.
@@ -2960,6 +2959,10 @@ def _staged(old: dict, stage: str, now) -> dict:
         # build that will not happen now. The drawing and the notes stay.
         if isinstance(state.get("wireframe"), dict):
             state["wireframe"] = factory_wireframe.unapproved(state["wireframe"])
+    # Put at the review by hand, it is to be read again: a review that was
+    # kept for a new base (factory_build._carried) would be taken once more.
+    if isinstance(state.get("reviewed"), dict) and "carried" in state["reviewed"]:
+        state["reviewed"] = {k: v for k, v in state["reviewed"].items() if k != "carried"}
     # A mock page that was not made is asked for again or not at all: an item
     # put at the drawing's stage by hand is drawn again.
     if isinstance(state.get("wireframe"), dict):
@@ -3191,6 +3194,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         if store.merge_level(cfg) != "kinds":
             entry.pop("factoryProposed", None)      # its risk decides, as for any item
             entry["mergeBy"] = "you" if factory_risk.chose_to_merge(item) else "risk"
+        if store.factory_settles(cfg, "questions"):
+            entry["answersItself"] = True           # "ask me first" would ask nobody
         if obj["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         if obj["stage"] == "decide":
@@ -3267,7 +3272,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "prs": factory_merge.pulls(data, cfg),
         "main": _main_status(path, cfg, state, deadline),
         "mergeError": state.get("mergeError"),
-        "deploy": factory_deploy.shown(state, cfg),
+        "deploy": factory_deploy.shown(state, cfg, path),
         "counts": {"waiting": intake.waiting(data, cfg, on),
                    "inFlight": intake.in_flight(data, cfg, on),
                    "limit": cfg["stages"]["select"]["limit"],

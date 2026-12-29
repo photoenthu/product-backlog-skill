@@ -4,6 +4,7 @@
 operator's word to go on. No GitHub, no network. The merge step's own part is
 in new_product_backlog_factory_merge_test.py."""
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -140,7 +141,7 @@ class AfterTest(unittest.TestCase):
         self.assertEqual(self.after(run(2, sha=SHA, ago=1), run(1)), [])
 
     def test_a_merge_that_started_nothing_is_forgotten_in_silence(self):
-        deploy.landed(self.state, "BL-001", 5, SHA, NOW - timedelta(minutes=6))
+        deploy.landed(self.state, "BL-001", 5, SHA, NOW - timedelta(minutes=61))
         self.assertEqual(self.after(run(1)), [])
         self.assertFalse(deploy.active(self.state))
 
@@ -154,7 +155,7 @@ class AfterTest(unittest.TestCase):
         self.assertEqual(deploy.shown(self.state, config()), {
             "state": "failed", "since": store.iso(NOW), "workflow": "Deploy", "item": "BL-001",
             "number": 5, "run": 2, "url": "https://github.com/o/r/actions/runs/2",
-            "canGoOn": True})
+            "canGoOn": True, "goingOn": False})
         self.assertEqual(self.after(failed, run(3, ago=0)), [])
         self.assertFalse(deploy.active(self.state))
         self.assertIsNone(deploy.shown(self.state, config()))
@@ -169,6 +170,71 @@ class AfterTest(unittest.TestCase):
         self.assertEqual([e[0] for e in self.after(running(2, sha=SHA, ago=40))],
                          ["deploy-overdue"])
         self.assertEqual([e[0] for e in self.after(run(2, sha=SHA, ago=40))], ["deployed"])
+
+    def word(self, *found):
+        """The operator goes on from what `found` meant."""
+        self.after(*found)
+        self.assertIsNotNone(deploy._pass(self.state, self.state["deploy"]["runs"], NOW))
+
+    def test_an_endless_run_passed_over_can_still_fail(self):
+        self.word(running(2, ago=90))
+        self.assertEqual(self.after(running(2, ago=90)), [])
+        self.assertEqual(self.state["deploy"]["state"], "fine")
+        self.assertTrue(deploy.active(self.state))              # so it is looked at to its end
+        self.assertEqual([e[0] for e in self.after(run(2, "failure", ago=90))], ["deploy-failed"])
+
+    def test_an_endless_run_passed_over_that_ends_well_is_forgotten(self):
+        self.word(running(2, ago=90))
+        self.assertEqual(self.after(run(2, ago=90)), [])
+        self.assertFalse(deploy.active(self.state))
+
+    def test_a_failed_run_passed_over_that_fails_again_is_news(self):
+        self.word(run(2, "failure"))
+        again = dict(running(2, ago=60), startedAt=store.iso(NOW - timedelta(minutes=1)))
+        self.after(again)
+        self.assertEqual(self.state["deploy"]["state"], "waiting")
+        self.assertEqual([e[0] for e in self.after(run(2, "failure"))], ["deploy-failed"])
+
+    def test_a_run_started_again_is_as_old_as_its_new_start(self):
+        old = running(2, ago=600)
+        self.assertEqual(state_of(old)["state"], "overdue")
+        self.assertEqual(state_of(dict(old, startedAt=store.iso(NOW - timedelta(minutes=1))))["state"],
+                         "waiting")
+
+    def test_a_failure_is_not_forgotten_when_its_run_is_not_read_any_more(self):
+        self.after(run(2, "failure", name="Functions"))
+        for found in ([], [run(3, workflow=2, ago=1)]):
+            self.assertEqual(self.after(*found), [])
+            self.assertEqual((self.state["deploy"]["state"], self.state["deploy"]["workflow"]),
+                             ("failed", "Functions"))
+        self.state = json.loads(json.dumps(self.state))
+        self.after(run(4, ago=0))
+        self.assertEqual((self.state["deploy"]["state"], self.state["deploy"]["failing"]),
+                         ("fine", []))
+
+    def test_a_failure_not_read_any_more_can_be_passed_over(self):
+        self.word(run(2, "failure"))
+        self.after(run(3, workflow=2, ago=1))
+        self.assertEqual(self.state["deploy"]["state"], "fine")
+
+    def test_an_empty_answer_forgets_no_word(self):
+        self.word(run(2, "failure"))
+        self.after()
+        self.after(run(2, "failure"))
+        self.assertEqual(self.state["deploy"]["state"], "fine")
+
+    def test_a_run_that_appears_late_is_told_as_this_merges(self):
+        deploy.landed(self.state, "BL-001", 5, SHA, NOW - timedelta(minutes=20))
+        self.after(run(1))
+        self.assertEqual((self.state["deploy"]["state"], deploy.active(self.state)), ("fine", True))
+        self.assertEqual(self.after(run(1), run(2, "failure", sha=SHA, ago=0)), [["deploy-failed", {
+            "workflow": "Deploy", "run": 2, "item": "BL-001", "number": 5}]])
+
+    def test_no_deploy_is_shown_while_none_has_started(self):
+        deploy.merged(self.state, "BL-001", 5, NOW)
+        self.after(run(1))
+        self.assertEqual(self.state["deploy"]["state"], "waiting")
+        self.assertIsNone(deploy.shown(self.state, config()))
 
     def test_a_merge_never_seen_is_watched_for_a_day(self):
         deploy.merged(self.state, "BL-001", 5, NOW - timedelta(hours=23))
@@ -186,7 +252,8 @@ class AfterTest(unittest.TestCase):
 
     def test_a_damaged_record_is_no_trouble(self):
         for bad in (5, "x", [], {"watch": 5, "runs": "x", "ignored": {}, "state": []},
-                    {"watch": {"item": "BL-001", "at": "soon"}, "repo": "../x", "number": True}):
+                    {"watch": {"item": "BL-001", "at": "soon"}, "repo": "../x", "number": True},
+                    {"failing": [5, {"id": "x"}, {"id": 1, "key": []}], "waived": "x"}):
             state = {"deploy": bad}
             self.assertFalse(deploy.active(state))
             self.assertEqual(deploy.after(state, [], config(), "o/r", NOW), [])
@@ -218,7 +285,7 @@ class GoOnTest(unittest.TestCase):
     def test_only_that_run_is_passed_over(self):
         self.failing()
         self.assertEqual(deploy.go_on(self.path, by="cli", now=NOW),
-                         {"state": "failed", "workflow": "Deploy", "item": None})
+                         {"state": "failed", "workflow": "Deploy", "item": None, "later": False})
         state = store.load_state(self.path)
         self.assertFalse(deploy.active(state))
         self.assertEqual(events.recent(self.path, 1)[0]["type"], "deploy-passed-over")
@@ -228,13 +295,33 @@ class GoOnTest(unittest.TestCase):
             state, deploy.cleaned([run(2, "failure"), run(3, "failure", ago=1)]), config(),
             "o/r", NOW)], ["deploy-failed"])
 
-    def test_a_running_tick_is_not_overwritten(self):
+    def test_the_word_waits_while_a_tick_has_the_lock(self):
         self.failing()
-        with store.tick_lock(self.path) as held, mock.patch.object(deploy, "LOCK_TRIES", 2):
+        with store.tick_lock(self.path) as held, mock.patch.object(deploy, "LOCK_TRIES", 1):
             self.assertTrue(held)
-            with self.assertRaisesRegex(core.BacklogError, "try again in a minute"):
-                deploy.go_on(self.path, by="cli", now=NOW)
+            self.assertTrue(deploy.go_on(self.path, by="cli", now=NOW)["later"])
         self.assertEqual(deploy.shown_state(self.path), "failed")
+        state = store.load_state(self.path)
+        said = deploy.shown(state, config(), self.path)
+        self.assertEqual((said["goingOn"], said["canGoOn"]), (True, False))
+        self.assertEqual(deploy.take_word(self.path, state, NOW), [["deploy-passed-over", {
+            "state": "failed", "workflow": "Deploy", "item": None, "by": "cli"}]])
+        self.assertFalse(deploy.active(state))
+        self.assertFalse(deploy.word_path(self.path).exists())
+        self.assertEqual(deploy.take_word(self.path, state, NOW), [])
+
+    def test_a_word_that_comes_late_passes_no_other_run_over(self):
+        self.failing()
+        state = store.load_state(self.path)
+        for text in ('{"runs": [9], "by": "cli"}', "x", '{"runs": 5}', "[]"):
+            deploy.word_path(self.path).write_text(text)
+            self.assertFalse(deploy.shown(state, config(), self.path)["goingOn"])
+            self.assertEqual(deploy.take_word(self.path, state, NOW), [])
+            self.assertEqual(state["deploy"]["state"], "failed")
+            self.assertFalse(deploy.word_path(self.path).exists())
+
+    def test_the_word_is_not_committed(self):
+        self.assertIn(deploy.word_path(self.path).name, store.GITIGNORE.split("\n"))
 
 
 if __name__ == "__main__":

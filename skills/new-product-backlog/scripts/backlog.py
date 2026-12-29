@@ -327,6 +327,9 @@ def _drawing_status(status: dict, path) -> list:
     return lines
 
 
+GOING_ON = "You told it to go on: it does once it has finished what it is doing now."
+
+
 def _deploy_lines(status: dict, sentence) -> list:
     """The deploy that merging waits for: the alert's sentence and the run's
     address when it failed or does not end, else that one is running."""
@@ -334,6 +337,8 @@ def _deploy_lines(status: dict, sentence) -> list:
     if not deploy:
         return []
     said = sentence(f"deploy-{deploy['state']}")
+    if said and deploy.get("goingOn"):
+        said += " " + GOING_ON
     if not said:
         return ["deploy: one is running, and the next merge waits for it"]
     return [f"deploy: {said}"] + ([f"  {deploy['url']}"] if deploy.get("url") else [])
@@ -994,8 +999,10 @@ def _factory(args, path: Path) -> int:
     if action == "go-on":
         import factory_deploy
         passed = factory_deploy.go_on(path, by="cli")
+        when = ("once it has finished what it is doing now" if passed["later"]
+                else "from its next tick")
         print(f"{_shown(passed['workflow'] or 'the deploy')} is passed over: the factory merges "
-              "again from its next tick")
+              f"again {when}")
         return 0
 
     if action in ("enable", "disable"):
