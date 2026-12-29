@@ -96,7 +96,7 @@ git -C "$ROOT" commit -m "chore(backlog): groom <ID> (<revise|done|retire>): <sh
 # push_policy: branch -> commit on a working branch, push it and open a PR
 ```
 
-The script must print `ok:`. Never `git add -A` or `git add .`: other changes may be in the tree. Append `project.commit_trailer` if the profile sets one. For a split, run `add-to-backlog` for the other parts after this commit.
+The script must print `ok:`. Never `git add -A` or `git add .`: other changes may be in the tree. Append `project.commit_trailer` if the profile sets one. For a split, run `add-to-backlog` for the other parts after this commit, with `--manual` when the item itself is manual only (`"manualOnly": true`).
 
 Finish with one line: the id, what changed, and the commit. If the backlog editor is open, the operator reloads it to see the change.
 

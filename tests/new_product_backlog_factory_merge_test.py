@@ -3126,6 +3126,34 @@ class BaseTipTest(Project):
         pr = self.row()["factory"]["pr"]
         self.assertEqual((pr["who"], pr["why"]), ("operator", ["base-moved"]))
 
+    def test_an_item_taken_out_before_the_call_is_not_merged(self):
+        def manual():
+            data = core.load(self.backlog)
+            core.edit_item(data, "BL-001", manual_only=True)
+            core.set_factory(data, "BL-001", None)
+            core.save(self.backlog, data)
+
+        def moved():
+            data = core.load(self.backlog)
+            row = core.get_item(data, "BL-001")["factory"]
+            core.set_factory(data, "BL-001", dict(row, stageSince=at(NOW + timedelta(minutes=1))))
+            core.save(self.backlog, data)
+        real = fgit.remote_tip
+        self.fake({"pr view": self.answer()})
+        for act in (moved, manual):
+            self.set_row(pr=open_pr(head=self.head))
+            asked = []
+
+            def tip(*args, **kwargs):
+                asked.append(args)
+                if len(asked) == 2:     # the reading right before the call
+                    act()
+                return real(*args, **kwargs)
+            with self.subTest(act=act.__name__), mock.patch.object(fgit, "remote_tip", tip):
+                self.step(cfg=config(merge_mode="on"))
+                self.assertEqual((len(asked), self.merges()), (2, []))
+        self.assertNotIn("factory", self.row())
+
     def test_report_mode_would_not_merge_a_moved_base(self):
         cfg = config(merge_mode="report")
         self.fake({"pr view": self.answer()})

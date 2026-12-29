@@ -196,6 +196,7 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
   ```bash
   python3 "$BL" discard "$BACKLOG" <OLD-ID> --notes "Superseded by ${NEW_ID}; not pursuing."
   ```
+  When the old item is manual only (`get` shows `"manualOnly": true`), add the new one with `--manual` and say so: the operator already chose to build this work themselves.
 
 There is **no interactive confirm gate** to answer — the CLI validates and writes in one shot. If a command fails validation (bad `--depends`, would-be cycle), it exits non-zero and writes nothing; fix the argument and re-run.
 

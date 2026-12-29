@@ -2524,6 +2524,11 @@ marked manual only, and the factory never builds it (spec:
   `core.write_lock`. A git pull can still bring both, so `intake.settle_manual` is the first step of
   the tick, before the merge step. A new way to edit an item has to call the pair too.
 - **`_begin` asks again after the prepare**, as for a step of the operator's.
+- **The merge step reads the row again right before `gh pr merge`** (`_still_here`), because the
+  remote is asked in between and the operator was told that the item is theirs. Stated limit: an
+  edit that comes after that reading is not caught.
+- **`intake.review` only removes a marked item.** Accept and send-back are refused: a split accepted
+  on one would make parts without the flag.
 - **Remove sets the flag** and writes nothing to the config. `stages.select.exclude` is still read.
 - **The page sends `manualOnly` only when the tick changed** (`manualView(...).change`): a form open
   since before a Remove would otherwise clear it.

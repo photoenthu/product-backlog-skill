@@ -625,6 +625,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     refuse it (the next tick closes it, unless it is already at done or no
     tick runs: the factory is switched off or stopped).
 
+    An open item marked manual only is only removed: accept and send-back
+    refuse it.
+
     `stale` says the operator sent the card back because it was out of date
     (the card's "Groom again"): the send-back's event records outOfDate,
     and the shares do not count it as a disagreement.
@@ -675,6 +678,11 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         raise core.BacklogError(f"{item_id} is already {item['status']}: no tick closes it "
                                 "while the factory is switched off or stopped; remove takes "
                                 "it out of the factory now")
+    if action != "remove" and core.is_manual(item):
+        # It came with a pull, and no tick has taken it out yet. An accept would
+        # send it on, or split it into parts the factory could pick.
+        raise core.BacklogError(f"{item_id} is marked manual only, so the factory leaves it "
+                                "alone: remove takes it out of the factory now")
     fields = dict(_proposed(obj), groomApplied=False, agreed=False)
     trial = copy.deepcopy(data)
     gone = None

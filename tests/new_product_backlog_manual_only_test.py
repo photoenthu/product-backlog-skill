@@ -224,6 +224,37 @@ class FactoryTest(Rows):
                                  "factory: BL-002 is manual only, out of the factory"])
         self.assertEqual(self.events("pr-left")[0]["item"], "BL-001")
 
+    def test_the_tick_takes_it_out_before_anything_else_looks_at_it(self):
+        self.add("decide", manual=True)
+        seen = {}
+
+        def look(name, real):
+            def step(path, *a, **kw):
+                seen[name] = "factory" in self.item()
+                return real(path, *a, **kw)
+            return step
+        with contextlib.ExitStack() as stack:
+            for module, name in ((intake, "close_finished"), (factory.decisions, "tick_step"),
+                                 (factory.factory_settle, "settle")):
+                stack.enter_context(mock.patch.object(
+                    module, name, look(name, getattr(module, name))))
+            self.tick()
+        self.assertEqual(seen, {"close_finished": False, "tick_step": False, "settle": False})
+
+    def test_a_card_that_came_with_a_pull_can_only_be_removed(self):
+        part = {"description": "d"}
+        self.add("decide", manual=True, groom=dict(GROOM, verdict="split", pending={
+            "parts": [dict(part, name="One"), dict(part, name="Two")]}),
+            review={"since": AT, "reasons": ["groom-split"]})
+        before = self.path.read_bytes()
+        for action, more in (("accept", {}), ("send-back", {"note": "x"})):
+            with self.subTest(action=action), self.assertRaisesRegex(
+                    core.BacklogError, "marked manual only.*remove takes it out"):
+                intake.review(self.path, "BL-001", action, NOW, "s", **more)
+        self.assertEqual(self.path.read_bytes(), before)
+        intake.review(self.path, "BL-001", "remove", NOW, "s")
+        self.assertNotIn("factory", self.item())
+
     def test_a_build_being_prepared_does_not_start(self):
         self.add("build")
         runs, _ = self.tick(lambda *a: self.run_("edit", self.path, "BL-001", "--manual"))

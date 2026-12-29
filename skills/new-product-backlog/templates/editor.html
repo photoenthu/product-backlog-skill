@@ -1817,10 +1817,10 @@ function manualView(it, ticked) {
   const f = it && it.factory && typeof it.factory === "object" ? it.factory : null;
   const open = !!it && (it.status === "new" || it.status === "pending");
   let help = "You build this one yourself. The factory never picks it.";
-  if (!ticked) help = was ? "The factory may pick it again." : "Tick this to build it yourself. The factory then never picks it.";
+  if (!ticked) help = was ? "The factory may pick it again, unless the settings list it under “Never pick these”." : "Tick this to build it yourself. The factory then never picks it.";
   else if (!was && f && open) help = "The factory has this item now. When you save, it leaves the factory, " +
     "and work still going on there is thrown away." +
-    (f.pr && typeof f.pr === "object" && f.pr.number && f.pr.state !== "closed"
+    (f.pr && typeof f.pr === "object" && f.pr.number && (f.pr.state === "open" || f.pr.state === "local")
       ? " Its pull request #" + f.pr.number + " stays open on GitHub for you." : "");
   return {
     marks: was ? [{ kind: "manual", text: "Manual only", title: "You build this one yourself. The factory never picks it." }] : [],
@@ -5232,7 +5232,7 @@ function fxRemoveButton(id, onConfirm) {
   btn.addEventListener("click", function () {
     if (!armedAt) {
       armedAt = Date.now();
-      btn.textContent = "Click again to remove: " + id + " leaves the factory and is marked manual only";
+      btn.textContent = "Click again to remove: " + id + " leaves the factory. If it is still open, it is marked manual only";
       return;
     }
     if (Date.now() - armedAt < 400) return;

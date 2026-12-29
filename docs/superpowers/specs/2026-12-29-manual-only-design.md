@@ -81,3 +81,21 @@ one can still be merged into it: the work is the same work.
 
 Core and schema; the factory (selection, leaving, the tick, Remove); command line and server; the
 page; the skill and the documents; the release; then nibmate.
+
+## Settled while building
+
+1. The form says what Remove and the box do for the item as it is: it warns only of a pull request
+   that is still open, and Remove says that a closed item is not marked.
+2. When the box is cleared, the form says that "Never pick these" still holds for an item listed
+   there.
+
+Found by an independent review before the release, and changed:
+
+3. An item marked while the merge step was asking the remote was still merged, although the operator
+   had been told it was theirs. The step now reads the row again right before the merge. An edit in
+   the moment between that reading and GitHub's answer is not caught (a stated limit; the same holds
+   for `factory leave`).
+4. A card on a marked item, which only a git pull can bring, can be removed and nothing else. A
+   split accepted there made parts without the flag.
+5. A new item that takes the place of a manual one, and the other parts of one that is split by
+   `backlog-analyzer`, get the flag too, and the skill says so.

@@ -2120,6 +2120,18 @@ class _Step:
         self._say(done["events"])
         self.out["lines"].append(done["line"])
 
+    def _still_here(self, item_id, since) -> bool:
+        """Whether the item is still at merge since `since`, read under the
+        write lock so an edit being saved is seen: the operator can take it
+        out (manual only, leave) while the remote is asked. One that comes
+        after this and before GitHub's answer is not caught (a stated limit)."""
+        with core.write_lock(self.path):
+            try:
+                row = core.get_item(core.load(self.path), item_id)
+            except core.BacklogError:
+                return False
+        return _at_merge(row) and row["factory"].get("stageSince") == since
+
     def _merge(self, item, since, repo, number, seen) -> None:
         """Save the intent, then ask GitHub to merge the head just seen,
         with the merge method of the config the intent was judged under.
@@ -2157,6 +2169,8 @@ class _Step:
                 self.out["lines"].append(line)      # the row moved: the line all the same
             self._done(item, done)
             return
+        if not self._still_here(item_id, since):
+            return                      # taken out or moved while the tip was read: no call
         self.asked = True
         if deploy.asked(self.cfg):      # before the call: it may merge and get no answer
             self.settle_deploy()

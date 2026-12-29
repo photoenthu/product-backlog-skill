@@ -2469,7 +2469,8 @@ const manualView = extract("manualView");
   assert.equal(warns(row({ status: "shipped", factory: { stage: "done" } })), false);
   assert.equal(warns(row({ manualOnly: true, factory: { stage: "build" } })), false);
   assert.match(manualView(row({ factory: { pr: { number: 7, state: "open" } } }), true).help, /pull request #7 stays open/);
-  assert.doesNotMatch(manualView(row({ factory: { pr: { number: 7, state: "closed" } } }), true).help, /#7/);
+  ["closed", "merged"].forEach((s) =>
+    assert.doesNotMatch(manualView(row({ factory: { pr: { number: 7, state: s } } }), true).help, /#7/));
 }
 
 /* ---------- stepsView: what an item says of the steps only the operator can do ---------- */
