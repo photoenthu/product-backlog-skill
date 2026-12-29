@@ -138,7 +138,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.11`; `1.10` came after
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.12`; `1.10` came after
 `1.9`), separate from the plugin version. Bump it when a subcommand or flag is added;
 `SKILL.md`, `README.md` and `test_version_flag` all quote it.
 
@@ -212,6 +212,9 @@ the steps only the operator can do, and no build starts before the ones that com
 and "Settled while building" sections override its earlier text). 0.27.0 gives the factory's
 settings a tab of their own, a form in place of a box of JSON (spec:
 `docs/superpowers/specs/2026-12-28-factory-settings-tab-design.md`, whose "Settled while
+planning" and "Settled while building" sections override its earlier text). 0.28.0 lets a project
+be merged by the risk its review gave a change, and lets the factory settle what it would ask
+(spec: `docs/superpowers/specs/2026-12-29-factory-autonomy-design.md`, whose "Settled while
 planning" and "Settled while building" sections override its earlier text).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
@@ -318,7 +321,7 @@ planning" and "Settled while building" sections override its earlier text).
   `store.ensure_dir` rewrites `.gitignore` whenever it differs from `GITIGNORE`, so a change
   to that text reaches every project's committed copy on its next tick and rides in the next
   commit the launcher or the editor makes (0.15.0 added `groomed.json`, 0.24.0
-  `note.json`). Say so in the release notes when you change it. The execution
+  `note.json`, 0.28.0 `go-on.json`). Say so in the release notes when you change it. The execution
   stages write nothing new under `factory/` but the run folders' files: their work folders
   are outside the repository (`BACKLOG_FACTORY_WORK_DIR`, by default
   `~/.product-backlog-factory/work/`).
@@ -513,7 +516,9 @@ planning" and "Settled while building" sections override its earlier text).
   (`WIREFRAME_SCHEMA_VERSION`), a drawing's `mock` to 12 (`MOCK_SCHEMA_VERSION`; not a
   record key of its own), and `noticed` (`core.NOTICED_RECORD_KEYS`, a tuple of its own) or an
   item's `origin` (no key of the factory object at all) to 13 (`NOTICED_SCHEMA_VERSION`), and an
-  item's `yourSteps` (likewise no key of the factory object) to 14 (`STEPS_SCHEMA_VERSION`), so an
+  item's `yourSteps` (likewise no key of the factory object) to 14 (`STEPS_SCHEMA_VERSION`), and a
+  reviewed record's `risk` or `carried`, a triage record's `chosen`, a pull-request `why` with
+  `risk`, an answer by `factory` or `retried` to 15 (`AUTONOMY_SCHEMA_VERSION`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -662,7 +667,9 @@ planning" and "Settled while building" sections override its earlier text).
   decision reversible that a run or the door check called irreversible. Every file, commit,
   item and precedent cited is checked by the validators; a precedent settles only in mode
   `on`, in force, with `fits`, on a reversible decision.
-- **Nothing settles a one-way door but the operator, in the tab or the CLI.** No default at a
+- **Nothing settles a one-way door but the operator, in the tab or the CLI, or the factory in a
+  project whose operator set `decisions.settledBy` to `factory`** (`settled_here`, see "Merging by
+  risk and settling"). No default at a
   deadline (`_default_due`), no precedent, no Telegram button (`decision_buttons` sends none,
   and `decisions.answer` refuses `via: "telegram"` on one), in any mode. Keep every new
   settling path behind the same check.
@@ -2425,6 +2432,82 @@ planning" and "Settled while building" sections override its earlier text).
   runs. Not measured: a real groom naming steps, a real session started from the prompt, and the
   message on the real Telegram service. Stated limits: a step a run misses is not shown, one too many
   holds the item until it is closed, and nothing checks that a step was done.
+
+### Merging by risk and settling (a project with less, or nothing, for the operator to do)
+
+- **Where things live.** `factory_risk.py` holds the rating: what is kept of the review's `risk`
+  (`kept`), what raises it (`raised`), the level that counts (`rated`), the limit (`over`),
+  `chose_to_merge`, and the schema and prompt parts. `factory_deploy.py` holds what a push to the
+  main branch started (`cleaned`, `judge`, `after`, `go_on`). `factory_settle.py` holds the step of
+  the tick that rules on review cards. The prompt texts are `factory_prompts/risk.md` (at `{risk}`)
+  and `settles.md`. The readers of the settings are `store.merge_level` and
+  `store.factory_settles`: ask those, never the config. All three modules import no `factory.py`
+  at load.
+- **With both settings as they ship, nothing is different:** `merge.upTo` `kinds` and
+  `decisions.settledBy` `operator`. The schemas are the modules' own objects, the prompts 0.27.1's
+  byte for byte, the gates `_gates_by_kind`, no run list is read. The one thing that is written
+  either way is `triage.chosen`.
+- **The model rates, code raises and compares.** `reviewed.risk` never costs a review: a rating that
+  is missing or malformed is no problem in `review_validate`, and counts as high. A changed file
+  that matches a door's `paths` always raises it. A flag that rests on a word or on a one-way
+  decision is cleared only by `cleared` from a reviewer who was shown the whole change. Never let a
+  text a model wrote lower what a file raised.
+- **By risk, the kind, the size, changed tests and the origin gate nothing** (`_gates_by_risk`): they
+  are facts the review is told. `escalated`, `verify`, `review` and the route the operator chose do.
+- **`chosen` says whose word a route is.** An Accept that names no route writes false, so where the
+  factory merges by risk only a route the operator picked keeps the merge with them. The page sends
+  a route only when it differs from the one that was preselected (`card.route.selected`): compare
+  with nothing else, or every untouched card becomes the operator's own word. By risk the card calls
+  the two merge routes "By its risk, once it is built" and "You merge it" (`mergeBy` on the board
+  entry).
+- **A base that moved on goes back by itself, by risk only** (`base-moved-on`, `rework.conflicts`,
+  at most `core.CONFLICTS_MAX`). It is replayed, verified again on the new base, and its review is
+  kept (`carried`) only when the same files hold the same objects on both sides. Never compare patch
+  texts for that.
+- **One change goes out at a time.** `_may_merge` allows one merge a step, and none while a run of a
+  push to `git.branch` is going on or stands failed. What the runs mean is written once a step
+  (`_Step.settle_deploy`): before a new merge takes the place of the one that is watched, else at
+  the step's end. Why: a merge asked in the step that read the last release as finished lost that
+  release's `deployed` event (found by the isolation walk). A project whose push starts nothing is
+  not held up: no run within `START_MINUTES` (5) of a merge is no release, though one that appears
+  within `LATE_MINUTES` (60) is still told as that merge's. GitHub that cannot be read merges nothing.
+  A merge that only waits its turn is no clean reading: it must not `_forget` the item's failed tries.
+- **A failed release stops merging, not building, and nothing is reverted.** It ends with a later
+  successful run of that workflow, or with `go_on`, which passes over those run ids and no others.
+  Two lists, on purpose: `ignored` holds failed runs and `waived` unfinished ones, and a run leaves
+  its list when it is no longer that, so an endless run that fails after all, or one started again
+  that fails again, is news. `failing` remembers a failed run once fifty newer ones hide it. While a
+  tick holds its lock the word waits in `go-on.json` (git-ignored) for the next merge step
+  (`take_word`).
+- **The factory settles through the operator's own functions**: `decisions.answer`'s records with
+  `by` `factory`, and `intake.review(..., by="factory")`, so every refusal there holds. Never write a
+  second way to split, merge or retire.
+- **One further look for an item** (`retried`), then parked with its alert. A new way for the step to
+  send an item back must count there, or the item goes round for ever. The operator's own send-back
+  and `set-stage` end the count.
+- **It keeps its hands off** a stage in `report`, an item put at decide by hand, an item with a
+  drawing, the operator's steps, and an item that was dropped once and opened again (`CLOSED_NOTE`,
+  `DROPPED_NOTE` in its notes; `_drops` reads both too). It drops no item another open one depends
+  on, and drops or merges none the operator wrote a step on. One more look clears the build's
+  records, the answers and the drawing, so a row that holds the operator's own word (`_their_word`)
+  keeps its card. A verdict on a text that changed since (`groom.basis.item`) is not carried out: an
+  Accept by the operator checks that for a split only, because they see the item as it is.
+- **The factory's rulings are no evidence.** They write no precedent, are left out of the shares and
+  of the weekly note's cases, and `_drops` does not take them for the operator's ruling.
+- **"Make this project hands-free"** is `factory_settings.HANDS_FREE`: the page fills in the server's
+  list and holds none of it. It never switches the factory itself on. A new stage with a mode is in
+  it by itself.
+- **What is measured and what is not.** Seen while building, with fake runs: two walks of the
+  isolation test against `LIVING_GH`, a stand-in that keeps pull requests and runs and really merges
+  into the bare remote (it refuses a branch that is not on top of main); and the page in headless
+  Chrome, at 1280 and 400 pixels (the levels, the button and its form, "Go on merging", an answer of
+  the factory's). Not measured: a real review giving a rating, so how good the ratings are is
+  unknown; what asking for one does to a review's cost or verdict; `gh run list` from the job (its
+  fields were answered by gh 2.89.0 for a public repository, from a terminal, on 2026-12-29); a real release; the new texts on the real Telegram service. Never write
+  that the ratings are reliable. Stated limits: the line between medium and high is a model's
+  judgement; a workflow that only tests counts as a release; a workflow started by another one
+  (`workflow_run`) is not a push's run and is not seen; a release that ends well can leave a
+  broken product; what the factory dropped, split or combined is undone only by hand.
 
 ### The settings tab (a form for `config.json`)
 

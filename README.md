@@ -230,9 +230,9 @@ python3 skills/new-product-backlog/scripts/backlog.py now
 - **`--json`** on `add`/`edit`/`discard`/`rm` prints the affected item as JSON instead of the human-readable string (`rm --json` prints `{"removed": "<id>"}`); omitting it keeps the original plain-text output.
 - **`find <path> [--name-contains STR] [--status S] [--priority P] [--artifact-url STR] [--depends-on BL-NNN]`** prints items matching *all* given filters (AND-composed) as a JSON array — always JSON, no `--json` flag needed. Use it to check whether an item already exists before deciding to `add` or `edit`.
 - **`default-path [--root DIR]`** prints the canonical backlog path for the current project (`<root|git-root|cwd>/docs/backlog/product-backlog.json`), so scripts never have to hardcode the location.
-- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.11`.
+- **`--version`** (top-level flag) prints the CLI's own interface version, e.g. `new-product-backlog 1.12`.
 - **`prioritize-context`, `prioritize-propose`, `prioritize-learn`** (CLI 1.1) are the plumbing behind [auto-prioritize](#auto-prioritize). They are driven by the `auto-prioritize` template skill and never change a priority.
-- **`factory tick|status|stop|resume|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|note|telegram|doctor|launchd`** (CLI 1.11) are the launcher for the [backlog factory](#the-backlog-factory).
+- **`factory tick|status|stop|resume|go-on|enable|disable|config|set-stage|leave|select|review|decisions|decide|drawing|precedents|prs|pr|clear-door|note|telegram|doctor|launchd`** (CLI 1.12) are the launcher for the [backlog factory](#the-backlog-factory).
 - **`step` and `steps`** (CLI 1.11) write down and list what only you can do for an item, and `add` takes `--before`, `--after` and `--mine` for the same. See [Your steps](#your-steps). They work without a factory.
 
 These are what make the skill callable as a subprocess from *other* skills (in this project or a different one) — see [`skills/new-product-backlog/SKILL.md`](skills/new-product-backlog/SKILL.md#integration-calling-this-skill-from-other-skills) for the full integration contract and a copy-pasteable add-or-update example.
@@ -270,7 +270,7 @@ The pending proposal lives in `docs/backlog/auto-prioritize/proposal.json`, whic
 
 The plan is a factory that works the backlog on a schedule and involves you only for real decisions. It is being built in stages; the design is in [`docs/superpowers/specs/2026-12-14-agentic-factory-design.md`](docs/superpowers/specs/2026-12-14-agentic-factory-design.md).
 
-**What 0.27.1 ships:** the launcher, the editor's **Factory** tab, [a **Factory settings** tab](#factory-settings) where every setting is a form field with its help beside it, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. What only you can do for an item is on a list of [your steps](#your-steps), no build starts before the ones that come first, and each has a button that copies a prompt to walk you through it. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250), and since 0.25.0 under [What is new in 0.26.0](#what-is-new-in-0260).
+**What 0.28.0 ships:** the launcher, the editor's **Factory** tab, [a **Factory settings** tab](#factory-settings) where every setting is a form field with its help beside it, the governor that keeps the factory inside your Claude plan, [the front half](#the-front-half) (once a day the factory can prioritise the backlog, select a few items, groom them and triage them, and you confirm or correct each conclusion in the tab), [decisions](#decisions) (for an item with open design choices, two runs work out what only you can answer, and ask only that, in a **Decisions** tab), [a drawing of each new screen](#drawings) for you to approve before it is built, once you switch that on, with a mock page of how it could look when you ask for one (see "Drawings"), [a weekly note](#the-weekly-note) on what keeps going wrong and what could be changed, once you switch that on, [Telegram](#telegram) (optional: decisions with answer buttons, alerts, a daily digest and a stop command on your phone), and [execution](#execution) (a build in a private copy, verification in a sandbox, a review, and a pull request that you merge, or that the factory merges for the changes you allow). A `moderate` or `complex` item is built by the full method: one run that analyses the impact, writes a spec and a plan, and has each task built and reviewed by its own sub-agents. A build can also keep the project's `CLAUDE.md` and `AGENTS.md` files true itself, once you switch that on (see "Instruction files: notes or edit"). What a build or a review notices and does not fix goes onto the backlog when its item ships. What only you can do for an item is on a list of [your steps](#your-steps), no build starts before the ones that come first, and each has a button that copies a prompt to walk you through it. Every stage ships switched off, and so does Telegram. What changed since 0.16.0 is under [What is new in 0.17.0](#what-is-new-in-0170), since 0.17.0 under [What is new in 0.17.1](#what-is-new-in-0171), since 0.17.1 under [What is new in 0.18.0](#what-is-new-in-0180), since 0.18.0 under [What is new in 0.18.1](#what-is-new-in-0181), since 0.18.1 under [What is new in 0.19.0](#what-is-new-in-0190), since 0.19.0 under [What is new in 0.20.0](#what-is-new-in-0200), since 0.20.0 under [What is new in 0.21.0](#what-is-new-in-0210), since 0.21.0 under [What is new in 0.22.0](#what-is-new-in-0220), since 0.22.0 under [What is new in 0.23.0](#what-is-new-in-0230), since 0.23.0 under [What is new in 0.23.1](#what-is-new-in-0231), since 0.23.1 under [What is new in 0.24.0](#what-is-new-in-0240), since 0.24.0 under [What is new in 0.25.0](#what-is-new-in-0250), and since 0.25.0 under [What is new in 0.26.0](#what-is-new-in-0260).
 
 - **A launcher in plain Python.** launchd runs `backlog.py factory tick <backlog>` every ten minutes by default (`tickMinutes`). It decides in code whether anything may start. Every run it starts has one narrow job: the login check, the day's prioritisation, the weekly note, or one item's groom, triage, questions, screen, drawing, build or review. Verification and the pull request are code, not runs.
 - **Guards.** One run at a time per project, a stop switch (the tab, the CLI, or `touch docs/backlog/factory/stop`; an unreadable stop file counts as stopped, and Telegram's `/stop` stops every factory on the computer), the editor only answers requests addressed to localhost and refuses cross-site writes, and blackout windows: days and hours, in a named timezone, when nothing starts and nothing would merge. A run is not started if it could still be going when a window opens.
@@ -512,6 +512,28 @@ python3 "$B" factory precedents "$F" --retire D-004
 ```
 
 `factory decisions` prints the card of the Decisions tab in the same words and the same order. It lists what users will notice and counts the engineering choices; `--full` lists those too, with the exact meaning of each question and assumption and where each assumption comes from, and prints long lines whole. Assumptions carry the number `--assumption` takes; the short form does not number the ones it only counts, so read them with `--full` first. Every text from the backlog is one line, with control characters removed. After a deadline a decision reads "Left to itself it would have gone with CSV by now." in mode `report`, and in mode `on` "The time to answer has passed. The factory goes with CSV the next time it runs.", or "once it is running again" while the factory is stopped or switched off. A reversible decision nothing will settle by itself (its item is anywhere but `decide`, or was put there by hand) reads "This waits for your answer. Nothing is chosen for you." For an item that has gained a one-way door since it was screened the command line says so at once; the tab and Telegram still name the deadline until the next tick makes the decision one-way, and no default is applied. (When a merge gave the item the flag, the tab says so at once too, and only Telegram is behind.) An earlier answer that may settle it reads "An earlier answer of yours (D-003) would choose: JSON." Every action names the item's `stageSince` in the tab, and is refused (409) if the item has moved. Every answer writes a `decision-settled` event and is committed by explicit path.
+
+**A project where the factory settles its own questions.** "Who settles questions" in the [Factory settings](#factory-settings) tab (`decisions.settledBy`, `operator` as it ships) can be `factory`. Then, for each step that is "On its own":
+
+| Where the factory stops for you otherwise | What it does |
+|---|---|
+| A question, hard to undo or not | Takes its recommended answer at once. The Decisions tab says "Settled by the factory", and you can change the answer until the build starts |
+| More than five questions | Looks at the item once more; the second time it takes the recommended answers |
+| A rewrite of the item | Applies it |
+| A split or a repeat | Carries it out. A part of such a split is never split again |
+| Dropping an item, or closing one as already done | Does it, with the reason in its notes |
+| An item it could not judge, or that is not ready | Looks at it once more, then stops the item and tells you |
+| A question in the middle of a build | The build chooses and records the choice. If it stops all the same, the item gets one more look, then stops |
+
+- A step set to "Ask me first" still asks you.
+- It goes through the same Accept you would press, with every refusal in force, and each item gets one more look at most, so it ends with a finished or a stopped item and never goes round.
+- An item you opened again after it was dropped is not dropped a second time without you.
+- It does not drop an item another open item depends on, nor drop or combine one you wrote a step on. Those cards wait for you.
+- If you changed an item after the factory looked at it, what it suggested then is not done: it looks at the item again.
+- It never throws away your own word. Where another look would lose an answer of yours, your "You merge it", a drawing you approved or a note you sent the item back with, the card waits for you.
+- Its answers are never kept as precedents, and a hard-to-undo one still counts in the [risk](#merging-by-risk) of the change.
+- What still waits for you: [your steps](#your-steps), a drawing while [drawings](#drawings) are on, a stopped item, and a pull request that is yours.
+- What it dropped, split or combined can only be undone by hand.
 
 ### Drawings
 
@@ -840,7 +862,7 @@ What you see: the pull request says under "After merging" how many things were n
 
 **Verification commands and protected paths.** Build is not admitted until `stages.verify.commands` holds at least one command: a list of `{"name", "run", "timeoutSeconds"}` (up to 20; `run` is a shell line of yours, `timeoutSeconds` 5 to 7200). `workspace.setup` (up to 10, same shape) runs first, with the network allowed, for things like `npm ci`. The commands run under macOS's `sandbox-exec`: they can write only in their own checkout, home and temporary folder, reach only this computer over TCP and UDP, and never port 8765 or the port of an editor started by 0.17.0 or later (such an editor registers its port while it serves; an editor started by an older version on another port has not, and is reachable), cannot read your home folder except the folders that hold the tools on `PATH` and what you open with `workspace.read` (written `~/...`), and never your credential files, keychains or shell histories (`stages.verify.hide` adds more: each entry `~`, `~/...` or absolute, with no double quote, backslash or control character, or the config is refused; an entry that leads through a link to such a path sets verify aside as `not now`). If a test suite cannot run that way (Docker, a nested sandbox), set `stages.verify.sandbox` to `"off"`: `doctor` then warns that the build's code is verified unconfined. When a build changed an existing test, verify also runs the old tests on the new code, and records whether they pass; that fails nothing. Protected paths are never changed by a build: the backlog's folder, `.claude/`, every `CLAUDE.md`, `CLAUDE.local.md` and `AGENTS.md` (with one exception: while `stages.build.instructions` is `edit`, a build may modify a `CLAUDE.md` or `AGENTS.md` that `main` already holds, inside bounds; see "Instruction files: notes or edit"), `.mcp.json`, CI files, `.gitmodules`, `.gitattributes`, git hooks folders, every file those instruction files import with `@`, and your own list in `protected` (for this repository the value would be `[".claude-plugin/**"]`). `/backlog-setup` proposes the commands, `workspace.setup` and `protected` from your project's profile and asks before writing them.
 
-**Who merges, and the gates.** The factory merges a pull request only when all of these hold. Otherwise it is yours, and its line says why.
+**Who merges, and the gates.** With `merge.upTo` at `kinds`, as it ships, the factory merges a pull request only when all of these hold (for the other values see [Merging by risk](#merging-by-risk)). Otherwise it is yours, and its line says why.
 
 - `stages.merge.mode` is `on`, and triage routed the item `hands-off`.
 - Every changed path is in a class listed in `merge.auto` (default `docs` and `tests`). `merge.classes` maps a class to path patterns of at most 200 characters (`docs`: `docs/**`, `README.md`, `CHANGELOG.md`); `tests` is a new test file under `stages.verify.testPaths`, by its name. A `merge` block that sets its own `classes` and no `auto` gets only the defaults that exist (`tests`, and `docs` if it is one of its classes).
@@ -930,6 +952,53 @@ A check that cannot finish (an unexpected error) fails its own line, `could not 
 - An instruction edit in a folder whose name is not a plain line cannot be named in `notPlain`; the review can still call the change unfinished or ask for a person.
 - Not yet measured for instruction edits: a build the tick started that makes one, the review of one, the pull request's two sections on GitHub, the digest's line on Telegram (and whether Telegram makes the bare word `CLAUDE.md` a link: `.md` is a top-level domain, and link previews are off), how often a build edits a file when it should and when it should not, how good the review's judgement of "plain" is (no fixture of bad lines has been run against a real review), and how often two items in flight conflict on one instruction file.
 - No build of real size has run yet: its cost, its length and how often it stops as `blocked` are unmeasured, and so are `gh` and `git push` from the launchd job itself (the hand trial ticked from a terminal), `gh`'s error texts, and a repository with checks or a workflow file.
+
+### Merging by risk
+
+With `merge.upTo` at `kinds`, as it ships, the factory merges only the kinds of change and the sizes you list (see "Who merges" above). In "Merge by itself up to", under "Merge it" in the [Factory settings](#factory-settings) tab, you can choose a level of risk in place of that:
+
+| Level | What the factory then merges by itself |
+|---|---|
+| `low` | Changes that are easy to undo and do little harm if they are wrong: wording, tests, internal fixes |
+| `medium` | Also changes that people who use the product notice, when undoing one brings everything back as it was |
+| `high` | Also changes that cannot be fully undone, or that touch login, stored data or money. For a project where nothing can go badly wrong, such as a small game |
+
+**Who rates.** The review, which is a run of its own that reads the finished change, rates it `low`, `medium` or `high` by what happens if it is wrong, and says why in a sentence. Code raises the rating to high when:
+
+- the change touches a file on your list of [things that are hard to undo](#one-way-doors) (nothing clears that);
+- the item was flagged by a word on that list or by a hard-to-undo question, unless the reviewer read the whole change and said that it does nothing of the kind;
+- the review gave no usable rating, was not shown the whole change, found a line in an instruction file that is not a plain fact, or found a screen that is not as you approved it;
+- the build tried to push its work by itself.
+
+**What still comes to you at every level:** a change rated above your level; one the review says a person must decide, or that is not finished (at `high` it goes back to be finished once); an item you said you merge yourself; a pull request somebody else changed; and any whose checks failed or that did not pass its tests and its review on the very commit that is merged. The kinds, the sizes, changed tests and who proposed the item no longer hold a merge: the review is told of them and weighs them.
+
+**When main has moved.** A finished change that waits while another one is merged is put on the new main by itself, tested again, and pushed. No build is paid for. The review is kept when the change is the same file for file, and runs again otherwise. After five times it comes to you.
+
+**One release at a time.** If a push to your main branch starts something on GitHub (a workflow that deploys, or only one that runs tests), the factory waits until it has ended well before it merges the next change, and it merges one change at a time. If one fails, it merges nothing more and tells you, in the Factory tab, in `factory status` and on Telegram. It goes on building. It starts to merge again when a later run succeeds, or when you press **Go on merging** (`factory go-on <path>`). If the factory is busy when you press it, it does so as soon as it is done with that. It undoes nothing by itself. A run that has not ended after `merge.deployWaitMinutes` (60) is told too. A project whose main branch starts nothing is not held up. One thing it does not see: a workflow that is started by another workflow and not by the push (`workflow_run`). If your release works that way, look at it yourself.
+
+**A project you leave alone.** "Make this project hands-free" at the top of the settings tab fills in the form for that: every step on its own, merging up to high risk, the factory settles its own questions, no drawings. Nothing counts until you save, and the factory's own switch is left as it is. Your tests, the review, the spending limits, the sealed-off area, the files a build may never change and `/stop` stay in force.
+
+**Before you switch a project to `medium`,** read your list under "Changes that need your eye". The files on it are the only hard stop: the line between medium and high is the judgement of a model, a review can be misled by the change it reads, and a release that ends well can still leave a broken product, because nothing looks at the live site.
+
+```bash
+# in /tmp/factory-config.json, under "merge": "upTo": "medium"
+# and, to let the factory answer its own questions, under "decisions": "settledBy": "factory"
+python3 "$B" factory go-on "$F"           # merge again after a failed release
+```
+
+### What is new in 0.28.0
+
+- **The factory can merge by risk.** The review rates each finished change, and "Merge by itself up to" says up to which level the factory merges alone. See [Merging by risk](#merging-by-risk).
+- **One release at a time.** Merging by risk, it waits for what a merge started on GitHub, and stops merging when that failed, until a later one succeeds or you say go on (`factory go-on`, so the CLI is 1.12).
+- **A change that waited while main moved no longer comes to you.** It is put on the new main and tested again, in a project that merges by risk.
+- **The factory can settle its own questions** before a build, and split, combine and drop items without asking. See "A project where the factory settles its own questions" under [Decisions](#decisions).
+- **One button for a project you leave alone:** "Make this project hands-free".
+- **The daily digest** says how risky each merged change was, how many questions the factory settled, and what it split, combined or dropped.
+- **Nothing of this is on until you choose it.** With both new settings as they ship, the prompts, the rules for merging and the questions are those of 0.27.1.
+- **Upgrade every copy of the plugin on a computer together.** The backlog file moves to version 15 the first time one of the new records is written, which includes the first Accept on a review card. An older copy then says that the version is not supported.
+- **What was tried, and what was not.** Two whole walks with stand-ins for the model and for GitHub: a hands-free project that ships a change rated high and asks nothing, and two changes at medium where the second waits for the first one's release. The page was tried in Chrome, wide and narrow. Not tried: a real review that rates a change, so nobody knows yet how good the ratings are; a real release that is waited for; and the new messages on the real Telegram service. Try `low` first, and read what it merged.
+- **One committed file changes by itself.** `docs/backlog/factory/.gitignore` now also ignores `go-on.json`. The first tick of this release rewrites it in every project. The file shows as modified until the next commit the launcher or the editor makes, which carries the change.
+- The launchers and the launchd jobs are unchanged: nothing needs installing again. Restart every running editor, and start the Telegram reader again (it also does that by itself within 12 hours).
 
 ### What is new in 0.27.1
 
@@ -1310,6 +1379,9 @@ product-backlog-skill/
 │       │   ├── factory_notify.py         # what is sent to Telegram: texts, quiet hours, the digest
 │       │   ├── factory_build.py          # the build stage: settings, protected paths, checks on the branch
 │       │   ├── factory_noticed.py        # what a build or a review noticed: the checks, and adding it to the backlog
+│       │   ├── factory_risk.py           # merging by risk: the review's rating, what raises it, the limit
+│       │   ├── factory_deploy.py         # what a merge started on GitHub, and when merging goes on
+│       │   ├── factory_settle.py         # a project where the factory accepts its own suggestions
 │       │   ├── factory_steps.py          # the steps only the operator can do: the checks, the acts, what waits
 │       │   ├── factory_verify.py         # the verify stage: the commands, two passes
 │       │   ├── factory_review.py         # the review stage and its diff file
@@ -1318,7 +1390,7 @@ product-backlog-skill/
 │       │   ├── factory_exec.py           # commands in the sandbox, the sandbox profile
 │       │   ├── factory_git.py            # every git and gh call
 │       │   ├── factory_hooks/            # no_push.py: the build's push hook
-│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, note.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md, noticed.md, your_steps.md
+│       │   ├── factory_prompts/          # prioritize.md, groom.md, triage.md, questions.md, screen.md, wireframe.md, mock.md, note.md, build.md, build_full.md, review.md, voice.md, instructions_notes.md, instructions_edit.md, noticed.md, your_steps.md, risk.md, settles.md
 │       │   ├── mdview.py                 # markdown → read-only HTML for artifact links
 │       │   └── server.py                 # localhost HTTP API backing the editor
 │       └── templates/

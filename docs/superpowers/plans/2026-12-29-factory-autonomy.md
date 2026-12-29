@@ -52,9 +52,9 @@ answers waiting cards through `factory_intake.review`, as the operator's Accept 
 - [x] **6. Settling.** `decisions.build` and `_apply` answer by `factory`; `factory_settle.step`
   in the tick, after the runs and before anything is sent; the build and questions prompts at
   `{settles}`. Tests: a new module `new_product_backlog_factory_settle_test.py`, decisions.
-- [ ] **7. Words.** `factory_asks` (the rating's point, the alerts, who settled), the digest, the
+- [x] **7. Words.** `factory_asks` (the rating's point, the alerts, who settled), the digest, the
   command line, doctor, the weekly note's reasons. Tests: asks, notify, cli, install, note.
-- [ ] **8. The page.** The settings and the hands-free button, "Go on merging", "Settled by the
+- [x] **8. The page.** The settings and the hands-free button, "Go on merging", "Settled by the
   factory". Tests: settings, `editor_prompts.test.mjs`, server; seen in headless Chrome.
-- [ ] **9. The walks** of the isolation test, the documents, an independent review of the whole
+- [x] **9. The walks** of the isolation test, the documents, an independent review of the whole
   change, the release.

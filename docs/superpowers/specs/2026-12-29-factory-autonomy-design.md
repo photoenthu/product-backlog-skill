@@ -252,3 +252,65 @@ Neither is part of the release.
 - **Isolation:** one walk of a hands-free project from a groom to a merged item with a one-way
   question and an unfinished first build, and one at `medium` where a second pull request waits for
   the first one's deploy, is put on the new main without a review, and merges.
+
+## Settled while planning
+
+1. The rating's schema part and prompt lines are asked for by `factory_risk.asked` alone, so at
+   `kinds` a review reads and returns what it did in 0.27.1.
+2. A rating that is not usable costs no review. It counts as high, which brings the change to the
+   operator.
+3. The review kept over a new base is judged by git's object ids of the changed files on both sides,
+   not by the text of the patch.
+4. The settings live where their neighbours do: `merge.upTo` and `merge.deployWaitMinutes` in
+   `merge`, `settledBy` in `decisions`. A config without them reads as the defaults.
+
+## Settled while building
+
+5. A change waiting behind a merge goes back also while GitHub still says that it does not know
+   whether the branch can be merged. Its event is `base-moved-on`, which the weekly note does not
+   count as a trouble.
+6. A replay that meets a conflict becomes an ordinary build with the last patch, as for a conflict
+   GitHub reports.
+7. The runs on the main branch are read only when a merge is due, or while a release is watched or
+   stands failed. So a release of the operator's own push that failed is told when it first matters.
+8. "Go on" passes over the very runs that stood failed. The next failure stops merging again.
+9. A merge after which no run appears within five minutes counts as one that starts none.
+10. What the runs mean is written before a new merge takes the place of the watched one. The walk of
+    the isolation test found that the event `deployed` was lost otherwise.
+11. Review cards are settled at the start of a tick, so a card can be seen for one tick. An item
+    whose row cannot be written keeps its card.
+12. `retried` ends when the operator sends the item back or moves it themselves.
+13. An item the operator put at decide by hand, or one with a drawing, is not settled by the factory.
+14. A part of a split carries a note that says so, and that note is what stops a second split.
+15. The untouched choice on a review card is not sent by the page, and by risk the card says "By its
+    risk, once it is built" in place of "You merge it (suggested)": the old words would have
+    promised a merge that the factory then did itself. Asking for that on a flagged item is no error
+    there, since the flag counts in the rating.
+16. The hands-free button leaves the weekly note as it is: it asks for nothing.
+17. The digest names a rating only for what the factory merged, and what the factory split, combined
+    or dropped. A rewrite it applied is not listed.
+18. Doctor says "settled by the factory" only while the questions step is on its own.
+
+Found by two independent reviews before the release, and changed:
+
+19. "Go on" from an unfinished run passes it over only while it is unfinished: when it fails after
+    all, that stops merging. A failed run that is started again and fails again does too.
+20. A failed release is remembered although its run is no longer among the fifty that are read.
+21. "Go on" while the factory is working is kept (`go-on.json`, git-ignored) and done by the next
+    merge step. Before, it was refused for as long as a build ran.
+22. A run of a merge that appears after the five minutes of 9 is still told as that merge's, for an
+    hour. The next merge does not wait for it. No line says that a release is running before one is.
+23. How long a run has been going counts from its last start, not from its first.
+24. A merge that waits for its turn keeps the count of the tries GitHub refused, or a merge that
+    never works would be tried for ever.
+25. A base that moved goes back by itself only while the build step is on too.
+26. `cleared` is kept only beside a flag, and goes when a merge of two items brings a new flag. A
+    review kept for a new base is read again when the operator puts the item at review by hand.
+27. A suggestion made for a text that was changed since is not carried out: the item is looked at
+    again. Nothing is dropped that another open item depends on, and nothing is dropped or combined
+    that the operator wrote a step on.
+28. A card stays with the operator when one more look would throw away what they said: an answer, the
+    choice to merge it, an approved drawing, a note they sent it back with.
+29. The page and the command line no longer say that a question waits for the operator when the
+    factory answers it, nor that a flagged item is never merged by itself where the risk decides.
+30. Stated limit: a workflow that another workflow starts (`workflow_run`) is not seen.
