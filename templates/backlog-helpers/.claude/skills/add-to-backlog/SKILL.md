@@ -13,7 +13,7 @@ A thin, operator-in-the-loop front end for the **`new-product-backlog`** store. 
 
 **Invocation:** the operator calls this with a short description, e.g. `/add-to-backlog add a nightly error-rate alert email`. If no description was supplied, ask for it once before proceeding.
 
-**Optional: `--manual`.** `/add-to-backlog --manual <description>` marks the item *Manual only*: the operator builds it themselves, and the backlog factory (if the project runs one) never picks it. Their own words count the same ("I'll build this one myself", "keep the factory off this"). It is off by default: without either, add the item as usual, **do not ask about it, and never set it on your own judgement**, however risky the item looks. `--manual` is not part of the description. Step 6 says how to write it.
+**Optional: `--manual`.** `/add-to-backlog --manual <description>` marks the item *Manual only*: the operator builds it themselves, and the backlog factory (if the project runs one) never picks it. Their own words count the same ("I'll build this one myself", "keep the factory off this"). It is off by default: without either, add the item as usual, **do not ask about it, and never set it on your own judgement**, however risky the item looks. Neither `--manual` nor such words are part of the description. Step 6 says how to write it.
 
 ## Read the project profile first
 
@@ -75,7 +75,7 @@ Before dedup, decide the **shape** of what you're logging. A single operator ask
 3. **Order them.** Each later item will `--depends` the item(s) it builds on (wired in Step 6, once the earlier ids exist).
 4. If a **soak/observation period** gates a later item, plan its `--dnbb` per Step 5.
 
-**Surface the proposed split to the operator in ONE message** — list each atomic item (short title + one-line scope) and its gate (depends-on / soak) — and get a single yes before writing. Don't re-interrogate per item.
+**Surface the proposed split to the operator in ONE message** — list each atomic item (short title + one-line scope), its gate (depends-on / soak) and, when the operator asked for it, that it is manual only — and get a single yes before writing. Don't re-interrogate per item.
 
 Then run Step 3 (dedup) **for each** item in the plan.
 
@@ -164,7 +164,7 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
     [--manual] \
     [--notes "<event-based timing and/or uniqueness-boundary note>"])"
   ```
-  Pass `--manual` only when the operator asked for it. If the CLI refuses the flag as unknown, it is older than 1.13: add the item without it and tell them that the factory can still pick it until the plugin is upgraded.
+  Pass `--manual` only when the operator asked for it. If the CLI refuses the flag as unknown (`edit` too), it is older than 1.13: go on without it and tell them that the factory can still pick it until the plugin is upgraded.
   `add` prints (and here captures) the new id; it also self-initializes the file/dir if the backlog doesn't exist yet.
 
 - **Phased split (multiple linked items)** → create them **in dependency order**, capturing each id and feeding it into the next item's `--depends`. The validator rejects a `--depends` on a non-existent id, so earlier phases MUST be created first:
@@ -172,13 +172,13 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
   V1="$(python3 "$BL" add "$BACKLOG" \
     --name "<feature> v1 — <tight wedge>" \
     --description "<v1: the minimal, self-contained, independently-valuable slice>" \
-    --status pending --priority <p> \
+    --status pending --priority <p> [--manual] \
     --notes "Tight first wedge; its soak/success unlocks <feature> v2.")"
 
   V2="$(python3 "$BL" add "$BACKLOG" \
     --name "<feature> v2 — <expansion>" \
     --description "<v2: builds on v1; also a full vertical wedge>" \
-    --status pending --priority <p> \
+    --status pending --priority <p> [--manual] \
     --depends "$V1" --dnbb <YYYY-MM-DD> \
     --notes "Soak-gated: build after $V1 soaks ~<window>; --dnbb is an estimate from today — slip it if v1 ships later.")"
   ```
