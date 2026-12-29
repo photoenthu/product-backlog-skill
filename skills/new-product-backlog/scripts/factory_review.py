@@ -125,6 +125,7 @@ import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
 import factory_noticed as noticed
+import factory_risk as risk
 import factory_governor as governor
 import factory_verify as verify
 import factory_workspace as ws
@@ -300,11 +301,12 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
         ws.pass_paths(ctx["backlog_path"], item["id"], ws.new_token())["checkout"])
     copy_path = os.path.join(checkout, *INPUT_COPY)
     mode = store.instruction_mode(cfg)
-    text = (stages.filled("review", mode, store.noticed_on(cfg), store.steps_on(cfg))
+    text = (stages.filled("review", mode, store.noticed_on(cfg), store.steps_on(cfg),
+                          risk=risk.asked(cfg))
             .replace("{input}", copy_path)
             .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
     return stages.stage_spec(cfg, "review", text,
-                             jsonSchema=noticed.schema(REVIEW_SCHEMA, cfg),
+                             jsonSchema=risk.schema(noticed.schema(REVIEW_SCHEMA, cfg), cfg),
                              model=review_model(item, cfg), cwd=checkout, inputCopy=copy_path)
 
 
@@ -858,6 +860,7 @@ def review_prepare(item, cfg, ctx) -> None:
                  # What the run is asked, fixed here: a mode switched while it
                  # runs must not fail an answer to the question it was given.
                  "asksScreens": store.drawings_on(cfg),
+                 "asksRisk": risk.asked(cfg),
                  "drawn": factory_wireframe.approved(item.get("factory")) is not None}
         facts.update(view)
         _write_facts(ctx["runDir"], facts)
@@ -946,6 +949,8 @@ def review_input(item, cfg, data, ctx) -> dict:
         replayed=record.get("replayed") is True,
         surfaces=_surfaces(ctx["backlog_path"], record),
         docNotes=copy.deepcopy(notes) if isinstance(notes, list) else [])
+    if facts.get("asksRisk") is True:
+        payload["flags"] = risk.flags(item)
     if store.noticed_on(cfg):
         payload["build"]["noticed"] = noticed.before(item, "build")
         payload["backlogItems"] = noticed.others(item, data)
@@ -1148,14 +1153,16 @@ def review_validate(result, item, ctx) -> list:
 
     `ask` is a field of the result and nothing in it is a problem, whatever
     its shape: review_next keeps what is well formed (factory_asks.kept). So
-    is `noticed` (factory_noticed.look), asked for or not.
+    is `noticed` (factory_noticed.look), asked for or not, and so is `risk`:
+    a rating that cannot be used counts as none (factory_risk.kept).
 
     A git that fails, and facts that cannot be read, make a problem, never
     a raise."""
     if not isinstance(result, dict):
         return ["the result must be an object"]
     problems = [f"{key}: is not a field of the result" for key in result
-                if key not in REVIEW_SCHEMA["properties"] and key != noticed.FIELD]
+                if key not in REVIEW_SCHEMA["properties"]
+                and key not in (noticed.FIELD, risk.FIELD)]
     verdict = result.get("verdict")
     if verdict not in core.REVIEW_VERDICTS:
         problems.append("verdict: must be one of " + ", ".join(core.REVIEW_VERDICTS))
@@ -1276,6 +1283,26 @@ def evidence(findings, unfinished=(), not_plain=(), off_drawing=()) -> str:
                      + [_finding_line(f) for f in ordered if f["severity"] != "blocker"])
 
 
+UNFINISHED_PREFIX = "to finish before it can go in:\n"
+
+
+def _finish_first(item, cfg, verdict, unfinished) -> bool:
+    """Whether an `escalate` that lists something unfinished goes back to the
+    build in place of the operator: where the project merges everything by
+    itself nobody is expected to look, so the build gets one more try. Once,
+    not after a return of this very kind, and only within
+    stages.build.maxRework, past which build.back would park the item: it is
+    the operator's then, with a pull request to look at."""
+    if not (verdict == "escalate" and unfinished and store.merge_level(cfg) == "high"
+            and store.stage_mode(cfg, "merge") == "on"):
+        return False
+    rework = (item.get("factory") or {}).get("rework")
+    rework = rework if isinstance(rework, dict) else {}
+    count, text = rework.get("count", 0), rework.get("evidence")
+    return (isinstance(count, int) and count < cfg["stages"]["build"]["maxRework"]
+            and not (isinstance(text, str) and text.startswith(UNFINISHED_PREFIX)))
+
+
 def _ask_fits(item, record, pr, ask) -> bool:
     """Whether the item's factory object, with this reviewed record, this
     pull-request record and `ask` on the first, stays ASK_ROOM below
@@ -1361,8 +1388,18 @@ def review_next(item, result, ctx) -> dict:
         record["offDrawing"] = off
     if screens == "new" and not drawn:
         record["undrawn"] = True
+    rating = risk.kept(result.get(risk.FIELD)) if facts.get("asksRisk") is True else None
+    if rating is not None:
+        record["risk"] = rating
     said = {"run": run, "verdict": result["verdict"],
             "blockers": sum(1 for f in findings if f["severity"] == "blocker")}
+    if facts.get("asksRisk") is True:
+        # The level with what code raised, and the review's own word beside it.
+        found = risk.rated(dict(item, factory=dict(item.get("factory") or {},
+                                                   reviewed=record)), cfg)
+        said.update({key: value for key, value in (
+            ("risk", found["level"]), ("rated", found["said"]),
+            ("raised", found["raised"])) if value})
     if unfinished:
         said["unfinished"] = len(unfinished)
     if not_plain:
@@ -1375,11 +1412,16 @@ def review_next(item, result, ctx) -> dict:
         said["undrawn"] = True
     if withheld:
         said["withheld"] = len(withheld)
-        if result["verdict"] == "pass":
-            said["escalated"] = True
-    if result["verdict"] == "pass" and (off or record.get("undrawn")):
-        said["escalated"] = True
+    if (result["verdict"] == "pass" and (withheld or off or record.get("undrawn"))
+            and not risk.asked(cfg)):
+        said["escalated"] = True        # merging by risk, each of them raises the rating instead
     seen = ["reviewed", said]
+    if _finish_first(item, cfg, result["verdict"], unfinished):
+        answer = build.back(item, cfg, "review", UNFINISHED_PREFIX + evidence(
+            findings, unfinished, not_plain, off), now)
+        answer["factory"] = dict(answer.get("factory") or {}, reviewed=record)
+        answer["events"] = [seen] + list(answer.get("events") or [])
+        return noticed.onto(item, answer, ctx, "review")
     if result["verdict"] in ("pass", "escalate"):
         import factory_merge as merge   # here: factory_merge imports this module
         view = dict(item, factory=dict(item.get("factory") or {}, reviewed=record))

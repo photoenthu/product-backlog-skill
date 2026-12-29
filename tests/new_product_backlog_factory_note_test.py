@@ -317,6 +317,16 @@ class SignTest(unittest.TestCase):
         self.assertEqual(sorted(kinds(found, cfg=config(merge="on"))),
                          [("yours", "class", 2), ("yours", "escalated", 2), ("yours", "size", 2)])
 
+    def test_a_rating_raised_for_what_was_not_shown_is_said_once(self):
+        def reviewed(number, **more):
+            return event("reviewed", 2, item=f"BL-00{number}", why=["risk"], **more)
+        on = config(merge="on")
+        unseen = dict(withheld=1, raised=["unseen"], rated="low")
+        self.assertEqual(kinds([reviewed(1, **unseen), reviewed(2, **unseen)], cfg=on),
+                         [("unseen", "part of the change", 2)])
+        self.assertEqual(kinds([reviewed(1), reviewed(2)], cfg=on), [("yours", "risk", 2)])
+        self.assertEqual(kinds([reviewed(1), reviewed(2)]), [])
+
     def test_the_words_for_a_reason_cover_all_of_them(self):
         self.assertEqual(set(asks.YOURS), set(core.PR_REASONS) - {"mode", "noticed"})
         self.assertLessEqual(set(note.RULES), set(core.PR_REASONS))

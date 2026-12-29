@@ -102,6 +102,25 @@ STEPS_MARK = "{your steps}"
 only the operator can do (your_steps.md), read as NOTICED_MARK is."""
 
 
+RISK_MARK = "{risk}"
+"""The line of a prompt that stands for what the prompt says about rating the
+risk of a change (risk.md), read as NOTICED_MARK is."""
+
+
+SETTLES_MARK = "{settles}"
+"""The line of a prompt that stands for what the prompt says where nobody will
+answer a question (settles.md), read as NOTICED_MARK is."""
+
+
+def _switched(name: str, lines: list, mark: str, file: str, on: bool) -> list:
+    """`lines` of prompt `name` with the lines that are `mark` replaced by its
+    parts of <file>.md, or, with the switch off, taken out: the prompt is then
+    what it was before the switch existed, and the file is not read."""
+    if on:
+        return _put(name, lines, mark, file, _parts(file, mark).get(name, []))
+    return [line for line in lines if line != mark]
+
+
 def _stepped(name: str, lines: list, steps: bool) -> list:
     """`lines` of prompt `name` with the lines that are STEPS_MARK replaced by
     its parts of your_steps.md (`steps`: factory_store.steps_on), else
@@ -180,15 +199,18 @@ def _voiced(name: str, lines: list) -> list:
     return lines[:at] + voice + lines[at + 1:]
 
 
-def voiced(name: str, steps: bool = False) -> str:
+def voiced(name: str, steps: bool = False, settles: bool = False) -> str:
     """The text of prompt `name` with its VOICE_MARK line, when it has one,
     replaced by voice.md: for a prompt that has no part about the project's
     instruction files, so no mode (filled is for one that has). A prompt
-    without the line is returned as it is. `steps` as for filled."""
-    return "\n".join(_stepped(name, _voiced(name, prompt(name).split("\n")), steps))
+    without the line is returned as it is. `steps` and `settles` as for
+    filled."""
+    lines = _stepped(name, _voiced(name, prompt(name).split("\n")), steps)
+    return "\n".join(_switched(name, lines, SETTLES_MARK, "settles", settles))
 
 
-def filled(name: str, mode: str, noticed: bool = False, steps: bool = False) -> str:
+def filled(name: str, mode: str, noticed: bool = False, steps: bool = False,
+           risk: bool = False, settles: bool = False) -> str:
     """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
     it that is VOICE_MARK, when it has one, is replaced by voice.md, the same
     in both modes (_voiced), and each line that is INSTRUCTIONS_MARK and
@@ -207,13 +229,17 @@ def filled(name: str, mode: str, noticed: bool = False, steps: bool = False) -> 
     get their parts from noticed.md by the same rules; without it they are
     taken out, so the prompt says nothing of work it came across. With
     `steps` (factory_store.steps_on) the lines that are STEPS_MARK get theirs
-    from your_steps.md, likewise."""
+    from your_steps.md, with `risk` (factory_risk.asked) those that are
+    RISK_MARK from risk.md, and with `settles` (factory_store.factory_settles)
+    those that are SETTLES_MARK from settles.md, likewise."""
     lines = _stepped(name, _voiced(name, prompt(name).split("\n")), steps)
     lines = _put(name, lines, INSTRUCTIONS_MARK, f"instructions_{mode}",
                  instruction_parts(mode).get(name, []))
     if noticed:
         lines = _put(name, lines, NOTICED_MARK, "noticed",
                      _parts("noticed", NOTICED_MARK).get(name, []))
+    lines = _switched(name, lines, RISK_MARK, "risk", risk)
+    lines = _switched(name, lines, SETTLES_MARK, "settles", settles)
     return "\n".join(line for line in lines if line != NOTICED_MARK)
 
 

@@ -873,7 +873,10 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
             # not applied: a person merges what is built from the rest.
             chosen = "operator-merges"
             result["lowered"] = route == "hands-off"    # the operator asked for it: say so
-        fresh["triage"] = dict(triage, route=chosen, confirmedBy=by)
+        # Whether the route is the operator's own word, or the proposed one
+        # taken as it was: where the factory merges by risk only the first
+        # keeps the merge with them (factory_risk.chose_to_merge).
+        fresh["triage"] = dict(triage, route=chosen, confirmedBy=by, chosen=route == chosen)
         if door:
             fresh["triage"]["door"] = copy.deepcopy(door)  # every later placement sees it
         placed = triage_stage.place_after_triage(dict(after, factory=fresh), cfg, now)

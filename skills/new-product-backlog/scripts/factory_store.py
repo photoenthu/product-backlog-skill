@@ -786,13 +786,15 @@ def merge_level(cfg) -> str:
     return level if isinstance(level, str) and level in core.RISK_LEVELS else "kinds"
 
 
-def factory_settles(cfg) -> bool:
+def factory_settles(cfg, stage=None) -> bool:
     """Whether the factory answers what it asks before a build by itself:
-    decisions.settledBy is "factory". False for anything it cannot read.
-    Whoever acts on it asks the mode of the stage too: only a stage that is
-    "on" is settled (factory_settle). Never raises."""
+    decisions.settledBy is "factory" and, with `stage`, that stage's mode is
+    "on": a stage in `report` is one the operator asked to look at. False for
+    anything it cannot read. Never raises."""
     entry = cfg.get("decisions") if isinstance(cfg, dict) else None
-    return isinstance(entry, dict) and entry.get("settledBy") == "factory"
+    if not (isinstance(entry, dict) and entry.get("settledBy") == "factory"):
+        return False
+    return stage is None or stage_mode(cfg, stage) == "on"
 
 
 def noticed_limits(cfg) -> tuple:

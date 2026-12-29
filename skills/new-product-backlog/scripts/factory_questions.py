@@ -426,7 +426,8 @@ def questions_next(item, result, ctx) -> dict:
 
 
 def _questions_spec(item, cfg, result_path, ctx) -> dict:
-    text = stages.voiced("questions", store.steps_on(cfg)).replace("{input}",
+    text = stages.voiced("questions", store.steps_on(cfg),
+                         store.factory_settles(cfg, "questions")).replace("{input}",
                                               str(Path(result_path).parent / "input.json"))
     return stages.stage_spec(cfg, "questions", text, jsonSchema=QUESTIONS_SCHEMA)
 

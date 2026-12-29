@@ -88,6 +88,7 @@ findings. With `escalate`, a person merges: the factory never merges it by itsel
      or a file whose `shown` is not `full`.
    - `base` and `head`: the commit the change starts from and the commit you review.
      Your working folder is `head`.
+{risk}
 {your steps}
 {noticed}
    - `previousProblem`: present only on a retry. An earlier answer of this review was
@@ -165,6 +166,7 @@ it; name the file instead. That holds for every text you return.
    - `escalate` when a person must decide: the item itself looks wrong, a door is
      involved in a way you cannot judge, or the change is bigger than the item. With
      `escalate`, a person merges.
+{risk}
 
 ## Write the ask
 
@@ -222,6 +224,7 @@ This is what to write:
    `look`: `escalated`, `unfinished`, `not-plain`, `undrawn`, `off-drawing`, `door` when
    `inChange` or `instructionEdit` is true, `door` when `withheld` is listed too, and
    `tests-changed` when `baseTests` is not `pass`.
+{risk}
 5. `after`: what is left for the person to do once the change is in, one line for each
    thing: a setting to switch on, for example. Write no line for the notes the build left
    (`docNotes`): the factory adds that line itself. Leave `after` out when nothing is left.
@@ -304,6 +307,7 @@ Return one JSON object, and nothing else, with these fields:
   - `why`: why, as far as the code or the build's `choices` say, 160 characters at most.
   - `real`: true or false, as step 2 of "How to review" says.
 {instructions}
+{risk}
 - `reason`: one paragraph on why you gave this verdict, 1,000 characters at most.
 - `ask`: what the person who decides reads first, as "Write the ask" says. Give it with
   `pass` and with `escalate`, and leave it out with `changes`. It has:

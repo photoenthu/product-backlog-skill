@@ -67,7 +67,7 @@ NOT_A_FAILURE = ("ok", "stopped", "interrupted", "held")
 it, and nothing was charged to anyone."""
 OWN_RUNS = ("probe", "note")    # runs of no item that are no work of the project
 
-RULES = ("route", "class", "door", "tests-changed", "size", "base-moved")
+RULES = ("route", "risk", "class", "door", "tests-changed", "size", "base-moved")
 """Reasons that only hold a change back from being merged by the factory.
 They count while merge.mode is "on"; with the mode off every pull request is
 the operator's anyway, and these say nothing new."""
@@ -179,13 +179,14 @@ def cases(found, cfg) -> list:
     build-blocked of the item with no other review-settled in between. The
     reason `escalated` does not count where being not shown the whole change
     is all the item's last review names for it (it did not ask for a person,
-    and holds none of OTHER_CAUSES): the sign `unseen` says that.
+    and holds none of OTHER_CAUSES): the sign `unseen` says that. Nor does
+    `risk`, where the rating was raised for that alone.
 
     The money of a failure is the cost of the run before it: the last
     run-finished of the same item and stage that did not work."""
     merges = store.stage_mode(cfg, "merge") == "on"
     out, runs, check = [], {}, {}
-    blocked, unshown = set(), {}
+    blocked, unshown, unrated = set(), {}, {}
 
     def add(kind, cause, event, text=None, cost=None, ref=None):
         out.append({"kind": kind, "cause": cause, "at": event["ts"],
@@ -245,12 +246,15 @@ def cases(found, cfg) -> list:
                 unshown[item] = bool(event.get("withheld")) \
                     and event.get("verdict") != "escalate" \
                     and not any(event.get(key) for key in OTHER_CAUSES)
+                unrated[item] = event.get("raised") == ["unseen"] \
+                    and event.get("rated") != "high"
                 if event.get("withheld"):
                     add(UNSEEN, "part of the change", event)
             if type_ == "pr-updated" and event.get("who") != "operator":
                 continue
             for reason in _texts(event, "why"):
-                if reason == "escalated" and unshown.get(item):
+                if (reason == "escalated" and unshown.get(item)
+                        or reason == "risk" and unrated.get(item)):
                     continue
                 if reason in asks.YOURS and (merges or reason not in RULES):
                     add(YOURS, reason, event, ref=reason)

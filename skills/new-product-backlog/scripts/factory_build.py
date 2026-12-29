@@ -1502,7 +1502,8 @@ def build_spec(item, cfg, result_path, ctx) -> dict:
     full = method == "full"
     copy_path = os.path.join(repo, *INPUT_COPY)
     mode, asked = store.instruction_mode(cfg), store.noticed_on(cfg)
-    text = stages.filled("build_full" if full else "build", mode, asked, store.steps_on(cfg))
+    text = stages.filled("build_full" if full else "build", mode, asked, store.steps_on(cfg),
+                         settles=store.factory_settles(cfg, "build"))
     if mode == "edit":
         text = text.replace(LINES_MARK, str(cfg["stages"]["build"]["maxInstructionLines"]))
     spec = {"prompt": text.replace("{input}", copy_path)}     # last: a path is not text

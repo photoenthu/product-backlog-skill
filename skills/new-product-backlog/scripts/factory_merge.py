@@ -83,6 +83,7 @@ import factory_doors as doors
 import factory_git as fgit
 import factory_intake as intake
 import factory_noticed as noticed
+import factory_risk as risk
 import factory_notify as notify
 import factory_review as review
 import factory_windows as windows
@@ -263,11 +264,52 @@ def path_class(path, status, cfg) -> str | None:
 def gates(item, cfg) -> list:
     """The reasons the launcher may not merge `item`, in the order of
     core.PR_REASONS; empty when it may. Pure. A record or a value that
-    cannot be read fails its gate."""
-    obj = _obj(item)
-    built, triage = _rec(obj, "build"), _rec(obj, "triage")
-    verified, reviewed = _rec(obj, "verify"), _rec(obj, "reviewed")
+    cannot be read fails its gate. By the project's choice (merge.upTo):
+    the rules by kind and size, or the change's rated risk."""
+    return _gates_by_kind(item, cfg) if store.merge_level(cfg) == "kinds" \
+        else _gates_by_risk(item, cfg)
+
+
+def _checked(obj) -> list:
+    """The gates both ways share: `verify` and `review`, each passed on the
+    very commit the build record names."""
+    built, verified, reviewed = _rec(obj, "build"), _rec(obj, "verify"), _rec(obj, "reviewed")
     head = built.get("head") if _commit(built.get("head")) else None
+    found = []
+    if not (verified.get("passed") is True and head and verified.get("head") == head):
+        found.append("verify")
+    if not (reviewed.get("verdict") in ("pass", "escalate") and head
+            and reviewed.get("head") == head):
+        found.append("review")
+    return found
+
+
+def _gates_by_risk(item, cfg) -> list:
+    """The gates while merge.upTo is a level. What the rules by kind look at
+    (files, size, changed tests, who proposed the item, earlier questions) is
+    weighed in the rating, and a hard stop raises that to high
+    (factory_risk.raised). Left are what the operator said of the item, a
+    review that says a person must decide or that something is missing, and
+    the two passes."""
+    obj = _obj(item)
+    reviewed = _rec(obj, "reviewed")
+    found = []
+    if store.stage_mode(cfg, "merge") != "on":
+        found.append("mode")
+    if risk.chose_to_merge(item):
+        found.append("route")
+    if risk.over(item, cfg):
+        found.append("risk")
+    if reviewed.get("verdict") == "escalate" or reviewed.get("unfinished"):
+        found.append("escalated")
+    return found + _checked(obj)
+
+
+def _gates_by_kind(item, cfg) -> list:
+    """The gates while merge.upTo is "kinds": the kinds of file, the size, and
+    nothing flagged, asked or proposed by the factory itself."""
+    obj = _obj(item)
+    built, triage, reviewed = _rec(obj, "build"), _rec(obj, "triage"), _rec(obj, "reviewed")
     limits = cfg["merge"]
     found = []
     if store.stage_mode(cfg, "merge") != "on":
@@ -298,12 +340,7 @@ def gates(item, cfg) -> list:
     if not (_whole(lines) and _whole(files) and binary == 0 and not isinstance(binary, bool)
             and lines <= limits["maxLines"] and files <= limits["maxFiles"]):
         found.append("size")
-    if not (verified.get("passed") is True and head and verified.get("head") == head):
-        found.append("verify")
-    if not (reviewed.get("verdict") in ("pass", "escalate") and head
-            and reviewed.get("head") == head):
-        found.append("review")
-    return found
+    return found + _checked(obj)
 
 
 def would_merge(item, cfg) -> bool:
@@ -1330,6 +1367,7 @@ REASON_WORDS = {
     "mode": "merge mode is not on",
     "noticed": "the factory proposed this work itself, so you decide whether it goes in",
     "route": "its route is not hands-off",
+    "risk": "its risk is above the level the project merges by itself",
     "class": "it changes files the factory may not merge alone",
     "door": "it has a one-way door",
     "tests-changed": "it changes or removes existing tests",

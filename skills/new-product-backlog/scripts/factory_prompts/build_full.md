@@ -214,6 +214,7 @@ every step for the whole item.
 - You are on your own: nobody can be asked. Where a choice is open, make the choice the repository's
   conventions point to and record it in `choices`. When a wrong guess would waste the
   build, stop and answer `blocked` with the question instead.
+{settles}
 - Only committed work counts. Anything left uncommitted is lost. Of a build that returns
   `built` and passes code's checks, code keeps a copy of the spec and the plan beside the
   run's record.

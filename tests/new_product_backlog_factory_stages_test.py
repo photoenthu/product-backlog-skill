@@ -3339,6 +3339,51 @@ class FilledTest(unittest.TestCase):
         self.assertIn("two sections named 'p'", str(caught.exception))
 
 
+OFF_MARKS = (stages.NOTICED_MARK, stages.STEPS_MARK, stages.RISK_MARK, stages.SETTLES_MARK)
+
+
+class SwitchedTextsTest(unittest.TestCase):
+    """The texts of risk.md and settles.md, which two settings put in."""
+
+    def test_each_file_has_a_part_for_each_mark_of_its_prompts(self):
+        for file, mark, names in (("risk", stages.RISK_MARK, ["review"]),
+                                  ("settles", stages.SETTLES_MARK,
+                                   ["build", "build_full", "questions"])):
+            parts = stages._parts(file, mark)
+            self.assertEqual(sorted(parts), names)
+            marked = [p.stem for p in stages.PROMPTS_DIR.glob("*.md")
+                      if p.stem != file and mark in p.read_text(encoding="utf-8").split("\n")]
+            self.assertEqual(sorted(marked), names)
+            for name in names:
+                self.assertEqual(stages.prompt(name).split("\n").count(mark), len(parts[name]))
+
+    def test_the_two_builds_are_told_the_same(self):
+        parts = stages._parts("settles", stages.SETTLES_MARK)
+        self.assertEqual(parts["build"], parts["build_full"])
+
+    def test_switched_on_each_adds_its_parts_and_nothing_else(self):
+        for name, key, file in (("review", "risk", "risk"), ("build", "settles", "settles"),
+                                ("build_full", "settles", "settles")):
+            with self.subTest(prompt=name):
+                off = stages.filled(name, "notes").split("\n")
+                on = stages.filled(name, "notes", **{key: True}).split("\n")
+                mark = {"risk": stages.RISK_MARK, "settles": stages.SETTLES_MARK}[key]
+                added = [line for part in stages._parts(file, mark)[name] for line in part]
+                self.assertEqual(len(on), len(off) + len(added))
+                rest = list(on)
+                for line in added:
+                    rest.remove(line)
+                self.assertEqual(sorted(rest), sorted(off))
+        self.assertNotIn("nobody answers", stages.voiced("questions"))
+        self.assertIn("nobody answers", stages.voiced("questions", settles=True))
+
+    def test_the_rating_prompt_names_every_level_and_field(self):
+        text = stages.filled("review", "notes", risk=True)
+        for word in (*core.RISK_LEVELS, "level", "why", "cleared", "flags", "risk"):
+            self.assertIn(f"`{word}`", text)
+        self.assertIn(f"{core.RISK_WHY_MAX} characters", text)
+
+
 class InstructionTextsTest(unittest.TestCase):
     """The two real files, and the five prompts they fill."""
     PARTS = {"build": 2, "build_full": 2, "review": 5, "build_agents/implementer": 1,
@@ -3373,7 +3418,7 @@ class InstructionTextsTest(unittest.TestCase):
                     common.append([])
                 elif line == VOICE:
                     common[-1].extend(stages.prompt("voice").rstrip("\n").split("\n"))
-                elif line not in (stages.NOTICED_MARK, stages.STEPS_MARK):  # both are off here
+                elif line not in OFF_MARKS:         # each is off here
                     common[-1].append(line)
             parts = {mode: stages.instruction_parts(mode)[name]
                      for mode in store.INSTRUCTION_MODES}
@@ -3412,7 +3457,7 @@ class InstructionTextsTest(unittest.TestCase):
         others = [name for name in sorted(
             p.relative_to(stages.PROMPTS_DIR).as_posix()[:-len(".md")]
             for p in stages.PROMPTS_DIR.rglob("*.md"))
-            if name not in FILLED and name not in ("noticed", "your_steps")
+            if name not in FILLED and name not in ("noticed", "your_steps", "risk", "settles")
             and not name.startswith("instructions_")]
         for name in ("groom", "triage", "build_agents/explorer", "build_agents/architect"):
             self.assertIn(name, others)
@@ -3421,11 +3466,12 @@ class InstructionTextsTest(unittest.TestCase):
                 with self.subTest(prompt=name, mode=mode):
                     self.assertNotIn(MARK, stages.prompt(name))
                     left = [line for line in stages.voiced(name).split("\n")
-                            if line not in (stages.NOTICED_MARK, stages.STEPS_MARK)]
+                            if line not in OFF_MARKS]
                     self.assertEqual(stages.filled(name, mode), "\n".join(left))
                     if VOICE not in stages.prompt(name).split("\n"):
-                        self.assertEqual(stages.voiced(name), stages.prompt(name).replace(
-                            stages.STEPS_MARK + "\n", ""))
+                        self.assertEqual(stages.voiced(name), "\n".join(
+                            line for line in stages.prompt(name).split("\n")
+                            if line not in (stages.STEPS_MARK, stages.SETTLES_MARK)))
 
     def test_a_direct_and_a_full_build_are_told_the_same_about_an_edit(self):
         edit, notes = stages.instruction_parts("edit"), stages.instruction_parts("notes")

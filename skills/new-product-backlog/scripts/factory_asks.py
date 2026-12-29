@@ -21,9 +21,9 @@ records; this module only says it. It runs no git, opens no file and takes
 no lock, because the tab asks for every pull request on each refresh and
 the review's `next` runs inside the backlog's write lock. A row can arrive
 with a pull, so no function here raises on a row of any shape: what has the
-wrong shape is left out. It imports core, factory_store and factory_noticed
-(which imports the first two) only, so every other factory module may import
-it."""
+wrong shape is left out. It imports core, factory_store, and factory_noticed,
+factory_risk and factory_steps (which import the first two) only, so every
+other factory module may import it."""
 from __future__ import annotations
 
 import re
@@ -31,6 +31,7 @@ import shlex
 
 import core
 import factory_noticed
+import factory_risk
 import factory_steps
 import factory_store as store
 
@@ -150,7 +151,10 @@ def _door(built, triage, cfg):
 def _size(built, cfg):
     """The facts of the `size` concern, or None: in force exactly when
     factory_merge.gates says `size`. That function cannot be asked from
-    here, so its condition is written again; a test keeps the two equal."""
+    here, so its condition is written again; a test keeps the two equal. A
+    project that merges by risk has no limit of size."""
+    if factory_risk.asked(cfg):
+        return None
     files, lines, binary = built.get("files"), built.get("lines"), built.get("binary")
     max_files, max_lines = _limits(cfg)
     if (_whole(lines) and _whole(files) and _whole(binary) and binary == 0
@@ -198,18 +202,8 @@ def concerns(item, cfg, withheld=None) -> list:
     return [{"key": key, "facts": found[key]} for key in GIVEN if found.get(key) is not None]
 
 
-def undrawn(obj) -> bool:
-    """Whether a factory object's review found a new or rearranged screen
-    whose drawing the operator has not approved: the record says so
-    (reviewed.undrawn), or it says `screens` is `new` and the row has no
-    approved drawing (as factory_wireframe.approved reads one; a test keeps
-    the two equal). Read from the row, because one that arrives with a pull
-    can lack the record's own word: whatever decides a merge, or says why,
-    asks this (factory_merge.gates and its text, outcomes). Never raises."""
-    reviewed = _rec(obj, "reviewed")
-    return reviewed.get("undrawn") is True or (
-        reviewed.get("screens") == "new"
-        and not isinstance(_rec(obj, "wireframe").get("approved"), dict))
+undrawn = factory_risk.undrawn
+"""Whether the row holds a new screen nobody approved a drawing of."""
 
 
 def outcomes(obj) -> list:
@@ -606,6 +600,48 @@ def noticed_open(data, cfg):
     if store.noticed_on(cfg) and n >= store.noticed_limits(cfg)[1]:
         said += NOTICED["full, one" if n == 1 else "full"]
     return said
+
+
+RISK = {
+    "title": "It is rated {level} risk. You let the factory merge up to {limit}.",
+    "because": "It counts as high because {reasons}.",
+    "said": " The reviewer called it {level}: {why}",
+    "not-rated": "the review gave no rating",
+    "files": "it changes files you marked as hard to undo",
+    "flag": "it was flagged as possibly hard to undo",
+    "unseen": "the reviewer was not shown all of it",
+    "not-plain": "a line it adds to an instruction file may not be a plain fact",
+    "drawing": "a screen is not as you approved it",
+    "pushed": "the build tried to push its work by itself",
+}
+"""What is said of a change whose rating is above the project's limit: the
+point that stands first, with one phrase for each reason of
+factory_risk.RAISES."""
+RISK_SHOWN = 3                  # reasons named, then how many more
+
+
+def risk_point(item, cfg) -> dict:
+    """The point that says why a change waits because of its risk: its level,
+    the project's limit, why code calls it high, and what the review said.
+    Never raises."""
+    found = factory_risk.rated(item, cfg)
+    text = _stopped(found["why"]) if found["why"] else ""
+    if found["raised"]:
+        named = [RISK[key] for key in found["raised"][:RISK_SHOWN]]
+        rest = len(found["raised"]) - len(named)
+        if rest:
+            named.append(_count(rest, "more reason"))
+        reasons = ", ".join(named[:-1]) + " and " + named[-1] if len(named) > 1 else named[0]
+        lead = RISK["because"].format(reasons=reasons)
+        # The review's own word only where code raised it: it is then the news.
+        said = RISK["said"].format(level=found["said"], why=text) if text else ""
+        room = core.ASK_TEXT_MAX - len(lead)
+        text = lead + (_start(said, room) if room >= RISK_ROOM else "")
+    return {"about": "risk", "level": "look", "by": "code", "text": text,
+            "title": RISK["title"].format(level=found["level"], limit=store.merge_level(cfg))}
+
+
+RISK_ROOM = 60                  # fewer characters left than this: the review's word is left out
 
 
 def _own(item) -> list:
@@ -1159,7 +1195,8 @@ def pull_ask(item, cfg) -> dict:
     "changed", "changedBy", "look", "know", "after", "standing", "detail"},
     a point {"about", "title", "text", "by"}.
 
-    `look`: a ready-made point for each concern that came after the review,
+    `look`: the change's rating when that is why it waits (risk_point), a
+    ready-made point for each concern that came after the review,
     then the review's points that need a look (it said so, or code does:
     always_look), then a ready-made one for each such concern it wrote
     nothing about. `know`: the review's other points, then a ready-made one
@@ -1178,7 +1215,9 @@ def pull_ask(item, cfg) -> dict:
     force = {found["key"]: found["facts"] for found in concerns(item, cfg)}
     force.update((key, facts_for(key, item, cfg)) for key in outcomes(obj))
     said = kept(reviewed["ask"], list(force))[0] or {} if "ask" in reviewed else {}
-    look = [ready(key, facts_for(key, item, cfg), verb) for key in late(pr)]
+    why = pr.get("why") if isinstance(pr.get("why"), list) else []
+    look = [risk_point(item, cfg)] if "risk" in why else []
+    look += [ready(key, facts_for(key, item, cfg), verb) for key in late(pr)]
     know, covered = _own(item), set()
     for point in said.get("points", []):
         about = point["about"]
@@ -1190,7 +1229,6 @@ def pull_ask(item, cfg) -> dict:
             point = ready(key, facts, verb)
             (look if point["level"] == "look" else know).append(point)
     changed, by = _changed(built, said)
-    why = pr.get("why") if isinstance(pr.get("why"), list) else []
     # A pull request that is the operator's always says why.
     standing = next((STANDING[key] for key in SETTINGS if key in why), None)
     if "door" in why and "door" not in force:
@@ -2319,6 +2357,7 @@ of its own. The count stands in the line under it."""
 
 YOURS = {
     "route": "it was judged beforehand that you should decide",
+    "risk": "its risk was rated above what the settings let the factory merge",
     "class": "it changes a part of the project the settings leave to you",
     "door": "it was flagged as possibly hard to undo",
     "tests-changed": "it changes tests that already existed",

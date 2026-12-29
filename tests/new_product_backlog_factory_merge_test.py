@@ -465,9 +465,9 @@ class GatesTest(unittest.TestCase):
         self.assertIn("verify", self.gates(item(verify=verify_record(C3))))
         self.assertIn("review", self.gates(item(reviewed=reviewed_record(C3))))
         found = self.gates({"id": "BL-001", "factory": {"stage": "merge"}})
-        self.assertEqual(found, [r for r in core.PR_REASONS[:11]
-                                 if r not in ("mode", "noticed")])
-        self.assertEqual(merge.GATES, core.PR_REASONS[:11])
+        self.assertEqual(found, [r for r in core.PR_REASONS[:12]
+                                 if r not in ("mode", "noticed", "risk")])
+        self.assertEqual(merge.GATES, core.PR_REASONS[:12])
         self.assertEqual(merge.GATES[-1], "review")
 
     def test_would_merge_takes_the_mode_as_on(self):
@@ -4249,7 +4249,7 @@ class PullsTest(unittest.TestCase):
         self.assertIs(merge.pulls(self.data(it), config())[0]["wouldMerge"], False)
 
     def test_every_reason_is_carried_as_it_is_and_none_would_merge(self):
-        self.assertEqual(len(core.PR_REASONS), 21)
+        self.assertEqual(len(core.PR_REASONS), 22)
         for reason in core.PR_REASONS:
             with self.subTest(reason=reason):
                 it = self.row(pr=open_pr(who="operator", why=[reason]))

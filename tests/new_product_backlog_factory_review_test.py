@@ -2760,6 +2760,102 @@ class PlainLineTest(unittest.TestCase):
                 self.assertFalse(asks._plain(value, 100))
 
 
+class RiskReviewTest(Project):
+    """What a review is asked, and what is kept of its rating, in a project
+    that merges by risk (merge.upTo)."""
+    RATING = {"level": "medium", "why": "The list would come in another order."}
+    THINGS = ["The setting cannot be set."]
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["merge"]["upTo"] = "medium"
+        self.cfg["stages"]["merge"]["mode"] = "on"
+        self.make_branch(triage={"at": at(NOW), "run": "r", "route": "hands-off",
+                                 "door": {"name": "auth", "matched": "word login"}})
+        self.spec_ = self.prepare()
+
+    def answer(self, result, item=None):
+        return review.review_next(item or self.item(), result, self.ctx())
+
+    def test_the_run_is_asked_only_in_such_a_project(self):
+        self.assertIn("risk", self.spec_["jsonSchema"]["properties"])
+        self.assertIn("Rate the risk", self.spec_["prompt"])
+        given = review.review_input(self.item(), self.cfg, core.load(self.backlog), self.ctx())
+        self.assertEqual(given["flags"], [{"what": "flag", "why": "auth: word login"}])
+        self.cfg["merge"]["upTo"] = "kinds"
+        spec = self.spec()
+        self.assertEqual(spec["jsonSchema"], review.REVIEW_SCHEMA)
+        self.assertNotIn("Rate the risk", spec["prompt"])
+
+    def test_the_rating_is_kept_and_said_in_the_event(self):
+        got = self.answer(passed(risk=dict(self.RATING, cleared=True)))
+        record = got["factory"]["reviewed"]
+        self.assertEqual(record["risk"], dict(self.RATING, cleared=True))
+        self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+        said = got["events"][0][1]
+        self.assertEqual((said["risk"], said["rated"]), ("medium", "medium"))
+        self.assertNotIn("raised", said)
+        self.assertEqual(got["factory"]["pr"]["why"], [])
+        got = self.answer(passed(risk=self.RATING))
+        said = got["events"][0][1]
+        self.assertEqual((said["risk"], said["rated"], said["raised"]),
+                         ("high", "medium", ["flag"]))
+        self.assertEqual(got["factory"]["pr"]["why"], ["risk"])
+
+    def test_no_rating_costs_a_review(self):
+        for value in (None, "low", {}, {"level": "none"}, {"level": "low", "why": ["x"]}):
+            with self.subTest(value=value):
+                result = passed(risk=value)
+                self.assertEqual(review.review_validate(result, self.item(), self.ctx()), [])
+                got = self.answer(result)
+                self.assertNotIn("risk", got["factory"]["reviewed"])
+                self.assertEqual(got["events"][0][1]["raised"], ["not-rated", "flag"])
+
+    def test_a_rating_nobody_asked_for_is_not_kept(self):
+        self.cfg["merge"]["upTo"] = "kinds"
+        self.prepare()
+        got = self.answer(passed(risk=self.RATING))
+        self.assertNotIn("risk", got["factory"]["reviewed"])
+        self.assertNotIn("raised", got["events"][0][1])
+
+    def unfinished(self, **rework):
+        item = self.item()
+        if rework:
+            item["factory"]["rework"] = dict({"from": "review", "at": at(NOW)}, **rework)
+        return self.answer({"verdict": "escalate", "reason": "It is half done.",
+                            "unfinished": self.THINGS, "risk": self.RATING}, item=item)
+
+    def test_unfinished_work_is_finished_first_only_at_high_and_once(self):
+        self.assertEqual(self.unfinished()["stage"], "merge")       # medium
+        self.cfg["merge"]["upTo"] = "high"
+        got = self.unfinished()
+        self.assertEqual(got["stage"], "build")
+        rework = got["factory"]["rework"]
+        self.assertEqual((rework["count"], rework["from"]), (1, "review"))
+        self.assertEqual(rework["evidence"],
+                         review.UNFINISHED_PREFIX + "unfinished The setting cannot be set.")
+        self.assertEqual([e[0] for e in got["events"]], ["reviewed", "sent-back-to-build"])
+        self.assertEqual(got["factory"]["reviewed"]["verdict"], "escalate")
+        # Once: the second time it is the operator's, with a pull request.
+        self.cfg["stages"]["build"]["maxRework"] = 3
+        again = self.unfinished(count=1, evidence=rework["evidence"])
+        self.assertEqual((again["stage"], again["factory"]["pr"]["why"]),
+                         ("merge", ["escalated"]))
+        # After another return there is one more try, but never past the limit.
+        self.assertEqual(self.unfinished(count=1, evidence="tests failed")["stage"], "build")
+        last = self.unfinished(count=3, evidence="tests failed")
+        self.assertEqual(last["stage"], "merge")
+        self.assertNotIn("park", last)
+
+    def test_an_escalation_with_nothing_unfinished_is_the_operators_at_high(self):
+        self.cfg["merge"]["upTo"] = "high"
+        got = self.answer({"verdict": "escalate", "reason": "The item looks wrong.",
+                           "risk": self.RATING})
+        self.assertEqual((got["stage"], got["factory"]["pr"]["why"]), ("merge", ["escalated"]))
+        self.cfg["stages"]["merge"]["mode"] = "report"
+        self.assertEqual(self.unfinished()["stage"], "merge")
+
+
 class NextTest(Project):
     def setUp(self):
         super().setUp()

@@ -75,7 +75,7 @@ class VocabularyTest(unittest.TestCase):
         self.assertEqual(set(core.PR_REASONS),
                          set(asks.LATE) | set(asks.SETTINGS)
                          | {"door", "tests-changed", "size", "tried-to-push", "escalated",
-                            "noticed"})
+                            "noticed", "risk"})
         self.assertEqual((asks.CHECKS_SHOWN, asks.CHECK_SHOWN),
                          (merge.FAILED_SHOWN, merge.FAILED_NAME_SHOWN))
 
@@ -83,7 +83,7 @@ class VocabularyTest(unittest.TestCase):
         text = (SCRIPTS / "factory_asks.py").read_text(encoding="utf-8")
         found = re.findall(r"^\s*(?:import|from) (\w+)", text, re.M)
         self.assertEqual(set(found), {"__future__", "re", "shlex", "core", "factory_store",
-                                      "factory_noticed", "factory_steps"})
+                                      "factory_noticed", "factory_risk", "factory_steps"})
 
 
 class ConcernsTest(unittest.TestCase):

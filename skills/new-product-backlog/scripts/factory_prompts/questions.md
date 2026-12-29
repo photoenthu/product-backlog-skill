@@ -65,6 +65,7 @@ Each question is exactly one of three kinds:
 A precedent is cited only when it is the same question in substance, not merely about the
 same subject. When in doubt, the question is `open` or an `assumption`, not `answered`.
 
+{settles}
 ## Writing the texts
 
 The operator reads your questions before anything is built, and answers them. This is how
