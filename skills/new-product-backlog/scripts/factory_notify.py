@@ -970,8 +970,9 @@ def digest_text(project, like: dict, found, detail) -> str:
     instruction file", and nothing when there is none). Then each item the
     factory added to the backlog because a build or a review noticed it, and
     each of those a groom dropped again (in minimal the two counts, when there
-    are any), and each item found to be all the operator's. Then what was
-    assumed or defaulted in place of asking.
+    are any), each item the factory split, combined or dropped where it settles
+    its own questions (_ruled), and each found to be all the operator's. Then
+    what was assumed, defaulted or settled by the factory in place of asking.
     `found` are the events of the last 24 hours. Cut to DIGEST_MAX,
     ending MORE when cut. Minimal: counts and fixed sentences only; an open
     pull request with a failed check (_check_failed, the alert's own test)
@@ -1011,6 +1012,10 @@ def digest_text(project, like: dict, found, detail) -> str:
                   if e.get("type") == "questions-screened" and _whole(e.get("assumed")))
     defaulted = [e for e in found if e.get("type") == "decision-settled"
                  and e.get("by") in ("default", "precedent")]
+    own = [e for e in found if e.get("type") == "decision-settled" and e.get("by") == "factory"]
+    ruled = [(e, said_) for e in found for said_ in [_ruled(e)] if said_]
+    rated = {e.get("item"): e["risk"] for e in found if e.get("type") == "pr-merged"
+             and e.get("by") == "factory" and e.get("risk") in core.RISK_LEVELS}
     pulls = yours(like)
     to = {kind: [p for p, k in pulls if k == kind] for kind in ("merge", "push", "look")}
     failed_check = [p for p in to["merge"] if _check_failed(p, "merge")]
@@ -1038,11 +1043,13 @@ def digest_text(project, like: dict, found, detail) -> str:
             + (f"{_plural(len(added), 'item')} added to the backlog by the factory, "
                if added else "")
             + (f"{len(gone)} it had added dropped again, " if gone else "")
-            + (f"{_plural(len(theirs), 'item')} found to be yours to do, " if theirs else "") +
+            + (f"{_plural(len(theirs), 'item')} found to be yours to do, " if theirs else "")
+            + (f"{_plural(len(ruled), 'item')} split, combined or dropped by the factory, "
+               if ruled else "") +
             f"{len(back)} sent back to build, {_plural(len(closed), 'pull request')} closed, "
             f"{len(left)} left with a pull request or branch.",
             f"In place of asking: {assumed} assumed, {len(defaulted)} settled by default or "
-            "precedent."])
+            "precedent" + (f", {len(own)} settled by the factory" if own else "") + "."])
 
     def named(entry) -> str:
         return f"{_id(entry.get('id'))} {plain(entry.get('name'), NAME_MAX)}".rstrip()
@@ -1080,6 +1087,8 @@ def digest_text(project, like: dict, found, detail) -> str:
               for e in advanced]
     for item_id, by in shipped.items():
         who = {"factory": ", merged by the factory", "operator": ", merged by you"}.get(by, "")
+        if by == "factory" and item_id in rated:
+            who += f" ({rated[item_id]} risk)"
         lines.append(f"- {_id(item_id)}: shipped{who}.")
         if item_id in changed:
             lines.append(f"- {_id(item_id)} changed {instructed[item_id]}.")
@@ -1090,6 +1099,7 @@ def digest_text(project, like: dict, found, detail) -> str:
         why = f"It repeats {_id(e.get('duplicateOf'))}." if e.get("verdict") == "merge" \
             else "It was not worth doing."
         lines.append(f"- {_id(e.get('item'))} dropped: {plain(e.get('name'), NAME_MAX)}. {why}")
+    lines += [f"- {_id(e.get('item'))}: {said_}." for e, said_ in ruled]
     lines += [f"- {asks.STEPS['yours'].format(item=named(dict(e, id=e.get('item'))))}"
               for e in theirs]
     for e in back:
@@ -1105,11 +1115,27 @@ def digest_text(project, like: dict, found, detail) -> str:
         lines.append(f"- {_id(e.get('item'))}: {what} was closed; it stays parked.")
     lines += [f"- {_id(e.get('item'))}: {plain(_left(e), LEFT_MAX)}" for e in left]
     lines += ["In place of asking:",
-              f"- Assumed: {assumed}. Settled by default or precedent: {len(defaulted)}."]
+              f"- Assumed: {assumed}. Settled by default or precedent: {len(defaulted)}."
+              + (f" Settled by the factory: {len(own)}." if own else "")]
     for e in defaulted:
         who = decisions.who({"by": e.get("by"), "precedent": e.get("precedent")})
         lines.append(f"- {_id(e.get('item'))} {_id(e.get('decision'))}: {plain(who, 60)}.")
     return _cut_lines(lines, DIGEST_MAX)
+
+
+def _ruled(e) -> str | None:
+    """What the factory did with an item in place of asking (a card it
+    accepted itself, factory_settle): split it, combined it with another or
+    dropped it. None for any other event."""
+    if e.get("type") != "review-settled" or e.get("by") != "factory" \
+            or e.get("action") != "accept":
+        return None
+    split = e.get("split")
+    if isinstance(split, list) and split:
+        return "split by the factory into " + ", ".join(_id(i) for i in split[:asks.PARTS_MAX])
+    if e.get("mergedInto"):
+        return f"combined with {_id(e['mergedInto'])} by the factory"
+    return "dropped by the factory" if e.get("groomVerdict") == "retire" else None
 
 
 def _cut_lines(lines: list, limit: int) -> str:

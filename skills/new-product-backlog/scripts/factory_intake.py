@@ -861,6 +861,7 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
         placed = stages.place_after_groom(dict(after, factory=fresh), cfg, now)
     else:
         chosen = route or proposed
+        by_kind = store.merge_level(cfg) == "kinds"
         # A door in any of three places is a match: the triage record, the
         # row as it was before the accept (with the groom's waiting text),
         # and the row as the accept leaves it. Accepting a rewrite that drops
@@ -868,12 +869,14 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
         door = (triage_stage._recorded_door(obj) or triage_stage.item_door(item, cfg)
                 or triage_stage.item_door(dict(after, factory=fresh), cfg))
         if door and chosen == "hands-off":
-            if route is not None:
+            # Where changes are merged by their risk, "by its risk" can be
+            # asked for a flagged item too: the flag counts in the rating.
+            if route is not None and by_kind:
                 raise core.BacklogError(
                     f"{item_id} matched the one-way door {door['name']} ({door['matched']}): it "
                     "is never routed hands-off; choose operator-merges or needs-decisions")
             chosen = "operator-merges"
-        if chosen == "hands-off" and noticed.proposed(item) and store.merge_level(cfg) == "kinds":
+        if chosen == "hands-off" and noticed.proposed(item) and by_kind:
             # The merge gates hold such an item whatever its route says; where
             # changes are merged by their risk they do not.
             if route is not None:
@@ -885,7 +888,7 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
             # The route was scored on the item as groomed, and that text was
             # not applied: a person merges what is built from the rest.
             chosen = "operator-merges"
-            result["lowered"] = route == "hands-off"    # the operator asked for it: say so
+            result["lowered"] = route == "hands-off" and by_kind   # asked for by them: say so
         # Whether the route is the operator's own word, or the proposed one
         # taken as it was: where the factory merges by risk only the first
         # keeps the merge with them (factory_risk.chose_to_merge).

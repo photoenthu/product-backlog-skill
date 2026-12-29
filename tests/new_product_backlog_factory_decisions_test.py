@@ -2415,7 +2415,7 @@ class StatusTest(Disk):
         self.answer(a, "Q1", option="a", precedent=False)
         status = factory.status(self.path, NOW + timedelta(days=3))
         self.assertEqual(status["decisions"], {
-            "mode": "report", "open": 1, "overdue": 0,
+            "mode": "report", "settledBy": "operator", "open": 1, "overdue": 0,
             "shares": {"recommended": {"agreed": 1, "total": 1},
                        "precedent": {"agreed": 0, "total": 0}}})
         self.assertEqual([p["id"] for p in status["precedents"]], ["D-002", "D-001"])

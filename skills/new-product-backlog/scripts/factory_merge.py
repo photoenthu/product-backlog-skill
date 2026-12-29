@@ -1880,6 +1880,7 @@ class _Step:
         self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
         self._tip = _UNREAD             # the base branch's tip on the remote (base_tip)
         self.runs = _UNREAD             # what pushes to the base started (deploy_fine)
+        self.runs_kept = False          # that was noted in the state (settle_deploy)
         self.asked = False              # a merge was asked of GitHub in this step
 
     def repo(self) -> str:
@@ -1926,6 +1927,15 @@ class _Step:
             self.reached = True
         return self.runs is not None and deploy.judge(
             self.runs, deploy.record(self.state), self.cfg, self.now)["state"] == "fine"
+
+    def settle_deploy(self) -> None:
+        """Keep what the runs read in this step mean, once: before the next
+        merge takes the place of the one that is watched, else at the step's
+        end, when a merge seen in it is known by its commit."""
+        if isinstance(self.runs, list) and not self.runs_kept:
+            self.runs_kept = True
+            self.out["events"].extend(
+                deploy.after(self.state, self.runs, self.cfg, self.repo(), self.now))
 
     def _may_merge(self) -> bool:
         """In a project that merges by risk, one merge in a step and none
@@ -2144,6 +2154,7 @@ class _Step:
             return
         self.asked = True
         if deploy.asked(self.cfg):      # before the call: it may merge and get no answer
+            self.settle_deploy()
             deploy.merged(self.state, item_id, number, self.now)
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
@@ -2489,8 +2500,7 @@ def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
         failure = e.reason
     except fgit.GitError as e:          # TRANSPORT and Unreachable reach here (_Step.item)
         failure = e.text
-    if isinstance(step.runs, list):
-        out["events"].extend(deploy.after(state, step.runs, cfg, step.repo(), now))
+    step.settle_deploy()
     if step.shipped and (stopped or failure is not None) and not state.get("mainBehind"):
         why = "the factory was stopped" if stopped else failure
         _behind(state, None, fgit.clean(f"{NOT_SYNCED} after a merge: {why}"), now, out)

@@ -2493,6 +2493,19 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual(self.line("instructions")["detail"], self.EDIT_BUILT_IN)
         self.assertIn("build off, instructions edit, merge off", self.line("stages")["detail"])
 
+    def test_the_stages_line_says_up_to_which_risk_it_merges_and_who_settles(self):
+        cfg = store.load_config(self.path)
+        cfg["merge"]["upTo"] = "medium"
+        cfg["decisions"]["settledBy"] = "factory"
+        cfg["stages"]["questions"]["mode"] = "report"
+        store.save_config(self.path, cfg)
+        detail = self.line("stages")["detail"]
+        self.assertIn(", up to medium", detail)
+        self.assertNotIn("settled by", detail)          # a step the operator asked to look at
+        cfg["stages"]["questions"]["mode"] = "on"
+        store.save_config(self.path, cfg)
+        self.assertIn("questions on, settled by the factory, ", self.line("stages")["detail"])
+
     def test_a_config_door_of_that_name_is_said_to_be_used_as_written(self):
         own = {"name": "agent-settings", "words": ["claude.md"], "paths": ["CLAUDE.md"]}
         self.instructions("edit", doors=[own])

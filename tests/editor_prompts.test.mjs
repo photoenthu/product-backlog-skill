@@ -990,6 +990,26 @@ const lowered = fxReviewCard(reviewEntry({ triage: Object.assign({}, reviewEntry
   { route: "hands-off" }) }));
 assert.equal(lowered.route.selected, "operator-merges");
 assert.equal(lowered.route.options.indexOf("hands-off"), -1);
+// Where changes are merged by their risk: no choice is taken away, "You merge it" is only
+// ever chosen by the operator, and what was suggested is what nothing is sent for.
+const RISK_WORD = "By its risk, once it is built";
+for (const [proposed, selected] of [["hands-off", "hands-off"], ["operator-merges", "hands-off"],
+                                    ["needs-decisions", "needs-decisions"], ["later", ""]]) {
+  const c = fxReviewCard(reviewEntry({ mergeBy: "risk", triage: Object.assign({}, reviewEntry({}).triage,
+    { route: proposed }) }));
+  assert.equal(c.route.selected, selected, proposed);
+  assert.equal(c.route.proposed, selected, proposed);
+  assert.deepEqual(c.route.options, ["hands-off", "operator-merges", "needs-decisions"]);
+  assert.deepEqual(c.route.words, Object.assign({}, WORDS, { "hands-off": RISK_WORD }));
+}
+// The card sends a route only for a choice that was changed: the element compares with `selected`.
+assert.match(html, /if \(sel\.value !== card\.route\.selected\) body\.route = sel\.value;/);
+for (const [mergeBy, route, words] of [["risk", "operator-merges", RISK_WORD], ["risk", "hands-off", RISK_WORD],
+    ["you", "operator-merges", "You merge it"], ["risk", "needs-decisions", "Ask me questions first"],
+    ["risk", undefined, "not chosen yet"]]) {
+  assert.equal(fxReadyRows({ build: [{ id: "BL-1", name: "x", mergeBy: mergeBy,
+    triage: { route: route } }] })[0].route, words);
+}
 // Nothing pending: no "without the groom changes" box.
 const applied = fxReviewCard(reviewEntry({ groom: Object.assign({}, reviewEntry({}).groom,
   { applied: true, pending: {} }) }));
@@ -1616,6 +1636,10 @@ assert.deepEqual(c24.settled.map((s) => [s.id, s.answerText, s.byText, s.canChan
   ["Q1", "SQLite. One file.", "precedent D-001", true],
   ["Q2", "Three times. Then give up.", "the default at its deadline", true],
   ["Q3", "zz", "you (Telegram)", true]]);                   // an option that is gone: its key
+const bySelf = JSON.parse(JSON.stringify(askedBoard));
+bySelf.build.forEach((it) => (it.decisions || []).forEach((d) => { if (d.id === "Q2") d.answer.by = "factory"; }));
+assert.ok(cardsOf(bySelf, DNOW, "on").some((c) => c.settled.some(
+  (s) => s.byText === "the factory, with the answer it recommended")));
 
 // A line that changes with the time is dxDeadlineText's, in either mode, running or not.
 for (const mode of ["on", "report"]) {

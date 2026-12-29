@@ -155,8 +155,9 @@ GROUPS = [
              off="Items wait here and go no further.",
              report="Every suggested change to an item waits for you.",
              on="Adds the missing detail, and marks an item as shipped when it finds the work already "
-                "done. Renaming, closing as not needed, splitting and combining wait for you, except "
-                "that it may drop an item it added itself."),
+                "done. Renaming, closing as not needed, splitting and combining wait for you, unless "
+                "the factory settles its own questions. An item it added itself it may always "
+                "drop."),
          "settings": [
              _setting("stages.groom.yourSteps", "List the steps only I can do",
                       "For example, creating an account or a key. An item is not built until the "
@@ -181,11 +182,18 @@ GROUPS = [
              off="Items with open choices wait. Nothing is asked.",
              report="You settle every question, and press Continue for each item.",
              on="Easy-to-undo questions take the recommended answer if you do not reply in time. "
-                "Hard-to-undo ones always wait for you."),
+                "Hard-to-undo ones wait for you, unless the factory settles its own questions, "
+                "below."),
          "settings": [
+             _setting("decisions.settledBy", "Who settles questions",
+                      "\u201cThe factory\u201d takes its own recommended answer at once, also where "
+                      "that is hard to undo later. It then also splits, combines, rewrites and "
+                      "drops items without asking. Only for a step that is \u201cOn its own\u201d.",
+                      "switch", options=[["operator", "I do"], ["factory", "The factory"]]),
              _number("decisions.deadlineHours", "Time you have to answer",
                      "After this, a question that is easy to undo takes its recommended answer. "
-                     "Used only when this step is \u201cOn its own\u201d.", 1, 720, "hours"),
+                     "Used only when this step is \u201cOn its own\u201d and you settle the questions.",
+                     1, 720, "hours"),
              *_run("questions", "Finding the questions"),
              *_run("screen", "Choosing which ones to ask you")], "fold": RUN_FOLD},
         {"id": "wireframe", "name": "Draw new screens",
@@ -255,8 +263,8 @@ GROUPS = [
                       "internet. Covers the set-up commands too. Leave this on unless a test "
                       "cannot run inside it.", "switch", options=ON_OFF),
              _setting("stages.verify.testPaths", "Where your tests are",
-                      "File patterns. A pull request that changes an existing test always comes to "
-                      "you.", "lines", add="Add a place", placeholder="tests/**", more=True),
+                      "File patterns. Where changes are merged by kind and size, one that changes "
+                      "an existing test always comes to you.", "lines", add="Add a place", placeholder="tests/**", more=True),
              _setting("stages.verify.hide", "Files the commands must not read",
                       "Passwords and keys are already hidden. Add anything else that is private.",
                       "lines", add="Add a file or folder", placeholder="~/private", more=True),
@@ -278,19 +286,43 @@ GROUPS = [
              off="You merge every pull request.",
              report="You merge every pull request. The factory only notes in its own record "
                     "whether it would have merged it.",
-             on="Merges small, safe changes by itself, by the rules below. The rest come to you."),
+             on="Merges by itself what the settings below allow. The rest comes to you."),
          "settings": [
+             _setting("merge.upTo", "Merge by itself up to",
+                      "The review rates each finished change by what happens if it is wrong. A "
+                      "change to a file on your list of things that are hard to undo always counts "
+                      "as high.", "choice", options=[
+                          ["kinds", "Only the kinds and sizes below",
+                           "Small changes of the kinds you tick. Everything else comes to you."],
+                          ["low", "Low risk",
+                           "Changes that are easy to undo and do little harm if they are wrong, "
+                           "such as wording, tests and internal fixes."],
+                          ["medium", "Medium risk",
+                           "Also changes that people who use the product will notice, when undoing "
+                           "one brings everything back as it was."],
+                          ["high", "High risk",
+                           "Also changes that cannot be fully undone, or that touch login, stored "
+                           "data or money. For a project where nothing can go badly wrong, such as "
+                           "a small game."]]),
+             _number("merge.deployWaitMinutes", "Wait for a release to finish",
+                     "After a merge, nothing more is merged until what it started on GitHub has "
+                     "ended well. If that takes longer than this, you are told. Not used with "
+                     "\u201cOnly the kinds and sizes below\u201d.", 5, 1440, "minutes"),
              _setting("merge.auto", "Kinds of change it may merge",
-                      "Everything else comes to you. Each kind is a set of file patterns, listed "
-                      "below.", "picks", **{"from": ["merge", "classes"],
+                      "Used only with \u201cOnly the kinds and sizes below\u201d. Each kind is a set "
+                      "of file patterns, listed below.", "picks", **{"from": ["merge", "classes"],
                                              "first": [["tests", "New tests"]]}),
              _setting("merge.classes", "What counts as each kind",
                       "A change belongs to a kind when its files match these patterns. New test "
-                      "files are recognised for you.", "kinds", wide=True),
-             _number("merge.maxLines", "Largest change it may merge", "Bigger changes come to you.",
+                      "files are recognised for you. Used only with \u201cOnly the kinds and sizes "
+                      "below\u201d.", "kinds", wide=True),
+             _number("merge.maxLines", "Largest change it may merge",
+                     "Bigger changes come to you. Used only with \u201cOnly the kinds and sizes "
+                     "below\u201d.",
                      1, 100000, "lines"),
              _number("merge.maxFiles", "Most files in one change",
-                     "Changes that touch more files come to you.", 1, 1000, "files"),
+                     "Changes that touch more files come to you. Used only with \u201cOnly the "
+                     "kinds and sizes below\u201d.", 1, 1000, "files"),
              _number("merge.checksWaitMinutes", "Wait for GitHub checks",
                      "If they have not finished by then, the pull request comes to you.",
                      0, 1440, "minutes"),
@@ -366,7 +398,8 @@ GROUPS = [
                       "stopped items and pull requests is in the next daily summary.",
                       "windows", wide=True, empty="None. Messages are sent at any time.")]},
         {"id": "care", "name": "Changes that need your eye",
-         "sum": "An item that touches one of these is never merged without you.",
+         "sum": "A change that touches one of these comes to you, unless you let the factory merge "
+                "high risk by itself.",
          "settings": [
              _setting("oneWayDoors", "Subjects to watch for",
                       "An item is flagged when its text uses one of the words, or its change "
@@ -414,6 +447,22 @@ GROUPS = [
                      2, 240, "months")], "fold": RARE_FOLD},
     ]},
 ]
+
+# The button that fills in a project the factory runs alone: the words, and
+# what it puts into the form. It saves nothing, and it leaves the factory's own
+# switch as it is: starting it is a choice of its own.
+HANDS_FREE = {
+    "label": "Make this project hands-free",
+    "help": "For a project where nothing can go badly wrong. The factory then answers its own "
+            "questions and merges every change that passes its tests and its review.",
+    "said": "Filled in below. Nothing counts until you press Save changes.",
+    "done": "Hands-free: the factory answers its own questions and merges by itself.",
+    "changes": [*({"path": topic["mode"]["path"], "to": "on"} for topic in GROUPS[0]["topics"]
+                  if "mode" in topic and topic["id"] != "wireframe"),
+                {"path": ["stages", "wireframe", "mode"], "to": "off"},
+                {"path": ["merge", "upTo"], "to": "high"},
+                {"path": ["decisions", "settledBy"], "to": "factory"}],
+}
 
 # What the built-in list of factory_doors watches for, by its names in the file.
 SUBJECTS = {
@@ -531,6 +580,7 @@ def shown(backlog_path) -> dict:
         "file": file, "problem": None, "config": cfg,
         "defaults": copy.deepcopy(store.DEFAULT_CONFIG),
         "groups": groups, "master": copy.deepcopy(MASTER),
+        "handsFree": copy.deepcopy(HANDS_FREE),
         "subjects": [{"title": SUBJECTS.get(d["name"], d["name"]), **d} for d in built_in],
         "zones": list(_zones()),
         "install": f"{_script()} factory launchd {where} install",

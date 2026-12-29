@@ -619,6 +619,44 @@ class DigestTextTest(unittest.TestCase):
             "- BL-021 Q2: the default at the deadline.",
             "- BL-021 Q3: precedent D-004."]))
 
+    def test_what_the_factory_did_in_place_of_asking(self):
+        found = [
+            an_event("pr-merged", item="BL-030", number=3, by="factory", risk="medium"),
+            an_event("pr-merged", item="BL-031", number=4, by="operator"),
+            an_event("pr-merged", item="BL-032", number=5, by="factory", risk="odd"),
+            an_event("decision-settled", item="BL-030", decision="Q1", by="factory"),
+            an_event("decision-settled", item="BL-030", decision="Q2", by="factory"),
+            an_event("review-settled", item="BL-040", action="accept", by="factory",
+                     groomVerdict="split", split=["BL-041", "BL-042"]),
+            an_event("review-settled", item="BL-043", action="accept", by="factory",
+                     groomVerdict="merge", mergedInto="BL-007"),
+            an_event("review-settled", item="BL-044", action="accept", by="factory",
+                     groomVerdict="retire"),
+            # Not said: an ordinary accept, a second look, and what the operator did.
+            an_event("review-settled", item="BL-045", action="accept", by="factory",
+                     groomVerdict="revise"),
+            an_event("review-settled", item="BL-046", action="send-back", by="factory",
+                     groomVerdict="retire"),
+            an_event("review-settled", item="BL-047", action="accept", by="operator",
+                     groomVerdict="retire")]
+        text = notify.digest_text("proj", board_like([]), found, "full")
+        self.assertEqual(text, "\n".join([
+            "proj: daily digest.", "Needs you:", "- Nothing.",
+            "Done in the last 24 hours:", "- Runs: 0.",
+            "- BL-030: shipped, merged by the factory (medium risk).",
+            "- BL-031: shipped, merged by you.",
+            "- BL-032: shipped, merged by the factory.",
+            "- BL-040: split by the factory into BL-041, BL-042.",
+            "- BL-043: combined with BL-007 by the factory.",
+            "- BL-044: dropped by the factory.",
+            "In place of asking:",
+            "- Assumed: 0. Settled by default or precedent: 0. Settled by the factory: 2."]))
+        minimal = notify.digest_text("proj", board_like([]), found, "minimal")
+        self.assertIn("3 items split, combined or dropped by the factory, ", minimal)
+        self.assertTrue(minimal.endswith("0 settled by default or precedent, 2 settled by the "
+                                         "factory."), minimal)
+        self.assertNotIn("BL-0", minimal)
+
     def test_an_unscreened_item_is_not_waiting_for_continue(self):
         # Put at decide by hand before any screen: Continue refuses it, so
         # the digest does not ask for it.

@@ -770,9 +770,13 @@ def _stage_checks(add, path, cfg, binary) -> None:
     # in the mode notes the line reads as it always did.
     edit = store.instruction_mode(cfg) == "edit"
     # "note" is this line's own word for a remark, so the weekly note has two.
+    more = {"build": ", instructions edit" if edit else ""}
+    if store.merge_level(cfg) != "kinds":
+        more["merge"] = f", up to {store.merge_level(cfg)}"
+    if store.factory_settles(cfg, "questions"):
+        more["questions"] = ", settled by the factory"
     detail = ", ".join(f"{'weekly note' if name == 'note' else name} {stages[name]['mode']}"
-                       + (", instructions edit" if edit and name == "build" else "")
-                       for name in named)
+                       + more.get(name, "") for name in named)
     notes = _waiting_notes(stages)
     add("stages", True, detail + "".join("; note: " + note for note in notes))
     mode = stages["prioritize"]["mode"]

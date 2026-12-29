@@ -134,6 +134,8 @@ class TopicsTest(unittest.TestCase):
                     self.assertEqual(store.validate_config(cfg), [], (path, value))
         by_key = {settings.key(s): s for _t, s in settings.every()}
         for key, known in (("stages.groom.model", store.MODEL_ALIASES),
+                           ("merge.upTo", ("kinds",) + tuple(core.RISK_LEVELS)),
+                           ("decisions.settledBy", store.SETTLERS),
                            ("merge.method", store.MERGE_METHODS), ("git.sync", store.SYNC_MODES),
                            ("stages.groom.mode", store.MODES),
                            ("stages.wireframe.mode", store.DRAWING_MODES),
@@ -166,6 +168,8 @@ class WordsTest(unittest.TestCase):
             yield name, title, False
         for key, text in settings.PLAIN.items():
             yield key, text, True
+        for part in ("label", "help", "said", "done"):
+            yield "hands-free", settings.HANDS_FREE[part], part != "label"
 
     def test_none_uses_a_word_of_the_factorys_own(self):
         for where, text, _sentence in self.texts():
@@ -277,6 +281,35 @@ class ShownTest(Case):
     def test_the_words_sent_are_a_copy(self):
         settings.shown(self.path)["groups"][0]["topics"][0]["name"] = "changed"
         self.assertNotEqual(settings.shown(self.path)["groups"][0]["topics"][0]["name"], "changed")
+
+
+class HandsFreeTest(Case):
+    def wanted(self):
+        return {tuple(c["path"]): c["to"] for c in settings.shown(self.path)["handsFree"]["changes"]}
+
+    def test_it_fills_in_every_step_and_leaves_the_factorys_switch_alone(self):
+        wanted = self.wanted()
+        self.assertNotIn(("enabled",), wanted)
+        self.assertEqual(wanted.pop(("merge", "upTo")), "high")
+        self.assertEqual(wanted.pop(("decisions", "settledBy")), "factory")
+        self.assertEqual(wanted.pop(("stages", "wireframe", "mode")), "off")
+        modes = {name for name, stage in store.DEFAULT_CONFIG["stages"].items() if "mode" in stage}
+        self.assertEqual(wanted, {("stages", name, "mode"): "on"
+                                  for name in modes - {"wireframe", "note"}})
+
+    def test_what_it_fills_in_is_a_project_that_asks_nothing(self):
+        cfg = self.cfg()
+        cfg["stages"]["verify"]["commands"] = [{"name": "a", "run": "true", "timeoutSeconds": 60}]
+        for path, to in self.wanted().items():
+            put(cfg, path, to)
+        self.assertEqual(store.validate_config(cfg), [])
+        self.assertTrue(store.factory_settles(cfg, "groom") and store.factory_settles(cfg, "questions"))
+        self.assertEqual(store.merge_level(cfg), "high")
+
+    def test_every_change_is_a_setting_with_that_choice(self):
+        by_path = {tuple(s["path"]): s for _t, s in settings.every()}
+        for path, to in self.wanted().items():
+            self.assertIn(to, [o[0] for o in by_path[path]["options"]], path)
 
 
 class ApplyTest(Case):

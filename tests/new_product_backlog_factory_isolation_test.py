@@ -28,6 +28,10 @@ note of their send-back reaches every later build and review. The last walk
 is the weekly note's: runs fail twice in two ways, a Monday comes and one run
 writes a note, one suggestion is added in the tab and selected the next day,
 the other is turned down on the command line, and the second Monday is quiet.
+Two walks merge by risk, with a stand-in for GitHub that really merges into the
+bare remote: a hands-free project ships a change rated high and asks nothing,
+and at medium a second change is put on the new main and waits for the first
+one's release.
 
 A fake runner answers every run; no real run is ever started, gh is a fake
 (BACKLOG_FACTORY_GH_BINARY), the remote is a local bare repository whose
@@ -35,6 +39,7 @@ GitHub name is given by patching factory_git.remote_slug, Telegram is a
 local fake, and the machine folder, the work and temporary roots and HOME
 are temporary."""
 import copy
+import functools
 import http.client
 import io
 import json
@@ -78,6 +83,7 @@ import factory_questions as questions  # noqa: E402
 import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_steps  # noqa: E402
+import factory_settings  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
@@ -85,7 +91,7 @@ import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 import server  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import gh_calls, planned_gh, requires_sandbox, temporary_work_dir  # noqa: E402
+from support import fake_gh, gh_calls, planned_gh, requires_sandbox, temporary_work_dir  # noqa: E402
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")
@@ -141,9 +147,10 @@ RESULTS = {id(stages.GROOM_SCHEMA): GROOM, id(questions.QUESTIONS_SCHEMA): QUEST
 
 def is_review(schema) -> bool:
     """Whether a run with this result schema is a review's. Its schema is a
-    new object while a run is asked what it noticed."""
-    return isinstance(schema, dict) and dict(review.REVIEW_SCHEMA["properties"], noticed=0) == dict(
-        schema.get("properties", {}), noticed=0)
+    new object while a run is asked what it noticed, or to rate the risk."""
+    return isinstance(schema, dict) and dict(
+        review.REVIEW_SCHEMA["properties"], noticed=0, risk=0) == dict(
+        schema.get("properties", {}), noticed=0, risk=0)
 
 
 BUILT = {"outcome": "built", "summary": "Added the chart's colours.",
@@ -216,6 +223,67 @@ cat >> "$(dirname "$0")/../pushed.log"
 """
 
 
+# A gh that keeps pull requests and runs in a file (its STATE) and merges into
+# the bare remote as GitHub does: a squash on top of main, refused when main is
+# not what the branch was built on, and one run started by it.
+LIVING_GH = """#!{python}
+import json, subprocess, sys
+STATE, REMOTE, URL = {state!r}, {remote!r}, "https://github.com/o/r/pull/"
+args = sys.argv[1:]
+data = sys.stdin.read() if "--body-file" in args else ""
+with open(STATE) as f:
+    state = json.load(f)
+def git(*a):
+    return subprocess.run(["git", "--git-dir", REMOTE, *a], capture_output=True, text=True,
+                          check=True).stdout.strip()
+def after(name):
+    return args[args.index(name) + 1]
+state["calls"].append(args)
+key, out = " ".join(args[:2]), ""
+if key == "pr list":
+    out = json.dumps([{{"number": int(n), "url": URL + n, "isCrossRepository": False}}
+                      for n, pr in state["prs"].items()
+                      if pr["branch"] == after("--head") and pr["state"] == "OPEN"])
+elif key == "pr create":
+    n = str(len(state["prs"]) + 5)
+    state["prs"][n] = {{"branch": after("--head"), "state": "OPEN", "title": after("--title"),
+                       "body": data}}
+    out = URL + n
+elif key == "pr edit":
+    state["prs"][args[2]].update(title=after("--title"), body=data)
+elif key == "pr view":
+    pr = state["prs"][args[2]]
+    head = pr.get("head") or git("rev-parse", "refs/heads/" + pr["branch"])
+    out = json.dumps({{
+        "state": pr["state"], "mergeable": "MERGEABLE", "headRefOid": head, "baseRefName": "main",
+        "baseRefOid": git("rev-parse", "refs/heads/main"), "isCrossRepository": False,
+        "isDraft": False, "url": URL + args[2],
+        "mergeCommit": {{"oid": pr["merged"]}} if pr.get("merged") else None,
+        "statusCheckRollup": [{{"__typename": "CheckRun", "name": "tests",
+            "status": "COMPLETED" if state["checked"] else "IN_PROGRESS",
+            "conclusion": "SUCCESS" if state["checked"] else ""}}]}})
+elif key == "pr merge":
+    pr = state["prs"][args[2]]
+    head, main = git("rev-parse", "refs/heads/" + pr["branch"]), git("rev-parse", "refs/heads/main")
+    if after("--match-head-commit") != head or git("merge-base", head, main) != main:
+        sys.exit("the branch is not on top of main")
+    squash = git("commit-tree", head + "^{{tree}}", "-p", main, "-m", pr["title"])
+    git("update-ref", "refs/heads/main", squash, main)
+    pr.update(state="MERGED", head=head, merged=squash)
+    if state["deploys"]:
+        state["runs"].insert(0, {{"databaseId": 100 + len(state["runs"]), "workflowDatabaseId": 1,
+            "workflowName": "Deploy", "status": "in_progress", "conclusion": "",
+            "headSha": squash, "createdAt": state["now"]}})
+elif key == "run list":
+    out = json.dumps(state["runs"])
+else:
+    sys.exit("not known here: " + key)
+with open(STATE, "w") as f:
+    json.dump(state, f)
+print(out)
+"""
+
+
 def fenced(value, keys=("why", "leadsTo", "summary", "check", "reason", "note", "changed", "title",
                         "text", "selfContained")):
     """`value` with a code fence at the end of each text under one of `keys`."""
@@ -261,6 +329,9 @@ class FullDayIsolationTest(unittest.TestCase):
         # The weekly note's walk: the results the next runs give, and the signs
         # each note run was given.
         self.failing, self.signs = [], []
+        # The walks that merge by risk: what the next reviews give, each review's
+        # input, and the file a build writes for an item, by its name.
+        self.reviews, self.reviewed, self.writes = [], [], {}
         core.init(self.path)
         data = core.load(self.path)
         for name, priority in (("Export the report", "high"), ("Fix the chart colours", "critical")):
@@ -346,6 +417,9 @@ class FullDayIsolationTest(unittest.TestCase):
         if self.review_adds is not None and is_review(schema):
             self.review_saw = {"input": self.given(spec)}
             return good(dict(copy.deepcopy(REVIEW), **copy.deepcopy(self.review_adds)))
+        if is_review(schema) and self.reviews:
+            self.reviewed.append(self.given(spec))
+            return good(dict(copy.deepcopy(REVIEW), **self.reviews.pop(0)))
         if is_review(schema):
             return good(dict(copy.deepcopy(REVIEW), **self.noticed.get("review", {})))
         if schema is stages.GROOM_SCHEMA and self.grooms:
@@ -378,8 +452,11 @@ class FullDayIsolationTest(unittest.TestCase):
         self.build_saw = json.loads(Path(spec["inputCopy"]).read_text(encoding="utf-8"))
         page = repo / ".factory" / "mock.html"
         self.build_page = page.read_text(encoding="utf-8") if page.exists() else None
-        (repo / "src" / "chart.py").write_text(self.chart)
-        paths = ["src/chart.py"]
+        paths = [self.writes.get(self.build_saw["item"]["name"], "src/chart.py")]
+        file = repo / paths[0]
+        # Built on the last build's commit: the file is there, and something is added.
+        again = file.exists() and file.read_text() == self.chart
+        file.write_text(self.chart + ("LEGEND = COLOURS\n" if again else ""))
         if self.edit_instructions:
             # The build keeps the instruction file true: one fact, added to
             # the file the base already holds.
@@ -907,6 +984,161 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assert_owned(day_start, "over the whole day")
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
+
+    # ------------------------------------------------- merging by risk --------
+
+    def living_gh(self, deploys):
+        """LIVING_GH in place for the rest of the test; returns (read, change)
+        of its state."""
+        slug = mock.patch.object(fgit, "remote_slug", return_value=SLUG)
+        slug.start()
+        self.addCleanup(slug.stop)
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(PRE_RECEIVE)
+        hook.chmod(0o755)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name).resolve() / "state.json"
+        path.write_text(json.dumps({"prs": {}, "runs": [], "calls": [], "checked": True,
+                                    "deploys": deploys, "now": store.iso(DAY)}))
+        fake_gh(self, LIVING_GH.format(python=sys.executable, state=str(path),
+                                       remote=str(self.remote)))
+
+        def read():
+            return json.loads(path.read_text())
+
+        def change(**parts):
+            path.write_text(json.dumps(dict(read(), **parts)))
+        return read, change
+
+    def walker(self, change):
+        """ticks(what, reached): ticks ten minutes apart until reached() is
+        true, at most 20. ticks.now is the time of the next one."""
+        def ticks(what, reached):
+            for _ in range(20):
+                change(now=store.iso(ticks.now))
+                self.exec_tick(ticks.now, what)
+                ticks.now += timedelta(minutes=10)
+                if reached():
+                    return
+            self.fail(f"never reached: {what}")
+        ticks.now = DAY
+        return ticks
+
+    @requires_sandbox
+    def test_a_hands_free_project_ships_an_item_and_asks_nothing(self):
+        """The settings page's own button fills the project in. The item has a
+        question that is hard to undo, its first build is not finished, and
+        its change is rated high: it ships, and nobody was asked anything."""
+        cfg = store.load_config(self.path)
+        with core.write_lock(self.path):
+            factory_settings.apply(self.path, [
+                {"path": c["path"], "to": c["to"], "was": functools.reduce(
+                    lambda part, key: part[key], c["path"], cfg)}
+                for c in factory_settings.shown(self.path)["handsFree"]["changes"]]
+                + [{"path": ["stages", "verify", "commands"], "was": [], "to": [
+                    {"name": "chart", "run": "test -f src/chart.py", "timeoutSeconds": 60}]}])
+        read, change = self.living_gh(deploys=False)
+        ticks = self.walker(change)
+        hard = copy.deepcopy(QUESTIONS)
+        hard["entries"][0]["irreversible"] = True
+        high = {"level": "high", "why": "The stored colours cannot be brought back."}
+        self.reviews = [{"verdict": "escalate", "unfinished": ["The legend keeps the old colours."],
+                         "reason": "The legend was left out.", "risk": high}, {"risk": high}]
+        asked = []
+
+        def shipped():
+            status = json.loads(json.dumps(factory.status(self.path, now=ticks.now)))
+            asked.extend(e["id"] for e in status["board"].get("decide", [])
+                         if e.get("review") or decisions.open_ones(e))
+            asked.extend(a["kind"] for a in status["alerts"] if a["kind"] != "main-behind")
+            asked.extend(p["id"] for p in status["prs"] if p["who"] == "operator")
+            return core.get_item(core.load(self.path), "BL-002")["status"] == "shipped"
+
+        with mock.patch.dict(RESULTS, {id(questions.QUESTIONS_SCHEMA): hard}):
+            ticks("a shipped item", shipped)
+        self.assertEqual(asked, [])
+        row = self.row("BL-002")
+        self.assertEqual([(d["answer"]["by"], d["answer"]["option"]) for d in row["decisions"]],
+                         [("factory", "a")] * 3)
+        self.assertIs(row["decisions"][0]["reversible"], False)
+        self.assertEqual(row["rework"]["count"], 1)             # the unfinished one went back once
+        self.assertEqual(len(self.reviewed), 2)
+        merged = self.last_event("pr-merged")
+        self.assertEqual((merged["by"], merged["risk"]), ("factory", "high"))
+        [pull] = read()["prs"].values()
+        self.assertEqual(pull["state"], "MERGED")
+        self.assertEqual(json.loads(self.path.read_text())["schemaVersion"],
+                         core.AUTONOMY_SCHEMA_VERSION)
+        text = notify.digest_text("proj", factory.status(self.path, now=ticks.now),
+                                  events.recent(self.path, 200), "full")
+        self.assertIn("- BL-002: shipped, merged by the factory (high risk).", text)
+        self.assertIn("Settled by the factory: 3.", text)
+        self.assertEqual(self.pushed_refs(), ["refs/heads/" + row["build"]["branch"]])
+
+    @requires_sandbox
+    def test_at_medium_the_second_change_waits_for_the_firsts_release_on_the_new_main(self):
+        """Two changes are ready together. One is merged; the other is put on
+        the new main without a run, waits while the first one's release goes
+        on, and is merged when that ended well."""
+        cfg = store.load_config(self.path)
+        cfg["stages"]["select"]["perDay"] = 2
+        cfg["stages"]["triage"]["mode"] = "on"
+        cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        cfg["stages"]["verify"]["commands"] = [{"name": "app", "run": "test -f src/app.py",
+                                                "timeoutSeconds": 60}]
+        cfg["merge"]["upTo"] = "medium"
+        store.save_config(self.path, cfg)
+        self.triage = dict(TRIAGE, scores={k: 2 for k in SCORES})       # nothing to ask
+        self.writes = {"Export the report": "src/export.py"}
+        self.reviews = [{"risk": {"level": "medium", "why": "The charts look different."}},
+                        {"risk": {"level": "low", "why": "A new file nobody opens yet."}}]
+        read, change = self.living_gh(deploys=True)
+        change(checked=False)
+        ticks = self.walker(change)
+
+        def prs(state):
+            return [n for n, pr in read()["prs"].items() if pr["state"] == state]
+        ticks("both pull requests", lambda: len(prs("OPEN")) == 2)
+        change(checked=True)
+        ticks("the first merge", lambda: prs("MERGED"))
+        self.assertEqual(len(prs("OPEN")), 1)                   # one in a tick
+        [first] = prs("MERGED")
+        [second] = prs("OPEN")
+        paid = list(self.runs)
+
+        def waiting():
+            return next(i for i in core.load(self.path)["items"]
+                        if (i.get("factory") or {}).get("stage") != "done")
+        branch = waiting()["factory"]["build"]["branch"]
+        main = self.remote_refs()["refs/heads/main"]
+        ticks("the second on the new main", lambda: waiting()["factory"]["build"]["base"] == main
+              and waiting()["factory"]["stage"] == "merge"
+              and waiting()["factory"]["pr"]["state"] == "open"
+              and self.remote_refs()["refs/heads/" + branch]
+              == waiting()["factory"]["build"]["head"])
+        for _ in range(4):                                      # past the time a merge waits
+            change(now=store.iso(ticks.now))
+            self.exec_tick(ticks.now, "while the first release goes on")
+            ticks.now += timedelta(minutes=10)
+        self.assertEqual(prs("OPEN"), [second])
+        self.assertEqual(self.runs, paid)               # no build and no review was paid for
+        obj = waiting()["factory"]
+        self.assertIs(obj["reviewed"]["carried"], True)
+        self.assertEqual(obj["rework"]["count"], 0)
+        self.assertEqual(obj["pr"]["why"], [])
+
+        [run] = read()["runs"]
+        self.assertEqual(run["headSha"], main)
+        change(runs=[dict(run, status="completed", conclusion="success")])
+        ticks("the second merge", lambda: len(prs("MERGED")) == 2)
+        ticks("both shipped", lambda: all(i["status"] == "shipped"
+                                          for i in core.load(self.path)["items"]))
+        self.assertEqual(self.last_event("deployed")["number"], int(first))
+        self.assertEqual({e["risk"] for e in events.recent(self.path, 400)
+                          if e["type"] == "pr-merged"}, {"low", "medium"})
+        self.assertEqual(self.runs, paid)
+        self.assertNotIn("refs/heads/main", self.pushed_refs())
 
     @requires_sandbox
     def test_what_a_build_noticed_is_dropped_or_built_and_the_operator_merges_it(self):

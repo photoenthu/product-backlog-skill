@@ -84,6 +84,7 @@ import factory_git
 import factory_intake as intake
 import factory_merge
 import factory_noticed
+import factory_risk
 import factory_steps
 import factory_governor as governor
 import factory_machine as machine
@@ -3189,6 +3190,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         entry = _shown_entry(board_entry(item), root)
         if store.merge_level(cfg) != "kinds":
             entry.pop("factoryProposed", None)      # its risk decides, as for any item
+            entry["mergeBy"] = "you" if factory_risk.chose_to_merge(item) else "risk"
         if obj["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         if obj["stage"] == "decide":
@@ -3247,6 +3249,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "review": intake.shares(found),
         "decisions": {
             "mode": store.stage_mode(cfg, "questions"),
+            "settledBy": "factory" if store.factory_settles(cfg) else "operator",
             "open": sum(len(decisions.open_ones(item["factory"])) for item in data["items"]
                         if (item.get("factory") or {}).get("stage") == "decide"),
             "overdue": decisions.overdue(data, now, cfg),

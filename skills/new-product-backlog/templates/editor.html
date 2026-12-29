@@ -934,6 +934,10 @@ tr.why-row > td.rail-col { padding: 0; }
 .fs-head h2 { margin: 0; font-size: 20px; letter-spacing: -.01em; }
 .fs-head p { margin: 0; color: var(--muted); font-size: 14px; flex: 1 1 300px; }
 .fs-head .fs-marks { flex-basis: 100%; }
+.fs-free { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; margin: -6px 0 20px; }
+.fs-free .btn { flex: none; }
+.fs-free-said { color: var(--muted); font-size: 14px; flex: 1 1 300px; max-width: 80ch; }
+.fs-said { margin: 8px 0 0; font-size: 14px; color: var(--muted); max-width: 60ch; }
 .fs-cols { display: grid; grid-template-columns: 290px minmax(0, 860px); gap: 32px; align-items: start; }
 .fs-side { position: sticky; top: 14px; max-height: calc(100vh - 100px); overflow-y: auto; padding: 3px; }
 .fs-in {
@@ -2432,7 +2436,11 @@ function fxReviewCard(entry) {
     return lines.length ? lines.map(function (l) { return "- " + l; }).join("\n") : "none";
   };
   const ROUTES = ["hands-off", "operator-merges", "needs-decisions"];
-  const ROUTE_WORDS = { "hands-off": "The factory merges it", "operator-merges": "You merge it",
+  // Where changes are merged by their risk, "You merge it" is only ever the
+  // operator's own word, and what was proposed is decided on the finished change.
+  const byRisk = typeof entry.mergeBy === "string";
+  const ROUTE_WORDS = { "hands-off": byRisk ? "By its risk, once it is built" : "The factory merges it",
+                        "operator-merges": "You merge it",
                         "needs-decisions": "Ask me questions first" };
   const SCORES = [["selfContained", "Self-contained"], ["narrow", "Narrow"],
                   ["unambiguous", "Unambiguous"], ["checkable", "Checkable"]];
@@ -2532,12 +2540,15 @@ function fxReviewCard(entry) {
   let route = null;
   if (routed) {
     // Neither is merged by the factory: a flagged item, and one it proposed itself.
-    const yours = doorFound || entry.factoryProposed === true;
+    const yours = !byRisk && (doorFound || entry.factoryProposed === true);
     const options = ROUTES.filter(function (r) { return !(yours && r === "hands-off"); });
     const proposed = ROUTES.indexOf(triage.route) >= 0 ? triage.route : null;
     let selected = proposed && options.indexOf(proposed) >= 0 ? proposed : "";
     if (proposed === "hands-off" && yours) selected = "operator-merges";
-    route = { proposed: proposed, selected: selected, options: options, words: ROUTE_WORDS };
+    if (byRisk && proposed === "operator-merges") selected = "hands-off";
+    // The one called "(suggested)". Accept sends only a choice that is not `selected`: one left
+    // as it was is no choice of the operator's.
+    route = { proposed: byRisk ? selected : proposed, selected: selected, options: options, words: ROUTE_WORDS };
   }
   const hasPending = Object.keys(pending).length > 0;
   const stale = isText(entry.stale) ? entry.stale : null;
@@ -2586,6 +2597,10 @@ function fxReadyRows(board) {
     list.forEach(function (it) {
       let route = it && it.triage && typeof it.triage.route === "string" && it.triage.route
         ? it.triage.route : "not chosen yet";
+      // By its risk, unless the operator chose to merge it.
+      if (it && typeof it.mergeBy === "string" && route !== "needs-decisions" && route !== "not chosen yet") {
+        route = it.mergeBy === "you" ? "operator-merges" : "By its risk, once it is built";
+      }
       // The operator merges what the factory proposed itself, whatever its route.
       if (route === "hands-off" && it.factoryProposed === true) route = "operator-merges";
       const count = function (v) {
@@ -3207,6 +3222,7 @@ function dxCards(board, nowMs, mode, waits, deadlineText, askLines) {
   const byText = function (a) {
     if (a.by === "precedent") return "precedent " + text(a.precedent);
     if (a.by === "default") return "the default at its deadline";
+    if (a.by === "factory") return "the factory, with the answer it recommended";
     if (a.by === "operator") return Object.prototype.hasOwnProperty.call(VIA, a.via) ? VIA[a.via] : "you";
     return text(a.by);
   };
@@ -5287,8 +5303,9 @@ function fxReviewCardEl(card, blocked) {
         const body = { id: card.id, action: "accept", since: card.since };
         if (sel) {
           if (!sel.value) { say("Choose how it goes on first."); return; }
-          // The proposed route is left to the server, which may lower it at a door.
-          if (sel.value !== card.route.proposed) body.route = sel.value;
+          // One left as it was is not sent: the server takes the proposed one, and lowers it
+          // itself where it has to. A choice that is sent counts as the operator's own word.
+          if (sel.value !== card.route.selected) body.route = sel.value;
         }
         if (box && box.checked) body.groom = false;
         fxReview(body, ui);
@@ -6356,7 +6373,9 @@ function dxWaitingPanel(fx, cards, all) {
   const waiting = cards.filter(function (c) { return settling(c) && (c.open.length || c.canContinue); });
   const away = cards.filter(function (c) { return !settling(c) && c.open.length; });
   const mode = fx.decisions && fx.decisions.mode;
-  const sub = mode === "on"
+  const sub = mode === "on" && fx.decisions.settledBy === "factory"
+    ? "The factory answers its own questions in this project. What is here it could not settle, or was put here by you."
+    : mode === "on"
     ? "When a question has a time to answer by and you do not answer by then, the factory goes with the answer it suggested."
     : mode === "report"
       ? "The factory chooses nothing by itself in this project. An item goes on only when you have answered its questions or pressed Continue."
@@ -7036,6 +7055,7 @@ function renderSettings() {
     h("div", { class: "fs-head" }, h("h2", null, "Factory settings"),
       h("p", null, "For this project only. A saved change counts from the next time the factory looks for work."),
       fsSeg(data.master, false), fsMarks(data.master, null)),
+    fsHandsFree(data.handsFree) || "",
     bands,
     h("div", { class: "fs-cols", id: "fs-cols" },
       h("div", { class: "fs-side" }, search,
@@ -7053,6 +7073,31 @@ function renderSettings() {
       h("button", { class: "btn small primary", type: "button", id: "fs-save", onClick: fsSave }, "Save changes")));
   fsDrawPane();
   fsSync();
+}
+/* The button that fills the form in for a project the factory runs alone:
+   what goes in is the server's list. It saves nothing. */
+function fsHandsFree(free) {
+  if (!free) return null;                       // an older server
+  const parts = free.changes.map(function (c) { return { entry: fsFind(c.path.join(".")), to: c.to }; });
+  if (parts.some(function (p) { return !p.entry; })) return null;
+  const said = h("span", { class: "fs-free-said", role: "status" });
+  const button = h("button", { class: "btn small", type: "button", id: "fs-free", onClick: function () {
+    parts.forEach(function (p) { fsSet(p.entry.setting, p.to); });
+    renderSettings();
+    const bar = document.getElementById("fs-save");
+    if (bar) bar.focus({ preventScroll: true });
+  } }, free.label);
+  const box = h("div", { class: "fs-free" }, button, said);
+  const update = function () {
+    const all = parts.every(function (p) { return fsSame(fsValue(p.entry.setting), p.to); });
+    const saved = parts.every(function (p) { return fsSame(fsStored(p.entry.setting), p.to); });
+    button.hidden = all;
+    const text = saved && all ? free.done : all ? free.said : free.help;
+    if (said.textContent !== text) said.textContent = text;
+  };
+  update.stays = true;                          // the head outlives the pane
+  fsMark(update);
+  return box;
 }
 function fsCommand(text) {
   const label = h("span", null, "Copy");
@@ -7546,7 +7591,17 @@ const FS_DAYS = [["mon", "Mo"], ["tue", "Tu"], ["wed", "We"], ["thu", "Th"], ["f
 const FS_CONTROLS = {
   number: function (s, value, set) { return fsNumberField(s, value, s.label, set); },
   "switch": function (s) { return fsSeg(s, false); },
-  choice: function (s, value, set) { return fsSelect(s.options, value, s.label, set); },
+  choice: function (s, value, set) {
+    // Options with a sentence each: the one of the choice made stands under the list.
+    if (!s.options.some(function (o) { return o.length > 2; })) return fsSelect(s.options, value, s.label, set);
+    const said = h("p", { class: "fs-said" });
+    const say = function (v) {
+      const now = s.options.filter(function (o) { return o[0] === v; })[0];
+      said.textContent = now && now[2] ? now[2] : "";
+    };
+    say(value);
+    return h("div", null, fsSelect(s.options, value, s.label, function (v) { say(v); set(v); }), said);
+  },
   text: function (s, value, set) { return fsField(value, s.label, set); },
   time: function (s, value, set) { return fsField(value, s.label, set, { type: "time" }); },
   zone: function (s, value, set) { return fsField(value, s.label, set, { list: "fs-zones" }); },

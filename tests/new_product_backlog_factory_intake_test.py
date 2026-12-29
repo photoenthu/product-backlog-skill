@@ -22,6 +22,7 @@ import factory  # noqa: E402
 import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
+import factory_risk  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_triage as triage  # noqa: E402
@@ -1146,6 +1147,24 @@ class AcceptTest(Review):
         self.assertEqual(self.settled()[0]["door"], "reports")
         self.assertEqual(self.item(a)["factory"]["triage"]["door"],
                          {"name": "reports", "matched": 'word "report" in the name'})
+
+    def test_where_changes_are_merged_by_risk_that_can_be_asked_for_a_flagged_item(self):
+        # The flag stays on the record, where the rating reads it, and it is nobody's
+        # word that the operator merges the item.
+        door = {"name": "money", "matched": "billing"}
+        self.cfg["merge"]["upTo"] = "medium"
+        store.save_config(self.path, self.cfg)
+        for proposed in ("needs-decisions", "hands-off", "operator-merges"):
+            for route in ("hands-off", None, "operator-merges"):
+                with self.subTest(proposed=proposed, route=route):
+                    a = self.waiting(triage=triage_record(route=proposed, door=door))
+                    self.review(a, "accept", route=route)
+                    item = self.item(a)
+                    self.assertEqual(item["factory"]["triage"]["door"], door)
+                    self.assertEqual(item["factory"]["triage"]["route"],
+                                     proposed if proposed == "needs-decisions" and not route
+                                     else "operator-merges")
+                    self.assertIs(factory_risk.chose_to_merge(item), route == "operator-merges")
 
     def test_a_door_on_the_row_holds_when_the_accepted_rewrite_drops_its_words(self):
         # The row matches a door the triage record does not name (the door
