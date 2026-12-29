@@ -813,9 +813,10 @@ class FactoryReviewCliTest(_Cli):
     def test_remove(self):
         a = self.waiting()
         self.assertEqual(self.ok("review", a, "--remove").strip(),
-                         f"{a}: removed and excluded from selection")
+                         f"{a}: removed and marked manual only")
         self.assertNotIn("factory", self.row(a))
-        self.assertEqual(json.loads(self.ok("config"))["stages"]["select"]["exclude"], [a])
+        self.assertEqual(json.loads(self.ok("config"))["stages"]["select"]["exclude"], [])
+        self.assertTrue(core.is_manual(core.get_item(core.load(self.path), a)))
 
     def test_since_names_the_review_the_operator_saw(self):
         a = self.waiting()
@@ -894,18 +895,6 @@ class FactoryReviewCliTest(_Cli):
         commit.assert_called_once()
         self.assertEqual(commit.call_args[0][1],
                          [f"factory: {a} accepted, route operator-merges, now at build"])
-
-    def test_a_config_that_cannot_be_saved_is_an_error_after_the_row(self):
-        a = self.waiting()
-        with mock.patch.object(factory_store, "save_config", side_effect=OSError("read-only")), \
-                mock.patch.object(factory, "_commit") as commit, \
-                mock.patch("sys.stdout"), mock.patch("sys.stderr") as err:
-            code = backlog.main(["factory", "review", str(self.path), a, "--remove"])
-        self.assertEqual(code, 1)
-        self.assertNotIn("factory", self.row(a))
-        commit.assert_called_once()
-        self.assertIn("could not be added to stages.select.exclude",
-                      "".join(str(c[0][0]) for c in err.write.call_args_list))
 
 
 SINCE = "2026-12-18T10:00:00Z"

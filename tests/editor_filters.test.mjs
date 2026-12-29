@@ -180,4 +180,18 @@ out = applyFilters(theirs, { ...base, statuses: ["new"], needsYou: true, priorit
 assert.deepEqual(out.map((i) => i.id), ["BL-405"]);
 assert.equal(applyFilters(theirs, { ...base }).length, theirs.length);
 
+// "Manual only" shows the items the factory never picks, with the other filters.
+{
+  const rows = [
+    { id: "BL-001", name: "a", status: "new", priority: "high", manualOnly: true },
+    { id: "BL-002", name: "b", status: "new", priority: "high" },
+    { id: "BL-003", name: "c", status: "shipped", priority: "high", manualOnly: true },
+  ];
+  const ids = (opts) => applyFilters(rows, Object.assign({}, base, opts)).map((i) => i.id);
+  assert.deepEqual(ids({}), ["BL-001", "BL-002", "BL-003"]);
+  assert.deepEqual(ids({ manualOnly: false }), ["BL-001", "BL-002", "BL-003"]);
+  assert.deepEqual(ids({ manualOnly: true }), ["BL-001", "BL-003"]);
+  assert.deepEqual(ids({ manualOnly: true, statuses: ["new"] }), ["BL-001"]);
+}
+
 console.log("editor_filters.test.mjs: all assertions passed");

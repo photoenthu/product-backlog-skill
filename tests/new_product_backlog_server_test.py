@@ -1324,8 +1324,7 @@ class FactoryReviewRouteTest(_Served):
         self.assertEqual(self.row(b)["factory"]["concern"], "Check it.")
         self.assertEqual(self.raw({"id": c, "action": "remove", "since": SEEN})[0], 200)
         self.assertNotIn("factory", self.row(c))
-        self.assertEqual(factory_store.load_config(self.path)["stages"]["select"]["exclude"],
-                         [c])
+        self.assertIs(self.row(c)["manualOnly"], True)
         self.assertEqual(len(self.committer.lines), 3)
 
     def test_a_bad_body_is_a_400_that_takes_no_lock(self):
@@ -1421,15 +1420,6 @@ class FactoryReviewRouteTest(_Served):
             self.assertEqual(self.row(a)["factory"]["stage"], "decide")
         worker.join(10)
         self.assertEqual(result["r"][0], 200)
-
-    def test_a_config_that_cannot_be_saved_is_a_400_and_the_row_is_still_noted(self):
-        a = self.waiting()
-        with mock.patch.object(factory_store, "write_json", side_effect=OSError("read-only")):
-            status, body = self.raw({"id": a, "action": "remove", "since": SEEN})
-        self.assertEqual(status, 400)
-        self.assertIn("could not be added to stages.select.exclude", body["error"])
-        self.assertNotIn("factory", self.row(a))
-        self.assertEqual(self.committer.lines, [f"factory: {a} removed"])
 
     def test_a_since_that_is_not_the_items_is_a_409_that_writes_nothing(self):
         a = self.waiting()

@@ -8,9 +8,11 @@ Subcommands:
   add <path> --name N [--description D --status S --priority P
        --depends BL-001,BL-002 --dnbb YYYY-MM-DD --notes T
        --artifact label=url (repeatable) --before TEXT --after TEXT
-       --mine TEXT --json]
+       --mine TEXT --manual --json]
        (creates the file, and any missing parent dirs, if it doesn't exist)
-  edit <path> <id> [same flags as add, plus --clear-dnbb; supports --json]
+  edit <path> <id> [same flags as add but the steps, plus --clear-dnbb and
+       --no-manual; supports --json]
+       (--manual: you build it yourself, and the factory never picks it)
   steps <path> [<id>] [--json]         (what only the operator can do, and can do now)
   step <path> <id> --before TEXT | --after TEXT | --mine TEXT [--why T]
   step <path> <id> --done N | --not-needed N [--note T]
@@ -79,7 +81,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.12"
+__version__ = "1.13"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -1062,14 +1064,10 @@ def _factory(args, path: Path) -> int:
         act = "accept" if args.accept else "remove" if args.remove else "send-back"
         if act != "accept" and (args.route is not None or args.no_groom):
             raise core.BacklogError("--route and --no-groom go only with --accept")
-        try:
-            with core.write_lock(path):         # taken once: review takes none itself
-                result = factory_intake.review(path, args.id, act, factory_store.now_utc(), "cli",
-                                               route=args.route, groom=not args.no_groom,
-                                               note=args.send_back, since=args.since)
-        except factory_intake.PartlyDone as e:
-            factory._commit(path.resolve(), [e.line])   # the row was saved: commit it
-            raise
+        with core.write_lock(path):             # taken once: review takes none itself
+            result = factory_intake.review(path, args.id, act, factory_store.now_utc(), "cli",
+                                           route=args.route, groom=not args.no_groom,
+                                           note=args.send_back, since=args.since)
         factory._commit(path.resolve(), [result["line"]])
         print(_shown(f"{args.id}: {result['summary']}"))
         if act == "accept" and result.get("left"):     # a remove says it in its summary
@@ -1346,6 +1344,9 @@ STEP_HELP = {"before": "something only you can do before it is built: no factory
              "mine": "all of the item is yours to do: the factory leaves it alone"}
 
 
+MANUAL_HELP = "you build this one yourself: the factory never picks it"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="backlog.py")
     p.add_argument("--version", action="version", version=f"new-product-backlog {__version__}")
@@ -1355,6 +1356,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("add"); sp.add_argument("path"); _add_common_flags(sp, True)
     for flag, _ in STEP_FLAGS:
         sp.add_argument(f"--{flag}", action="append", help=STEP_HELP[flag])
+    sp.add_argument("--manual", action="store_true", help=MANUAL_HELP)
     sp = sub.add_parser("steps", help="what only you can do, and can do now"); sp.add_argument("path")
     sp.add_argument("id", nargs="?", help="every step of this item, the closed ones too")
     sp.add_argument("--json", action="store_true", help="print them as JSON")
@@ -1372,6 +1374,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true", help="print the item as JSON")
     sp = sub.add_parser("edit"); sp.add_argument("path"); sp.add_argument("id")
     _add_common_flags(sp, False); sp.add_argument("--clear-dnbb", action="store_true")
+    flag = sp.add_mutually_exclusive_group()
+    flag.add_argument("--manual", dest="manual", action="store_true", default=None,
+                      help=MANUAL_HELP + "; one it is working on leaves it")
+    flag.add_argument("--no-manual", dest="manual", action="store_false",
+                      help="the factory may build it again")
     sp = sub.add_parser("discard"); sp.add_argument("path"); sp.add_argument("id")
     sp.add_argument("--notes"); sp.add_argument("--json", action="store_true", help="print the item as JSON")
     sp = sub.add_parser("rm"); sp.add_argument("path"); sp.add_argument("id"); sp.add_argument("--force", action="store_true")
@@ -1426,7 +1433,7 @@ def build_parser() -> argparse.ArgumentParser:
     act.add_argument("--send-back", dest="send_back", metavar="NOTE",
                      help="groom the item again, with this note (at most 500 characters)")
     act.add_argument("--remove", action="store_true",
-                     help="take the item out and exclude it from selection")
+                     help="take the item out and mark it manual only")
     fp.add_argument("--route", choices=core.ROUTES, help="with --accept: the route to take")
     fp.add_argument("--no-groom", action="store_true",
                     help="with --accept: leave the item as it is, without the groom changes")
@@ -1614,6 +1621,7 @@ def main(argv: list[str]) -> int:
                     dependencies=_parse_depends(args.depends),
                     do_not_build_before=args.dnbb, notes=args.notes or "",
                     artifacts=_parse_artifacts(args.artifact), your_steps=steps,
+                    manual_only=args.manual,
                 )
                 core.save(path, data)
             print(json.dumps(item, indent=2) if args.json else item["id"]); return 0
@@ -1629,11 +1637,21 @@ def main(argv: list[str]) -> int:
             if args.artifact is not None: changes["artifacts"] = _parse_artifacts(args.artifact)
             if args.clear_dnbb: changes["do_not_build_before"] = None
             elif args.dnbb is not None: changes["do_not_build_before"] = args.dnbb
+            if args.manual is not None: changes["manual_only"] = args.manual
             with core.write_lock(path):
                 data = core.load(path)
                 item = core.edit_item(data, args.id, **changes)
+                out = None
+                if core.is_manual(item) and item.get("factory"):
+                    import factory_intake       # only for an item the factory has
+                    out = factory_intake.hand_over(path, data, args.id)
+                    item = core.get_item(data, args.id)
                 core.save(path, data)
-            print(json.dumps(item, indent=2) if args.json else f"edited {args.id}"); return 0
+            print(json.dumps(item, indent=2) if args.json else f"edited {args.id}")
+            if out is not None:         # on stderr with --json, whose output is the item alone
+                print(_shown(factory_intake.handed_over(path, out)),
+                      file=sys.stderr if args.json else sys.stdout)
+            return 0
 
         if cmd == "discard":
             with core.write_lock(path):

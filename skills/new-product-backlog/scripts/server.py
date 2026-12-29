@@ -12,7 +12,9 @@ Routes:
                                    confined to the project root; active content
                                    types (html/svg/xml) served as inert text
   POST   /api/items             -> add item        (body: item fields)
-  PATCH  /api/items/<id>        -> edit item        (body: changed fields)
+  PATCH  /api/items/<id>        -> edit item        (body: changed fields); the
+                                   backlog, plus left (a sentence) when
+                                   manualOnly took the item out of the factory
   DELETE /api/items/<id>?mode=discard|hard -> discard (default) or hard-delete
 
   Auto-prioritize (formats owned by prioritize.py):
@@ -163,7 +165,7 @@ FIELD_MAP = {
     "name": "name", "description": "description", "status": "status",
     "priority": "priority", "dependencies": "dependencies",
     "doNotBuildBefore": "do_not_build_before", "notes": "notes",
-    "artifacts": "artifacts",
+    "artifacts": "artifacts", "manualOnly": "manual_only",
 }
 
 # Host names the editor answers to (a request for any other is refused).
@@ -456,6 +458,8 @@ def describe_edit(before: dict, after: dict) -> str:
     parts = [f"{k} {before.get(k)} -> {after.get(k)}"
              for k in _EDIT_VALUE_FIELDS if before.get(k) != after.get(k)]
     parts += [k for k in _EDIT_NAMED_FIELDS if before.get(k) != after.get(k)]
+    if core.is_manual(before) != core.is_manual(after):
+        parts.append("manual only" if core.is_manual(after) else "no longer manual only")
     return f"{after['id']}: " + (", ".join(parts) if parts else "edited")
 
 
@@ -852,12 +856,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             try:
                 args = review_args(self._read_body())   # before the lock
                 with writing():
-                    try:
-                        result = factory_intake.review(path, now=factory_store.now_utc(),
-                                                       by="editor", **args)
-                    except factory_intake.PartlyDone as e:
-                        self._note(e.line)              # the row was saved: note it
-                        raise
+                    result = factory_intake.review(path, now=factory_store.now_utc(),
+                                                   by="editor", **args)
                     self._note(result["line"])
                 # After the lock: the status may spend seconds on git.
                 status = self._factory_status()
@@ -1093,9 +1093,12 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     data = core.load(path)
                     before = dict(core.get_item(data, item_id))
                     after = core.edit_item(data, item_id, **self._kwargs_from_body(body))
+                    # Marked manual only: an item in the factory leaves it in this save.
+                    out = factory_intake.hand_over(path, data, item_id)
                     core.save(path, data)
                     self._note(describe_edit(before, after))
-                    self._send_json(200, data)
+                    left = factory_intake.handed_over(path, out)
+                    self._send_json(200, data if left is None else dict(data, left=left))
             except core.BacklogError as e:
                 self._send_json(400, {"error": str(e)})
 

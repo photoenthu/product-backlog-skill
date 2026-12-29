@@ -51,12 +51,14 @@ AUTONOMY_SCHEMA_VERSION = 15   # required once a reviewed record carries `risk` 
                                # triage record `chosen`, a pull request's why `risk`, a decision
                                # an answer by the factory, or a factory object `retried`: 0.27.1
                                # knows none of them
+MANUAL_SCHEMA_VERSION = 16     # required once an item carries `manualOnly`, a key 0.28.0 does
+                               # not know
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
                    ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
                    WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION, NOTICED_SCHEMA_VERSION,
-                   STEPS_SCHEMA_VERSION, AUTONOMY_SCHEMA_VERSION)
+                   STEPS_SCHEMA_VERSION, AUTONOMY_SCHEMA_VERSION, MANUAL_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -70,11 +72,12 @@ ITEM_KEYS = (
     "doNotBuildBefore", "artifacts", "notes", "createdAt", "updatedAt",
 )
 
-# Written after the ITEM_KEYS, in this order. `origin` is on an item that the
+# Written after the ITEM_KEYS, in this order. `manualOnly` (only ever true) is
+# on an item that a person builds: the factory never takes it. `origin` is on an item that the
 # factory proposed itself, from something a build or a review noticed, and
 # stays for good; `yourSteps` is what only the operator can do for the item
 # (factory_steps); `factory` only while the backlog factory works on the item.
-OPTIONAL_ITEM_KEYS = ("origin", "yourSteps", "factory")
+OPTIONAL_ITEM_KEYS = ("manualOnly", "origin", "yourSteps", "factory")
 FACTORY_STAGES = ("groom", "triage", "questions", "screen", "decide", "wireframe",
                   "build", "verify",
                   "review", "merge", "docs", "done", "parked")
@@ -480,6 +483,8 @@ def _validate_item(item: object, index: int) -> list[str]:
         if not ok:
             problems.append(f"{prefix}.artifacts: must be a list of {{label, url}} non-empty strings")
 
+    if "manualOnly" in item and item["manualOnly"] is not True:
+        problems.append(f"{prefix}.manualOnly: must be true, or left out")
     if "origin" in item:
         problems.extend(_validate_origin(item["origin"], f"{prefix}.origin"))
     if "yourSteps" in item:
@@ -1724,6 +1729,18 @@ def _needs_version_15(item) -> bool:
                 and d["answer"].get("by") == "factory" for d in decisions)))
 
 
+def _needs_version_16(item) -> bool:
+    """An item that only schema version 16 can hold: one with `manualOnly`.
+    Asked of the item, in any shape."""
+    return isinstance(item, dict) and "manualOnly" in item
+
+
+def is_manual(item) -> bool:
+    """Whether a person builds the item and the factory leaves it alone. The
+    key alone says it, whatever its value: in doubt the factory keeps off."""
+    return isinstance(item, dict) and "manualOnly" in item
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1735,7 +1752,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 or 16")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1801,6 +1818,9 @@ def validate(data: object) -> list[str]:
                         "reviewed record has risk or carried, a triage record has chosen, a "
                         "pull request waits because of its risk, or the factory answered a "
                         "decision")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(MANUAL_SCHEMA_VERSION)] and any(
+            _needs_version_16(it) for it in items):
+        problems.append("schemaVersion: must be 16 when an item has manualOnly")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1881,6 +1901,15 @@ def _ordered(item: dict) -> dict:
     return out
 
 
+def _set_manual(item: dict, value) -> None:
+    """Set the item's `manualOnly`, or remove it with False. Anything but a
+    bool is left on the item for validate to refuse."""
+    if value is False:
+        item.pop("manualOnly", None)
+    else:
+        item["manualOnly"] = value
+
+
 def add_item(
     data: dict,
     *,
@@ -1894,12 +1923,14 @@ def add_item(
     artifacts: list | None = None,
     origin: dict | None = None,
     your_steps: list | None = None,
+    manual_only: bool = False,
     _now: str | None = None,
 ) -> dict:
     """Build, validate, and append a new item. `origin` is for an item the
     factory proposed itself, and makes the file schema version 13;
     `your_steps` (factory_steps.made) is what only the operator can do, and
-    makes it 14. Raises BacklogError (leaving `data` untouched) if the result would be invalid.
+    makes it 14; `manual_only` keeps the factory off it, and makes it 16.
+    Raises BacklogError (leaving `data` untouched) if the result would be invalid.
     Returns the new item."""
     stamp = _now or now_iso()
     item = {
@@ -1924,12 +1955,16 @@ def add_item(
         item["yourSteps"] = [dict(step) for step in your_steps]
         if not isinstance(version, int) or version < STEPS_SCHEMA_VERSION:
             version = STEPS_SCHEMA_VERSION
+    _set_manual(item, manual_only)
+    if "manualOnly" in item and (not isinstance(version, int)
+                                 or version < MANUAL_SCHEMA_VERSION):
+        version = MANUAL_SCHEMA_VERSION
     candidate = {"schemaVersion": version,
                  "items": list(data.get("items", [])) + [item]}
     problems = validate(candidate)
     if problems:
         raise BacklogError("cannot add item:\n  - " + "\n  - ".join(problems))
-    if origin is not None or your_steps:
+    if origin is not None or your_steps or "manualOnly" in item:
         data["schemaVersion"] = version
     data["items"].append(_ordered(item))
     return data["items"][-1]
@@ -1950,13 +1985,14 @@ def edit_item(
     *,
     name=_UNSET, description=_UNSET, status=_UNSET, priority=_UNSET,
     dependencies=_UNSET, do_not_build_before=_UNSET, notes=_UNSET, artifacts=_UNSET,
-    your_steps=_UNSET,
+    your_steps=_UNSET, manual_only=_UNSET,
     _updated_at: str | None = None,
 ) -> dict:
     """Apply only the passed fields to an existing item, bump updatedAt,
     validate the whole file, and commit the change in memory. `your_steps` is
     the whole list of the operator's steps, never empty (nothing deletes one),
-    and makes the file schema version 14. Raises on unknown
+    and makes the file schema version 14. `manual_only` True keeps the factory
+    off the item and makes it 16; False removes the key. Raises on unknown
     id or if the edit would make the file invalid (item left unchanged)."""
     idx = _find_index(data, item_id)
     current = dict(data["items"][idx])
@@ -1969,6 +2005,8 @@ def edit_item(
     for kwarg, value in changes.items():
         if value is not _UNSET:
             current[_EDITABLE[kwarg]] = value
+    if manual_only is not _UNSET:
+        _set_manual(current, manual_only)
     current["updatedAt"] = _updated_at or now_iso()
 
     candidate_items = list(data["items"])
@@ -1977,10 +2015,13 @@ def edit_item(
     if your_steps is not _UNSET and (not isinstance(version, int)
                                      or version < STEPS_SCHEMA_VERSION):
         version = STEPS_SCHEMA_VERSION
+    if manual_only is not _UNSET and "manualOnly" in current and (
+            not isinstance(version, int) or version < MANUAL_SCHEMA_VERSION):
+        version = MANUAL_SCHEMA_VERSION
     problems = validate({"schemaVersion": version, "items": candidate_items})
     if problems:
         raise BacklogError("cannot edit item:\n  - " + "\n  - ".join(problems))
-    if your_steps is not _UNSET:
+    if your_steps is not _UNSET or manual_only is not _UNSET:
         data["schemaVersion"] = version
     data["items"][idx] = _ordered(current)
     return data["items"][idx]

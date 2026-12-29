@@ -2699,11 +2699,11 @@ class SendBackAndRemoveTest(Review):
             self.assertNotIn(key, obj)
         self.assertEqual(obj["groom"]["verdict"], "stands")        # the record is kept
 
-    def test_remove_takes_a_parked_item_out_and_excludes_it(self):
+    def test_remove_takes_a_parked_item_out_and_marks_it(self):
         a = self.parked()
         self.review(a, "remove", since="2026-12-12T10:00:00Z")
         self.assertNotIn("factory", self.item(a))
-        self.assertIn(a, store.load_config(self.path)["stages"]["select"]["exclude"])
+        self.assertTrue(core.is_manual(self.item(a)))
         self.assertEqual(intake.in_factory(self.data()), 0)
 
     def test_remove_names_the_pull_request_it_leaves_open_on_github(self):
@@ -2714,7 +2714,7 @@ class SendBackAndRemoveTest(Review):
         core.save(self.path, data)
         result = self.review(a, "remove")
         self.assertEqual(result["line"], (
-            f"factory: {a} removed and excluded from selection. Its pull request #3 "
+            f"factory: {a} removed and marked manual only. Its pull request #3 "
             "(https://github.com/o/r/pull/3) from factory/BL-003-x stays open on GitHub: "
             "merge or close it there"))
         [left] = [e for e in events.recent(self.path, 50) if e["type"] == "pr-left"]
@@ -2764,19 +2764,17 @@ class SendBackAndRemoveTest(Review):
                      note="x" * 501)
         self.review(a, "send-back", note="x" * 500)
 
-    def test_remove_takes_the_item_out_remembers_it_and_excludes_it(self):
+    def test_remove_takes_the_item_out_remembers_it_and_marks_it(self):
         a = self.waiting()
         result = self.review(a, "remove")
         self.assertNotIn("factory", self.item(a))
         self.assertEqual(store.load_groomed(self.path)[a]["triage"]["route"], "operator-merges")
-        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [a])
-        self.assertEqual(result["line"], f"factory: {a} removed and excluded from selection")
+        self.assertIs(self.item(a)["manualOnly"], True)
+        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [])
+        self.assertEqual(result["line"], f"factory: {a} removed and marked manual only")
         [event] = self.settled()
         self.assertEqual((event["action"], event["agreed"], event["groomVerdict"]),
                          ("remove", False, "stands"))
-        factory.set_stage(self.path, a, "build", NOW)
-        self.review(a, "remove")
-        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [a])
 
     def test_a_shipped_item_is_removed_without_being_remembered(self):
         a = self.waiting(stage="done")
@@ -2785,20 +2783,6 @@ class SendBackAndRemoveTest(Review):
         core.save(self.path, data)
         self.review(a, "remove")
         self.assertEqual(store.load_groomed(self.path), {})
-
-    def test_a_config_that_cannot_be_saved_says_what_was_done(self):
-        a = self.waiting()
-        with mock.patch.object(intake.store, "save_config", side_effect=OSError("read-only")):
-            with self.assertRaises(intake.PartlyDone) as caught:
-                self.review(a, "remove")
-        message = str(caught.exception)
-        self.assertIn(f"{a} left the factory, but it could not be added to "
-                      "stages.select.exclude (read-only)", message)
-        self.assertIn("it may be selected again", message)
-        self.assertEqual(caught.exception.line, f"factory: {a} removed")
-        self.assertNotIn("factory", self.item(a))
-        self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [])
-        self.assertEqual(len(self.settled()), 1)
 
     def test_every_refusal_names_its_reason(self):
         a = self.waiting()
@@ -2880,7 +2864,7 @@ class ClosedByHandTest(Review):
                 self.assertNotIn("factory", self.item(a))
                 self.assertEqual(self.item(a)["status"], status)
                 self.assertEqual(store.load_groomed(self.path), {})
-                self.assertEqual(store.load_config(self.path)["stages"]["select"]["exclude"], [])
+                self.assertFalse(core.is_manual(self.item(a)))
                 self.assertEqual(result["line"], f"factory: {a} removed")
                 self.assertEqual(self.settled()[0]["action"], "remove")
 

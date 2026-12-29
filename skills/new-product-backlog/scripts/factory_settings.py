@@ -145,8 +145,9 @@ GROUPS = [
                      "Counts items at every step it does by itself, not only building. Nothing new "
                      "is picked at this number. Not used while \u201cBuild it\u201d is off.", 1, 50, "items"),
              _setting("stages.select.exclude", "Never pick these",
-                      "An item you take out with Remove is added here for you. Delete one to let it "
-                      "be picked again.", "lines", add="Add an item", placeholder="BL-012")]},
+                      "Items the factory never picks, by number. Marking an item as Manual only in "
+                      "the Backlog tab does the same, and shows on the item. Delete one here to "
+                      "let it be picked again.", "lines", add="Add an item", placeholder="BL-012")]},
         {"id": "groom", "name": "Check the item is ready",
          "sum": "Checks whether an item is still needed, the right size, and clear about what "
                 "\u201cdone\u201d means.",

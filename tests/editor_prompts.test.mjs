@@ -112,7 +112,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
                     "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText", "fxDeployLine",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText", "fxPausedDrawings",
-                    "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "stepPrompt",
+                    "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "manualView", "stepPrompt",
                     "fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges", "fsProblem",
                     "fsSearch", "fsRename", "fsSubjects", "fsValueText", "fsMerge", "fsDiffers"]) {
   const occurrences = scriptSource.split(name + "(").length - 1;
@@ -1188,7 +1188,9 @@ assert.equal(fxSettledText({ item: "BL-015", action: "accept", mergedInto: "BL-0
   left: "Its pull request #5 stays open on GitHub: merge or close it there" }, "BL-015"),
   "BL-015: merged into BL-012. Its pull request #5 stays open on GitHub: merge or close it there.");
 assert.equal(fxSettledText({ item: "BL-015", action: "remove", left: "Its branch b stays on GitHub" }, "BL-015"),
-  "BL-015: removed from the factory. It is not selected again. Its branch b stays on GitHub.");
+  "BL-015: removed from the factory. Its branch b stays on GitHub.");
+assert.equal(fxSettledText({ item: "BL-015", action: "remove", status: "pending" }, "BL-015"),
+  "BL-015: removed from the factory and marked Manual only, so it is not picked again.");
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: "build", route: "operator-merges",
   byRisk: true }, "BL-015"), "BL-015: accepted, merged by its risk, now at build.");
 assert.equal(fxSettledText({ item: "BL-015", action: "accept", stage: "wireframe" }, "BL-015"),
@@ -2443,6 +2445,32 @@ assert.equal(fxEventText({ type: "noticed-added", item: "BL-041", source: "BL-02
   "noticed-added · item BL-041 · from build · source BL-027 · kind defect · name The export drops the last row");
 assert.equal(fxEventText({ type: "noticed", item: "BL-027", from: "review", kept: 2, dropped: 1 }),
   "noticed · item BL-027 · from review · kept 2 · dropped 1");
+
+/* ---------- manualView: the flag "Manual only" ---------- */
+const manualView = extract("manualView");
+{
+  const row = (more) => Object.assign({ id: "BL-001", status: "new" }, more);
+  // The mark, and only for the flag itself.
+  assert.deepEqual(manualView(row({ manualOnly: true }), true).marks.map((m) => m.text), ["Manual only"]);
+  for (const it of [row(), row({ manualOnly: false }), row({ manualOnly: "x" }), null]) {
+    assert.deepEqual(manualView(it, false).marks, []);
+  }
+  // Sent only when the tick changed: Remove may have set the flag meanwhile.
+  assert.deepEqual(manualView(null, false).change, {});
+  assert.deepEqual(manualView(null, true).change, { manualOnly: true });
+  assert.deepEqual(manualView(row(), false).change, {});
+  assert.deepEqual(manualView(row({ manualOnly: true }), true).change, {});
+  assert.deepEqual(manualView(row({ manualOnly: true }), false).change, { manualOnly: false });
+  // The warning before the save is for an open item the factory has, and names a pull request.
+  const warns = (it) => /leaves the factory/.test(manualView(it, true).help);
+  assert.equal(warns(null), false);
+  assert.equal(warns(row()), false);
+  assert.equal(warns(row({ factory: { stage: "build" } })), true);
+  assert.equal(warns(row({ status: "shipped", factory: { stage: "done" } })), false);
+  assert.equal(warns(row({ manualOnly: true, factory: { stage: "build" } })), false);
+  assert.match(manualView(row({ factory: { pr: { number: 7, state: "open" } } }), true).help, /pull request #7 stays open/);
+  assert.doesNotMatch(manualView(row({ factory: { pr: { number: 7, state: "closed" } } }), true).help, /#7/);
+}
 
 /* ---------- stepsView: what an item says of the steps only the operator can do ---------- */
 const stepsView = extract("stepsView");

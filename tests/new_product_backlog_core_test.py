@@ -82,8 +82,8 @@ class ValidateShapeTest(unittest.TestCase):
         self.assertEqual(core.validate(self._data(_valid_item("BL-001"))), [])
 
     def test_bad_schema_version(self):
-        problems = core.validate({"schemaVersion": 16, "items": []})
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15", problems)
+        problems = core.validate({"schemaVersion": 17, "items": []})
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 or 16", problems)
 
     def test_missing_required_field(self):
         item = _valid_item("BL-001")
@@ -494,7 +494,7 @@ class VersionTest(unittest.TestCase):
     def test_version_flag(self):
         r = _run("--version")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "new-product-backlog 1.12")
+        self.assertEqual(r.stdout.strip(), "new-product-backlog 1.13")
 
 
 if __name__ == "__main__":

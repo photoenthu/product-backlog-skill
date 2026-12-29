@@ -69,6 +69,7 @@ import re
 import shutil
 import signal
 import subprocess
+import shlex
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -787,6 +788,11 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
     stop = store.stopped(path)
     if stop is not None:
         return _refuse(path, state, now, "stopped", stop_summary(stop))
+    # First of all: an open item marked manual only is a person's to build, and
+    # nothing below may touch it, the merge step least of all.
+    lines = intake.settle_manual(path, now)
+    if lines:
+        _commit(path, lines, state, now)
     # Every tick, before any work is chosen: shipped items move to done,
     # discarded ones leave, an item at done that is open again goes back to
     # groom. Code, not a handler: a failure fails the tick.
@@ -1668,7 +1674,8 @@ def _begin(path, cfg, state, clock, work, now):
     a blackout window the run would now reach refuses it as "blackout".
     Either refusal removes the run folder and counts no attempt. So does a
     step of the operator's that was added meanwhile and comes before this
-    build (factory_steps.held): they were told that the build waits. Once the
+    build (factory_steps.held): they were told that the build waits. So does an
+    item marked manual only meanwhile: it left the factory. Once the
     prepare has made the work folder no such step can be added any more."""
     spec = dict(work["spec"])
     settings_json = spec.pop("settingsJson", None)     # the runner gets its path instead
@@ -1713,7 +1720,8 @@ def _begin(path, cfg, state, clock, work, now):
             # it yet.
             shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
             return None, refused
-        if factory_steps.held(core.get_item(core.load(path), work["item"])):
+        row = core.get_item(core.load(path), work["item"])
+        if factory_steps.held(row) or core.is_manual(row):
             shutil.rmtree(Path(work["resultPath"]).parent, ignore_errors=True)
             return None, {"outcome": "idle"}
     _safe_point()                       # before the run starts: nothing of it is written yet
@@ -2916,12 +2924,18 @@ def set_stage(backlog_path, item_id: str, stage: str, now: datetime | None = Non
     build that will be redone (_staged). An item with no decision record
     sheds the brief's Decisions and Assumptions sections
     (intake.shed_sections). Its work folder is left to the next tick's
-    sweep. Returns the item."""
+    sweep. An item marked manual only is refused. Returns the item."""
     path = Path(backlog_path).resolve()
     now = now or store.now_utc()
     with core.write_lock(path):
         data = core.load(path)
-        old = core.get_item(data, item_id).get("factory") or {}
+        row = core.get_item(data, item_id)
+        if core.is_manual(row):
+            raise core.BacklogError(f"{item_id} is marked manual only, so the factory leaves it "
+                                    "alone. To let the factory build it, clear the mark first: "
+                                    f"backlog.py edit {shlex.quote(str(path))} {item_id} "
+                                    "--no-manual")
+        old = row.get("factory") or {}
         core.set_factory(data, item_id, _staged(old, stage, now))
         intake.shed_sections(data, item_id)
         item = core.get_item(data, item_id)

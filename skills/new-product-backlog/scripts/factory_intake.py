@@ -17,6 +17,10 @@
   settled reviews (shares).
 - The two counts the selection's limits apply to: what waits on the
   operator and what is in flight (waiting, in_flight, capacity).
+- An item marked manual only (`manualOnly`, a person builds it) is never
+  selected, and an open one leaves the factory in the save that marks it
+  (hand_over, handed_over); the tick takes out one that came with a git pull
+  (settle_manual).
 - The operator's removal of a door the door check no longer finds
   (clear_door).
 
@@ -65,8 +69,9 @@ def _order(item) -> tuple:
 
 def candidates(data: dict, cfg: dict, today) -> list:
     """Open items that may enter the factory, highest priority first, then
-    those the factory did not propose itself, then lowest id. An item qualifies when it has no factory object, is not in
-    stages.select.exclude, has every dependency shipped, has no
+    those the factory did not propose itself, then lowest id. An item qualifies
+    when it has no factory object, is not marked manual only
+    (core.is_manual), is not in stages.select.exclude, has every dependency shipped, has no
     do-not-build-before date after `today` (a datetime.date, the computer's
     local date), and no open step of the operator's comes before its build or
     is all of it (factory_steps.holds)."""
@@ -76,6 +81,7 @@ def candidates(data: dict, cfg: dict, today) -> list:
     found = [item for item in data["items"]
              if item.get("status") in OPEN_STATUSES
              and not item.get("factory")
+             and not core.is_manual(item)
              and item["id"] not in exclude
              and not steps_of.holds(item)
              and all(status.get(dep) == "shipped" for dep in item.get("dependencies") or [])
@@ -383,6 +389,65 @@ def closed_line(found: list) -> str:
     return "factory: " + "; ".join(parts)
 
 
+# --------------------------------------------------------- manual only ----
+
+def _handed(item) -> bool:
+    """Whether an item marked manual only still stands in the factory. A
+    closed one keeps its record: it says how it was built."""
+    return (core.is_manual(item) and bool(item.get("factory"))
+            and item.get("status") in OPEN_STATUSES)
+
+
+def hand_over(backlog_path, data: dict, item_id: str, now=None):
+    """Take an open item that is marked manual only out of the factory in
+    `data`, at whatever stage, as factory leave does: its groom and triage are
+    remembered and its record goes. The caller holds core.write_lock, saves
+    `data` and then calls handed_over with the answer. None when the item is
+    not such an item, or not in the factory."""
+    item = core.get_item(data, item_id)
+    if not _handed(item):
+        return None
+    gone = left_on_github(item["factory"])
+    core.set_factory(data, item_id, None)
+    remember(backlog_path, item, now)
+    return {"item": item_id, "gone": gone}
+
+
+def handed_over(backlog_path, out, now=None):
+    """After the save: the left event of an item hand_over took out, and the
+    pr-left one when something stays on GitHub. Returns the sentence that
+    tells the operator, or None when `out` is None."""
+    if out is None:
+        return None
+    try:
+        events.append(backlog_path, "left", now=now, item=out["item"], why="manual-only")
+    except OSError as e:                # a log that cannot be written undoes no save
+        print(f"factory: the left event was not written: {e}", file=sys.stderr)
+    said = f"{out['item']} left the factory: you build it now"
+    if out["gone"] is not None:
+        _left_event(backlog_path, now, out["item"], out["gone"])
+        said += ". " + left_words(out["gone"])
+    return said
+
+
+def settle_manual(backlog_path, now) -> list:
+    """A step of the tick, before any other work on an item: take out each
+    open item that is marked manual only and still has a factory record (it
+    came with a git pull). Returns the lines to commit. One save under
+    core.write_lock; with nothing to do no lock is taken."""
+    if not any(_handed(item) for item in core.load(backlog_path)["items"]):
+        return []
+    with core.write_lock(backlog_path):
+        data = core.load(backlog_path)
+        found = [hand_over(backlog_path, data, item["id"], now)
+                 for item in list(data["items"]) if _handed(item)]
+        if found:
+            core.save(backlog_path, data)
+    for out in found:
+        handed_over(backlog_path, out, now)
+    return [f"factory: {out['item']} is manual only, out of the factory" for out in found]
+
+
 # --------------------------------------------------------- groom memory ----
 
 def remember(backlog_path, item: dict, now=None) -> None:
@@ -451,7 +516,7 @@ NO_ROUTE = ("done", "retire")       # groom verdicts that end the item's way, wi
 
 
 class PartlyDone(core.BacklogError):
-    """The review saved the row, but a later step failed. The message says
+    """An answer saved the row, but a later step failed. The message says
     what was and was not done; `line` is the commit line for what was saved."""
 
     def __init__(self, message: str, line: str):
@@ -554,9 +619,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
 
     send-back: any item in the factory goes to groom, with `note` as its
     concern and its review removed. remove: any item in the factory leaves
-    it, its records remembered and its id added once to
-    stages.select.exclude. An item shipped or discarded by hand is only
-    removed: nothing is remembered or excluded, and accept and send-back
+    it, its records remembered and the item marked manual only, so it is not
+    selected again. An item shipped or discarded by hand is only
+    removed: nothing is remembered or marked, and accept and send-back
     refuse it (the next tick closes it, unless it is already at done or no
     tick runs: the factory is switched off or stopped).
 
@@ -569,8 +634,8 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     new review), the action raises Changed and writes nothing.
 
     The caller holds core.write_lock, as for every row write the server makes
-    inside writing(): this function takes no lock. One save of the row, then
-    the config (remove), then one review-settled event. Returns {item,
+    inside writing(): this function takes no lock. One save of the row,
+    then one review-settled event. Returns {item,
     action, stage (None once it left), route, status, summary, line}: the
     caller commits or notes `line`; a split adds `split` (the new ids) and a
     merge `mergedInto`, which the review-settled event carries too, with
@@ -581,8 +646,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     `summary` of an accept stay as they are. A send-back or remove of a
     split or merge card is marked oneClick in its event (shares). A wrong
     state or argument raises
-    BacklogError, and nothing is written. A config that cannot be saved
-    after the row was raises PartlyDone. Starts no run, and works whatever
+    BacklogError, and nothing is written. Starts no run, and works whatever
     the factory's switch, stop file, hold or blackout window."""
     path = Path(backlog_path).resolve()
     note = checked_note(action, route, groom, note)
@@ -661,8 +725,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
         if not closed:
             remember(path, item, now)
         core.set_factory(trial, item_id, None)
-        # A closed item is never selected, so it is not excluded either.
-        summary = "removed" if closed else "removed and excluded from selection"
+        # A closed item is never selected, so it is not marked either.
+        if not closed:
+            core.edit_item(trial, item_id, manual_only=True)
+        summary = "removed" if closed else "removed and marked manual only"
         stage, chosen = None, None
         gone = left_on_github(obj)
         if gone is not None:
@@ -672,21 +738,7 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     core.save(path, trial)
     if gone is not None:
         _left_event(path, now, item_id, gone)
-    failed = None
-    if action == "remove" and not closed:
-        exclude = cfg["stages"]["select"]["exclude"]
-        if item_id not in exclude:
-            exclude.append(item_id)
-            try:
-                store.save_config(path, cfg)
-            except (OSError, core.BacklogError) as e:
-                failed = e
     _settled_event(path, now, dict(fields, item=item_id, action=action, by=by))
-    if failed is not None:
-        raise PartlyDone(f"{item_id} left the factory, but it could not be added to "
-                         f"stages.select.exclude ({failed}); it may be selected again: add "
-                         "it to the exclude list in the factory settings",
-                         f"factory: {item_id} removed")
     out = {"item": item_id, "action": action, "stage": stage, "route": chosen,
            "status": core.get_item(trial, item_id)["status"], "summary": summary,
            "line": f"factory: {item_id} {summary}"}

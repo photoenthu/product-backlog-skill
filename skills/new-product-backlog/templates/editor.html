@@ -311,6 +311,10 @@ td.id-cell { white-space: nowrap; }
 .badge.blocked { --c: var(--block); }
 .badge.yours { --c: var(--accent); }
 .badge.later { --c: var(--muted); }
+.badge.manual { --c: var(--text); }
+.manual-row { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
+.field .manual-row { margin: 0; }
+.manual-row input { width: auto; margin: 0; }
 
 /* Status lamp pill */
 .pill {
@@ -1138,6 +1142,10 @@ table.fs-table { width: 100%; min-width: 560px; border-collapse: collapse; font-
         <input type="checkbox" id="needs-you">
         <span>Needs you</span>
       </label>
+      <label class="toggle" for="manual-only" title="Items you build yourself. The factory never picks them.">
+        <input type="checkbox" id="manual-only">
+        <span>Manual only</span>
+      </label>
     </div>
   </div>
 
@@ -1219,7 +1227,11 @@ function applyFilters(items, opts) {
     });
   };
 
+  /* "Manual only": the items a person builds and the factory never picks. */
+  const manualOnly = opts.manualOnly === true;
+
   let out = items.filter(function (it) {
+    if (manualOnly && it.manualOnly !== true) return false;
     if (needsYou && !isYours(it)) return false;
     if (hideBlocked && isBlocked(it)) return false;
     if (hideEmbargo && isEmbargoed(it)) return false;
@@ -1319,6 +1331,7 @@ const state = {
   priorities: [],
   hideBlocked: false,    // when true, drop items waiting on an unshipped dependency
   needsYou: false,       // when true, only items with a step the operator can take now
+  manualOnly: false,     // when true, only items the factory never picks
   hideEmbargo: false,    // when true, drop items whose doNotBuildBefore is still in the future
   sortKey: "id",
   sortDir: "asc",
@@ -1527,6 +1540,7 @@ function renderBody() {
     hideBlocked: state.hideBlocked,
     hideEmbargo: state.hideEmbargo,
     needsYou: state.needsYou,
+    manualOnly: state.manualOnly,
     today: todayStr(),
     sortKey: state.sortKey,
     sortDir: state.sortDir,
@@ -1600,7 +1614,7 @@ function renderRow(it, byId) {
   // name + description + readiness badges
   const nameCell = h("td", { class: "name-cell" });
   const nameLine = h("div", { class: "nm" }, it.name);
-  const marks = stepsView(it).marks;
+  const marks = manualView(it, false).marks.concat(stepsView(it).marks);
   if (warns.length || marks.length) {
     const badges = h("span", { class: "badges" });
     marks.forEach(function (m) {
@@ -1793,6 +1807,29 @@ function detailNoticed(view, byId) {
   return section;
 }
 
+// <manualView>
+/* The flag "Manual only" (manualOnly): a person builds the item and the factory
+   never picks it. `marks` go beside the name; `help` stands under the form's
+   checkbox and says what saving it as `ticked` does; `change` is what the form
+   sends, and nothing when the tick is as it was when the form opened: the
+   factory's Remove may have set the flag meanwhile. */
+function manualView(it, ticked) {
+  const was = !!it && it.manualOnly === true;
+  const f = it && it.factory && typeof it.factory === "object" ? it.factory : null;
+  const open = !!it && (it.status === "new" || it.status === "pending");
+  let help = "You build this one yourself. The factory never picks it.";
+  if (!ticked) help = was ? "The factory may pick it again." : "Tick this to build it yourself. The factory then never picks it.";
+  else if (!was && f && open) help = "The factory has this item now. When you save, it leaves the factory, " +
+    "and work still going on there is thrown away." +
+    (f.pr && typeof f.pr === "object" && f.pr.number && f.pr.state !== "closed"
+      ? " Its pull request #" + f.pr.number + " stays open on GitHub for you." : "");
+  return {
+    marks: was ? [{ kind: "manual", text: "Manual only", title: "You build this one yourself. The factory never picks it." }] : [],
+    help: help,
+    change: ticked === was ? {} : { manualOnly: ticked },
+  };
+}
+// </manualView>
 // <stepsView>
 /* What an item says of the steps only the operator can do (yourSteps): `marks`
    beside its name, `rows` for its drawer, `addWhen` the kinds that can still be
@@ -3648,10 +3685,12 @@ function clearFilters() {
   state.hideBlocked = false;
   state.hideEmbargo = false;
   state.needsYou = false;
+  state.manualOnly = false;
   document.getElementById("search").value = "";
   document.getElementById("hide-blocked").checked = false;
   document.getElementById("hide-embargo").checked = false;
   document.getElementById("needs-you").checked = false;
+  document.getElementById("manual-only").checked = false;
   persistView();
   refresh();
 }
@@ -3678,6 +3717,7 @@ function persistView() {
       hideBlocked: state.hideBlocked,
       hideEmbargo: state.hideEmbargo,
       needsYou: state.needsYou,
+      manualOnly: state.manualOnly,
       sortKey: state.sortKey,
       sortDir: state.sortDir,
     }));
@@ -3707,6 +3747,7 @@ function restoreView() {
   if (typeof saved.hideBlocked === "boolean") state.hideBlocked = saved.hideBlocked;
   if (typeof saved.hideEmbargo === "boolean") state.hideEmbargo = saved.hideEmbargo;
   if (typeof saved.needsYou === "boolean") state.needsYou = saved.needsYou;
+  if (typeof saved.manualOnly === "boolean") state.manualOnly = saved.manualOnly;
   if (sortableKeys().indexOf(saved.sortKey) !== -1) state.sortKey = saved.sortKey;
   if (saved.sortDir === "asc" || saved.sortDir === "desc") state.sortDir = saved.sortDir;
 }
@@ -3816,6 +3857,14 @@ function openModal(itemId) {
   const clearDate = h("button", { class: "btn ghost", type: "button",
     onClick: function () { dateIn.value = ""; } }, "Clear");
 
+  // The item as it was when the form opened: saveModal compares with it.
+  const manualIn = h("input", { type: "checkbox", id: "f-manual", "aria-describedby": "f-manual-help" });
+  manualIn.checked = manualView(editing, false).marks.length > 0;
+  const manualHelp = h("div", { class: "hint", id: "f-manual-help" });
+  const sayManual = function () { manualHelp.textContent = manualView(editing, manualIn.checked).help; };
+  manualIn.addEventListener("change", sayManual);
+  sayManual();
+
   const depPicker = buildDepPicker(modalState.editingId);
   const artWrap = h("div", { class: "artifacts" });
   const errBox = h("div", { class: "modal-error" });
@@ -3845,7 +3894,8 @@ function openModal(itemId) {
 
   const form = h("form", { onSubmit: function (e) { e.preventDefault(); saveModal({
     nameIn: nameIn, descIn: descIn, notesIn: notesIn, statusSel: statusSel,
-    prioritySel: prioritySel, dateIn: dateIn, errBox: errBox }); } },
+    prioritySel: prioritySel, dateIn: dateIn, errBox: errBox,
+    manual: manualView(editing, manualIn.checked).change }); } },
     errBox,
     field("Name", nameIn, true),
     field("Description", descIn),
@@ -3853,6 +3903,8 @@ function openModal(itemId) {
       field("Status", statusSel),
       field("Priority", prioritySel)),
     field("Do not build before", h("div", { class: "date-row" }, dateIn, clearDate)),
+    h("div", { class: "field" },
+      h("label", { class: "manual-row", for: "f-manual" }, manualIn, "Manual only"), manualHelp),
     field("Dependencies", depPicker),
     field("Notes", notesIn),
     field("Artifacts", artWrap)
@@ -4014,11 +4066,13 @@ async function saveModal(f) {
       .filter(function (a) { return (a.label || "").trim() || (a.url || "").trim(); })
       .map(function (a) { return { label: (a.label || "").trim(), url: (a.url || "").trim() }; }),
   };
+  Object.assign(body, f.manual);
   // Remember the stored priority: a manual change is something auto-prioritize
   // learns from, so after a successful save we ask why.
   const editingId = modalState.editingId;
   const stored = editingId ? state.items.find(function (i) { return i.id === editingId; }) : null;
   const prevPriority = stored ? stored.priority : null;
+  showBacklogNotice(null);
   try {
     let data;
     if (editingId) {
@@ -4027,6 +4081,7 @@ async function saveModal(f) {
       data = await api("POST", "/api/items", body);
     }
     state.items = data.items;
+    if (typeof data.left === "string" && data.left) showBacklogNotice(data.left + ".");
     closeModal();
     refresh();
     refreshGit();
@@ -5085,7 +5140,9 @@ function fxSettledText(settled, id) {
       (settled.stage ? ", now at " + (settled.stage === "wireframe" ? "drawing" : settled.stage) : ", left the factory") + "." + left;
   }
   if (settled.action === "send-back") return who + ": sent back to groom.";
-  return who + ": removed from the factory. It is not selected again." + left;
+  // An open item gets the flag "Manual only" with Remove; a closed one does not.
+  return who + ": removed from the factory" + (settled.status === "new" || settled.status === "pending"
+    ? " and marked Manual only, so it is not picked again." : ".") + left;
 }
 // </fxSettledText>
 
@@ -5176,7 +5233,7 @@ function fxRemoveButton(id, onConfirm) {
   btn.addEventListener("click", function () {
     if (!armedAt) {
       armedAt = Date.now();
-      btn.textContent = "Click again to remove: " + id + " leaves the factory and is not selected again";
+      btn.textContent = "Click again to remove: " + id + " leaves the factory and is marked manual only";
       return;
     }
     if (Date.now() - armedAt < 400) return;
@@ -7936,6 +7993,9 @@ async function boot() {
   document.getElementById("hide-embargo").addEventListener("change", function (e) {
     state.hideEmbargo = e.target.checked; persistView(); renderBody(); syncSelectionUI();
   });
+  document.getElementById("manual-only").addEventListener("change", function (e) {
+    state.manualOnly = e.target.checked; persistView(); renderBody(); syncSelectionUI();
+  });
   document.getElementById("needs-you").addEventListener("change", function (e) {
     state.needsYou = e.target.checked; persistView(); renderBody(); syncSelectionUI();
   });
@@ -7976,6 +8036,7 @@ async function boot() {
   document.getElementById("hide-blocked").checked = state.hideBlocked;
   document.getElementById("hide-embargo").checked = state.hideEmbargo;
   document.getElementById("needs-you").checked = state.needsYou;
+  document.getElementById("manual-only").checked = state.manualOnly;
 
   buildChips();
   buildHead();

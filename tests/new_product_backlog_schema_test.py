@@ -189,7 +189,8 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                            "why": line(core.GROOM_WHY_MAX)}})
         self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.AUTONOMY_SCHEMA_VERSION)
+                         core.MANUAL_SCHEMA_VERSION)
+        self.assertEqual(ITEM["properties"]["manualOnly"], {"type": "boolean", "const": True})
 
     def test_the_rating_and_what_a_hands_free_project_writes_match_core(self):
         props = ITEM["properties"]["factory"]["properties"]
