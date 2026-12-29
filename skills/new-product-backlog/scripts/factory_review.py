@@ -1444,8 +1444,32 @@ def review_next(item, result, ctx) -> dict:
     return noticed.onto(item, answer, ctx, "review")
 
 
+def review_shortcut(item, cfg, data, now, backlog_path):
+    """Send an item on to merge with the review it has, when its change was
+    only put on a newer base and is the same change (factory_build._carried)
+    and passed verification there. None means "run the review". Asked on every
+    tick; it reads the row alone and never raises on one of any shape."""
+    obj = item.get("factory") if isinstance(item, dict) else None
+    obj = obj if isinstance(obj, dict) else {}
+    built, verified, record = (obj.get(key) if isinstance(obj.get(key), dict) else {}
+                               for key in ("build", "verify", "reviewed"))
+    head = built.get("head")
+    if not (risk.asked(cfg) and record.get("carried") is True and isinstance(head, str) and head
+            and record.get("verdict") == "pass" and record.get("head") == head
+            and verified.get("passed") is True and verified.get("head") == head
+            and risk.kept(record.get(risk.FIELD)) is not None):
+        return None
+    import factory_merge as merge       # here: factory_merge imports this module
+    pr = merge.first_record(item, cfg, now)
+    said = {"head": head, "risk": risk.rated(item, cfg)["level"]}
+    if pr["why"]:
+        said["why"] = list(pr["why"])
+    return {"stage": "merge", "factory": {"pr": pr}, "events": [["review-kept", said]]}
+
+
 stages.STAGES["review"] = {
     "context": True,
+    "shortcut": review_shortcut,
     "prepare": review_prepare,
     "spec": review_spec,
     "input": review_input,

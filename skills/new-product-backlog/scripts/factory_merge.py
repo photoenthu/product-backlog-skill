@@ -7,7 +7,8 @@ request with `gh`, watches it, and merges it only when every gate passes.
 Otherwise the pull request is the operator's, and the row says why. A check
 that failed on GitHub is such a reason (checks-failed) and never a return to
 build: the failure may have nothing to do with the code (a preview deploy,
-for one), and a rebuild cannot fix that. Only a conflict goes back by itself.
+for one), and a rebuild cannot fix that. Only a conflict goes back by itself,
+and, in a project that merges by risk, a base that moved on.
 
   gates       a pure function of the row and the config, in the order of
               core.PR_REASONS. A gate that cannot be evaluated (a record
@@ -1677,6 +1678,24 @@ def _taken_over(seen, pr) -> bool:
             or seen.get("draft") is not False)
 
 
+def _only_moved(item, cfg, seen, record) -> bool:
+    """Whether that main moved on is the one thing between this pull request
+    and its merge, in a project that merges by risk: the replay then puts the
+    same change on the new base (factory_build.build_shortcut). Without it
+    each merge would hand every other open pull request to the operator.
+    `record` is _watched's. False once core.CONFLICTS_MAX returns of this kind
+    or for a conflict are on the row: the pull request is then the
+    operator's, and never parked for it."""
+    rework = _rec(_obj(item), "rework")
+    tried = rework.get("conflicts", 0)
+    return (record["why"] == ["base-moved"] and store.merge_level(cfg) != "kinds"
+            and store.stage_mode(cfg, "merge") == "on"
+            and record.get("base") == cfg["git"]["branch"]
+            and _commit(seen.get("baseTip"))
+            and seen["baseTip"] != _rec(_obj(item), "build").get("base")
+            and _whole(tried) and tried < core.CONFLICTS_MAX)
+
+
 def decide(item, cfg, seen, now) -> dict:
     """What the launcher does about an open pull request GitHub describes
     as `seen` (view's answer, with "workflow" when there are no checks), in
@@ -1688,8 +1707,9 @@ def decide(item, cfg, seen, now) -> dict:
     closed; another head, another base, another repository or a draft:
     taken over, a note, and from then on nothing but the first two rows;
     {"do": "back", "evidence", "conflict": True} a conflict, whose return
-    is counted apart (factory_build.back) and is the only return decide
-    gives; nothing while
+    is counted apart (factory_build.back); the same with "moved": True when
+    the base moved on and nothing else holds it (_only_moved); decide gives
+    no other return; nothing while
     a merge asked in this tick (pr.mergeAsked at `now` or later) stands,
     and an older one is cleared; {"do": "merge", "pr": <the record to save
     with the intent>} when no reason stands and _ready; else {"do": "note",
@@ -1729,6 +1749,9 @@ def decide(item, cfg, seen, now) -> dict:
         return {"do": "nothing"}        # asked in this tick: its answer comes on the next
     current = {k: v for k, v in pr.items() if k != "mergeAsked"}   # an older intent: cleared
     record = _watched(item, cfg, seen, now, current)
+    if _only_moved(item, cfg, seen, record):
+        return {"do": "back", "evidence": build.moved_evidence(cfg["git"]["branch"]),
+                "conflict": True, "moved": True}
     if not record["why"] and _ready(seen, current, now):
         return {"do": "merge", "pr": record}
     return {"do": "nothing"} if record == pr else {"do": "note", "pr": record}
@@ -2172,7 +2195,8 @@ class _Step:
                 kind, found, lines = "parked", [], []
             elif do == "back":
                 answer = build.back(row, self.cfg, "merge", decision["evidence"], now,
-                                    conflict=decision.get("conflict") is True)
+                                    conflict=decision.get("conflict") is True,
+                                    moved=decision.get("moved") is True)
                 record = dict(answer.get("factory") or {},
                               pr=dict(_sent_back(obj) or {}, seen=_seen(seen)))
                 if "park" in answer:

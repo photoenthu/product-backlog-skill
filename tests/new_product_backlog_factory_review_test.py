@@ -306,7 +306,8 @@ class RegistryTest(unittest.TestCase):
     def test_the_stage_is_registered_with_context_prepare_and_a_structured_result(self):
         handler = stages.STAGES["review"]
         self.assertEqual(set(handler), {"context", "prepare", "spec", "input", "result",
-                                        "validate", "next"})
+                                        "validate", "next", "shortcut"})
+        self.assertIs(handler["shortcut"], review.review_shortcut)
         self.assertIs(handler["context"], True)
         self.assertEqual(handler["result"], "structured")
         self.assertIs(handler["prepare"], review.review_prepare)
@@ -2758,6 +2759,61 @@ class PlainLineTest(unittest.TestCase):
         for value in (None, 7, True, ["x"], {"x": 1}, b"x"):
             with self.subTest(value=value):
                 self.assertFalse(asks._plain(value, 100))
+
+
+class KeptReviewTest(unittest.TestCase):
+    """review_shortcut: a change that was only put on a newer base keeps the
+    review it has."""
+    HEAD = "4" * 40
+
+    def setUp(self):
+        self.cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        self.cfg["merge"]["upTo"] = "medium"
+        self.cfg["stages"]["merge"]["mode"] = "on"
+
+    def item(self, build=None, verify=None, **reviewed):
+        return {"id": "BL-001", "name": "Add the thing", "factory": {
+            "stage": "review", "triage": {"route": "hands-off", "door": None},
+            "build": dict(build_record("1" * 40, self.HEAD), **(build or {})),
+            "verify": dict(verify_record(self.HEAD), **(verify or {})),
+            "pr": {"state": "open", "since": at(NOW), "branch": BRANCH, "number": 7,
+                   "head": "5" * 40},
+            "reviewed": dict({"at": at(NOW), "run": "r", "head": self.HEAD, "model": "opus",
+                              "verdict": "pass", "reason": "Fine.", "carried": True,
+                              "risk": {"level": "low", "why": "It would read oddly."}},
+                             **reviewed)}}
+
+    def kept(self, item):
+        return review.review_shortcut(item, self.cfg, {}, NOW, Path("/nowhere"))
+
+    def test_it_goes_on_to_merge_with_no_run(self):
+        got = self.kept(self.item())
+        self.assertEqual((got["stage"], got["events"]),
+                         ("merge", [["review-kept", {"head": self.HEAD, "risk": "low"}]]))
+        pr = got["factory"]["pr"]
+        self.assertEqual((pr["state"], pr["number"], pr["who"], pr["why"]),
+                         ("local", 7, "factory", []))
+        self.assertEqual(sorted(got["factory"]), ["pr"])        # the record stays as it is
+
+    def test_a_flag_found_on_the_new_diff_still_counts(self):
+        got = self.kept(self.item(build={"door": {"name": "auth", "matched": "path a.py"}}))
+        self.assertEqual(got["factory"]["pr"]["why"], ["risk"])
+        self.assertEqual(got["events"][0][1]["why"], ["risk"])
+
+    def test_anything_else_runs_the_review(self):
+        cases = {"an ordinary record": self.item(carried=None),
+                 "another commit": self.item(head="6" * 40),
+                 "not a pass": self.item(verdict="escalate"),
+                 "no rating": self.item(risk=None),
+                 "not verified": self.item(verify={"passed": False}),
+                 "verified at another commit": self.item(verify={"head": "6" * 40})}
+        for name, item in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.kept(item))
+        for odd in (None, {}, {"factory": 5}, {"factory": {"build": 1, "reviewed": []}}):
+            self.assertIsNone(self.kept(odd))
+        self.cfg["merge"]["upTo"] = "kinds"
+        self.assertIsNone(self.kept(self.item()))
 
 
 class RiskReviewTest(Project):

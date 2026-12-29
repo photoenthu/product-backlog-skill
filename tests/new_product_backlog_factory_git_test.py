@@ -1111,6 +1111,23 @@ class ReplayTest(Project):
             fgit.replay(self.copy, self.change)             # never fetched
         self.clean()
 
+    def test_the_same_change_on_another_base(self):
+        # Read by git's object ids: the files, modes and contents before and after.
+        def tree(base, files, **kw):
+            return plumbed_commit(self.root, base, files, **kw)
+        base = tree(self.first, {"a.txt": "one\n", "b.txt": "two\n"})
+        head = tree(base, {"a.txt": "ONE\n"})
+        elsewhere = tree(base, {"c.txt": "new\n"})
+        beside = tree(base, {"a.txt": "one\nmore\n"})
+        same = lambda *more: fgit.same_change(self.root, base, head, *more)
+        self.assertTrue(same(elsewhere, tree(elsewhere, {"a.txt": "ONE\n"})))
+        self.assertFalse(same(elsewhere, tree(elsewhere, {"a.txt": "ONE!\n"})))
+        self.assertFalse(same(elsewhere, tree(elsewhere, {"a.txt": "ONE\n", "d.txt": "x\n"})))
+        self.assertFalse(same(elsewhere, elsewhere))
+        self.assertFalse(same(beside, tree(beside, {"a.txt": "ONE\n"})))
+        with self.assertRaises(fgit.GitError):
+            same(elsewhere, "9" * 40)
+
     def test_the_patch_of_a_change_applies_elsewhere(self):
         patch = fgit.patch_bytes(self.root, self.first, self.change, 100000)
         self.assertIn(b"diff --git a/src/a.py b/src/a.py", patch)

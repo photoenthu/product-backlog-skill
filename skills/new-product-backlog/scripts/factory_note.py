@@ -330,7 +330,7 @@ def chances(found, cfg, data) -> list:
                 passed.add(item)
                 if item not in there:
                     end(item)
-        elif type_ in ("sent-back-to-build", "pr-sent-back", "reopened") \
+        elif type_ in ("sent-back-to-build", "base-moved-on", "pr-sent-back", "reopened") \
                 or type_ == "stage-set" and event.get("stage") in before_merge \
                 or type_ == "review-settled" and event.get("action") == "send-back" \
                 and item in passed:

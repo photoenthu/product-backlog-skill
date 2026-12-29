@@ -3249,6 +3249,52 @@ class ReplayTest(Project):
             dict(self.item["factory"]), "verify", answer["factory"], NOW))
         self.assertIs(core.get_item(data, "BL-001")["factory"]["build"]["replayed"], True)
 
+    RATED = {"level": "low", "why": "A page would read oddly."}
+
+    def carried(self, files=None, up_to="medium", evidence=None, **reviewed):
+        """The reviewed record the replay answers with, the base having moved
+        by `files`."""
+        self.cfg["merge"]["upTo"] = up_to
+        self.item["factory"]["rework"]["evidence"] = evidence or build.moved_evidence("main")
+        self.item["factory"]["reviewed"] = dict({
+            "at": self.back_at, "run": "r", "head": self.last, "model": "opus",
+            "verdict": "pass", "reason": "Fine.", "risk": dict(self.RATED)}, **reviewed)
+        self.publish(files or {"other.txt": "x\n"})
+        answer = self.shortcut()
+        self.assertEqual(answer["stage"], "verify")
+        return answer["factory"]["reviewed"], answer["factory"]["build"]["head"]
+
+    def test_the_same_change_on_a_base_that_moved_on_keeps_its_review(self):
+        record, head = self.carried()
+        self.assertEqual(record, dict(self.item["factory"]["reviewed"], head=head, carried=True))
+        self.assertNotEqual(head, self.last)
+        self.assertEqual(core._validate_reviewed(record, "reviewed"), [])
+
+    def test_a_base_that_changed_one_of_its_files_brings_the_review_back(self):
+        # The change is the last line of a file whose first one the base changes.
+        text = "".join(f"line {n}\n" for n in range(40))
+        self.old_base = self.publish({"long.txt": text})
+        self.last = plumbed_commit(self.root, self.old_base, {"long.txt": text + "new\n"},
+                                   message="BL-001: Add the thing")
+        raw_git(self.root, "update-ref", "refs/heads/" + self.BRANCH, self.last)
+        self.item["factory"]["build"].update(base=self.old_base, head=self.last)
+        self.assertIsNone(self.carried({"long.txt": "first\n" + text})[0])
+
+    def test_a_review_is_kept_only_for_a_rated_pass_of_that_commit(self):
+        for name, over in (("escalated", dict(verdict="escalate")),
+                           ("of another commit", dict(head="1" * 40)),
+                           ("no rating", dict(risk=None)), ("by kind", dict(up_to="kinds"))):
+            with self.subTest(name):
+                self.setUp()
+                self.assertIsNone(self.carried(**over)[0])
+
+    def test_the_two_returns_are_told_apart(self):
+        moved = {"from": "merge", "evidence": build.moved_evidence("main")}
+        clash = {"from": "merge", "evidence": build.conflict_evidence("main")}
+        self.assertEqual((build.is_moved(moved), build.is_conflict(moved)), (True, False))
+        self.assertEqual((build.is_moved(clash), build.is_conflict(clash)), (False, True))
+        self.assertFalse(build.is_moved(dict(moved, **{"from": "operator"})))
+
     def test_a_later_return_continues_from_the_replayed_commit(self):
         new_base = self.publish({"other.txt": "x\n"})
         answer = self.shortcut()

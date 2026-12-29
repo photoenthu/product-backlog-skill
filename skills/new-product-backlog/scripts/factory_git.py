@@ -1056,6 +1056,19 @@ def patch_bytes(root, base, head, limit, timeout=60) -> bytes | None:
                            _commit_arg(base), _commit_arg(head), "--"], limit, timeout)
 
 
+def same_change(root, base, head, other_base, other_head) -> bool:
+    """Whether two changes are the very same: the same files, each from the
+    same content to the same content, with the same modes. So a change put on
+    another base equals the one before only when that base changed none of its
+    files. By git's object ids, so it holds for a change of any size. GitError
+    when git cannot read a commit."""
+    def raw(a, b):
+        return run(root, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff",
+                          "--no-textconv", "--no-color", "--no-relative", "-z",
+                          "--end-of-options", _commit_arg(a), _commit_arg(b), "--"])
+    return raw(base, head) == raw(other_base, other_head)
+
+
 def push(root, remote, branch, lease=None, timeout=PUSH_TIMEOUT, commit=None) -> None:
     """Push local `branch` (a factory/ branch, else ValueError before git is
     called) to the same name on `remote`. With `lease` (a commit) the remote

@@ -1447,6 +1447,55 @@ class DecideTest(unittest.TestCase):
                          {"do": "back", "evidence": "the pull request conflicts with main",
                           "conflict": True})
 
+    def test_a_base_that_moved_goes_back_only_when_nothing_else_holds_it(self):
+        rated = reviewed_record(C2, risk={"level": "low", "why": "A page would read oddly."})
+        moved = {"do": "back", "conflict": True, "moved": True,
+                 "evidence": build.moved_evidence("main")}
+        def decided(s=None, cfg=None, why=(), **records):
+            it = item(pr=open_pr(why=list(why)), **dict({"reviewed": rated}, **records))
+            return self.decide(it, cfg or config(upTo="medium"), s or seen(base_tip=C3))
+        self.assertEqual(decided(), moved)
+        for s in (seen(base_tip=C3, base_oid=C3), seen(base_tip=C3, checks="pending"),
+                  seen(base_tip=C3, mergeable="UNKNOWN")):
+            self.assertEqual(decided(s), moved)
+        for limit in core.RISK_LEVELS:
+            self.assertEqual(decided(cfg=config(upTo=limit)), moved)
+        # A record an earlier tick, or an earlier release, made the operator's.
+        self.assertEqual(decided(why=["base-moved"]), moved)
+        # By kind it stays the operator's, as it was; so with merging not on.
+        for cfg in (config(), config(merge_mode="report", upTo="medium"),
+                    config(merge_mode="off", upTo="medium")):
+            got = decided(cfg=cfg)
+            self.assertEqual(got["do"], "note")
+            self.assertIn("base-moved", got["pr"]["why"])
+        # Anything else that holds it is a person's to look at first.
+        high = dict(rated, risk={"level": "high", "why": "It moves money."})
+        for over, reason in ((dict(reviewed=high), "risk"),
+                             (dict(reviewed=dict(rated, verdict="escalate")), "escalated"),
+                             (dict(why=["refused"]), "refused"),
+                             (dict(s=seen(base_tip=C3, checks="failed", failed=["ci"])),
+                              "checks-failed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(decided(**over)["pr"]["why"],
+                                 [r for r in core.PR_REASONS if r in (reason, "base-moved")])
+        # No tip was read, or only GitHub's older reading differs: not this.
+        for s in (seen(base_tip=None), seen(base_oid=C3), seen(base="dev", base_tip=C3)):
+            self.assertNotEqual(decided(s)["do"], "back")
+        # A conflict is told as one.
+        self.assertEqual(decided(seen(base_tip=C3, mergeable="CONFLICTING"))["evidence"],
+                         build.conflict_evidence("main"))
+
+    def test_after_five_returns_a_moved_base_is_the_operators_and_never_parks(self):
+        for count, do in ((0, "back"), (core.CONFLICTS_MAX - 1, "back"),
+                          (core.CONFLICTS_MAX, "note")):
+            it = item(pr=open_pr(), reviewed=reviewed_record(C2, risk={
+                "level": "low", "why": "A page would read oddly."}),
+                rework={"count": 0, "from": "merge", "at": at(NOW), "evidence": "x",
+                        "conflicts": count})
+            got = self.decide(it, config(upTo="high"), seen(base_tip=C3))
+            self.assertEqual(got["do"], do)
+        self.assertEqual(got["pr"]["why"], ["base-moved"])
+
     def test_a_failed_check_is_the_operators_and_never_goes_back(self):
         # 0.18.1: a failed check sent the item back to build, and a rebuild
         # cannot fix a pipeline that is broken for a reason outside the code.
@@ -2217,6 +2266,21 @@ class StepWatchTest(Project):
         obj = self.row()["factory"]
         self.assertEqual((obj["stage"], obj["rework"]["count"], obj["rework"]["conflicts"]),
                          ("build", 1, 2))
+
+    def test_a_base_that_moved_on_goes_back_and_is_no_trouble(self):
+        reviewed = reviewed_record(self.head, risk={"level": "low", "why": "It would read oddly."})
+        self.set_row(pr=open_pr(head=self.head), reviewed=reviewed)
+        self.fake({"pr view": self.answer()})
+        with mock.patch.object(merge.fgit, "remote_tip", return_value=C3):
+            out = self.step(cfg=config(upTo="medium"))
+        obj = self.row()["factory"]
+        self.assertEqual(obj["stage"], "build")
+        self.assertTrue(build.is_moved(obj["rework"]))
+        self.assertEqual((obj["rework"]["count"], obj["rework"]["conflicts"]), (0, 1))
+        self.assertEqual(obj["reviewed"], reviewed)             # the replay decides on it
+        self.assertIn(["base-moved-on", {"item": "BL-001", "from": "merge", "conflicts": 1}],
+                      out["events"])
+        self.assertNotIn("sent-back-to-build", [e[0] for e in out["events"]])
 
     def test_the_conflict_after_five_parks_with_its_own_reason(self):
         self.set_row(pr=open_pr(head=self.head),

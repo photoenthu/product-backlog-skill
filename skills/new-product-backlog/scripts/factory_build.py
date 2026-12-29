@@ -75,6 +75,7 @@ import factory_events as events
 import factory_exec as fexec
 import factory_git as fgit
 import factory_noticed as noticed
+import factory_risk
 import factory_governor as governor
 import factory_mock
 import factory_runner
@@ -254,6 +255,7 @@ DETAIL_MAX = 200
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 CONTINUE_FROM = ("verify", "review", "operator")   # the returns a build continues from
 CONFLICT_PREFIX = "the pull request conflicts with "    # the merge step's evidence for a conflict
+MOVED_PREFIX = "nothing is wrong with the change, but the base branch has moved on since it was built: "
 # Why a conflict's return parks an item: only after core.CONFLICTS_MAX earlier
 # ones. A base that moved is not the build's fault, so maxRework never does.
 CONFLICT_PARK = "the pull request conflicted with {branch} more than {most} times"
@@ -1980,11 +1982,27 @@ def conflict_evidence(branch) -> str:
     return CONFLICT_PREFIX + str(branch)
 
 
-def is_conflict(rework) -> bool:
-    """Whether a rework record is the merge step's return for a conflict."""
+def moved_evidence(branch) -> str:
+    """The rework evidence the merge step gives when the base branch moved on
+    and nothing else holds the pull request. is_moved reads it back."""
+    return MOVED_PREFIX + str(branch)
+
+
+def _from_merge(rework, prefix) -> bool:
     return (isinstance(rework, dict) and rework.get("from") == "merge"
             and isinstance(rework.get("evidence"), str)
-            and rework["evidence"].startswith(CONFLICT_PREFIX))
+            and rework["evidence"].startswith(prefix))
+
+
+def is_conflict(rework) -> bool:
+    """Whether a rework record is the merge step's return for a conflict."""
+    return _from_merge(rework, CONFLICT_PREFIX)
+
+
+def is_moved(rework) -> bool:
+    """Whether a rework record is the merge step's return because the base
+    branch moved on (factory_merge.decide, while the project merges by risk)."""
+    return _from_merge(rework, MOVED_PREFIX)
 
 
 def _replay_memo(backlog_path, item):
@@ -2024,7 +2042,8 @@ def _replay_noted(backlog_path, item, now, base, result, why=None, files=()) -> 
 
 def build_shortcut(item, cfg, data, now, backlog_path):
     """Replay the last build onto the base's new tip when the merge step
-    sent the item back because its pull request conflicts (is_conflict),
+    sent the item back because its pull request conflicts (is_conflict) or
+    because the base only moved on (is_moved),
     with no run and no attempt. None means "run the build".
 
     The engine asks this on every tick, before admission, and counts a
@@ -2092,7 +2111,7 @@ def _replay(item, cfg, now, backlog):
     if not isinstance(obj, dict):
         return None
     rework, record, attempts = obj.get("rework"), obj.get("build"), obj.get("attempts")
-    if not (is_conflict(rework) and isinstance(record, dict)
+    if not ((is_conflict(rework) or is_moved(rework)) and isinstance(record, dict)
             and record.get("outcome") == "built"):
         return None
     if isinstance(attempts, dict) and attempts.get("build"):
@@ -2152,6 +2171,7 @@ def _replay(item, cfg, now, backlog):
             return _replay_noted(backlog, item, now, base, "failed",
                                  why=problems[0] if problems else "nothing was kept")
         facts = _diff_facts(cfg, root, branch, base, new, changed, tests, [], edits)
+        reviewed = _carried(obj, cfg, root, old_base, head, base, new)
     finally:
         ws.release(backlog, item["id"], held, token)
     renewed = copy.deepcopy(record)
@@ -2163,9 +2183,30 @@ def _replay(item, cfg, now, backlog):
         renewed.pop("instructions", None)
     renewed.update(at=store.iso(now), replayed=True)
     return {"stage": "verify",
-            "factory": {"build": renewed, "verify": None, "reviewed": None},
+            "factory": {"build": renewed, "verify": None, "reviewed": reviewed},
             "events": [["build-replayed", {"from": head, "head": new, "base": base,
                                            "files": facts["files"], "lines": facts["lines"]}]]}
+
+
+def _carried(obj, cfg, root, old_base, head, base, new):
+    """The reviewed record a replayed change keeps, naming the new commit and
+    marked `carried`, or None when the review has to run again. Only while the
+    project merges by risk; only a pass of the very commit that was replayed,
+    with a usable rating; and only when the replayed change is the same
+    (factory_git.same_change: the base changed none of its files). Then the
+    review stage does not run again (factory_review.review_shortcut), and the
+    verification does, on the new tree."""
+    record = obj.get("reviewed")
+    if not (factory_risk.asked(cfg) and isinstance(record, dict)
+            and record.get("verdict") == "pass" and record.get("head") == head
+            and factory_risk.kept(record.get(factory_risk.FIELD)) is not None):
+        return None
+    try:
+        if not fgit.same_change(root, old_base, head, base, new):
+            return None
+    except fgit.GitError:
+        return None
+    return dict(copy.deepcopy(record), head=new, carried=True)
 
 
 def _leave_patch(backlog_path, item, root, repo, memo) -> None:
@@ -3635,7 +3676,7 @@ def _counted(value, most) -> int:
     return min(value, most) if whole else 0
 
 
-def back(item, cfg, origin, evidence, now, conflict=False) -> dict:
+def back(item, cfg, origin, evidence, now, conflict=False, moved=False) -> dict:
     """The answer that sends an item back to build from `origin` (verify,
     review, merge) with `evidence`. The rework record keeps the latest
     return's origin, time and evidence (cut to core.EVIDENCE_MAX), and two
@@ -3652,7 +3693,9 @@ def back(item, cfg, origin, evidence, now, conflict=False) -> dict:
     The base moved, which is not the build's fault, so maxRework is never
     asked. It parks only when core.CONFLICTS_MAX earlier ones are on the
     record, with CONFLICT_PARK as the reason. Its event carries `conflicts`
-    in place of `count`."""
+    in place of `count`. With `moved` too the base only moved on, and nothing
+    went wrong: the event is `base-moved-on`, which no count of troubles
+    reads. (The merge step asks for that only while there is room for it.)"""
     rework = (item.get("factory") or {}).get("rework")
     rework = rework if isinstance(rework, dict) else {}
     count = _counted(rework.get("count"), core.REWORK_MAX)
@@ -3668,8 +3711,8 @@ def back(item, cfg, origin, evidence, now, conflict=False) -> dict:
             return {"park": f"{origin}: {reason}", "factory": {"rework": record}}
         record["conflicts"] = conflicts + 1
         return {"stage": "build", "factory": {"rework": record},
-                "events": [["sent-back-to-build", {"from": origin,
-                                                   "conflicts": record["conflicts"]}]]}
+                "events": [["base-moved-on" if moved else "sent-back-to-build",
+                            {"from": origin, "conflicts": record["conflicts"]}]]}
     kept = rework.get("conflicts")
     if (isinstance(kept, int) and not isinstance(kept, bool)
             and 0 <= kept <= core.CONFLICTS_MAX):
