@@ -229,6 +229,8 @@ def cases(found, cfg) -> list:
             reason = _text(event, "reason")
             answered = reason in NOTHING_TO_ACCEPT if reason else item in blocked
             blocked.discard(item)
+            if event.get("by") == "factory":
+                continue                # it settled its own card: nobody disagreed
             if event.get("action") == "send-back" and event.get("outOfDate") is not True \
                     and not answered:
                 add(DISAGREED, "card", event)

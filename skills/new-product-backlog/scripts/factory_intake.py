@@ -441,6 +441,11 @@ def forget_closed(backlog_path, data: dict) -> list:
 
 REVIEW_ACTIONS = ("accept", "send-back", "remove")
 BUILD_BLOCKED = "build-blocked"     # the review reason of a build that stopped on a question
+CLOSED_NOTE = (" Done without asking you: in this project the factory settles such questions. To "
+               "keep the item, set its status back to new.")
+"""On an item that the factory closed on its own word (factory_settle), in
+its notes. Once it is open again, its next such card waits for the operator."""
+PART_NOTE = " The factory split it without asking you, and does not split a part again."
 ONE_CLICK = ("split", "merge")      # groom verdicts one Accept carries out (_split, _merge)
 NO_ROUTE = ("done", "retire")       # groom verdicts that end the item's way, with no route
 
@@ -531,7 +536,9 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     An item that matched a one-way door (in the triage record, the row
     before the accept or the row after it) is never routed hands-off, and
     the door is written into the triage record. Nor is one the factory
-    proposed itself (its origin). An accept that does not
+    proposed itself (its origin), unless changes are merged by their risk.
+    `by` "factory" is the factory's own accept (factory_settle): what it
+    closes says so in its notes. An accept that does not
     apply the groom's waiting changes lowers hands-off to operator-merges:
     the route was scored on text that was not applied. A card the build
     left (build-blocked) is refused: it is sent back with a note or removed.
@@ -634,7 +641,10 @@ def review(backlog_path, item_id: str, action: str, now, by: str, route=None, gr
     elif action == "send-back":
         from factory import _staged     # here: factory.py imports this module
         decisions.refuse_damaged(data, item_id)
-        core.set_factory(trial, item_id, dict(_staged(obj, "groom", now), concern=note))
+        sent = dict(_staged(obj, "groom", now), concern=note)
+        if by == "factory":
+            sent["retried"] = True      # the one more look an item gets (factory_settle)
+        core.set_factory(trial, item_id, sent)
         stage, chosen, summary = "groom", None, "sent back to groom"
         card = obj.get("review")
         given = card.get("reasons") if isinstance(card, dict) else None
@@ -810,8 +820,8 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
             raise core.BacklogError(f"{item_id} has no route to accept ({reasons}): choose one")
     if verdict in ONE_CLICK:
         plan = one_click_plan(item, cfg)
-        carried = (_split(data, item, record, now, plan) if verdict == "split"
-                   else _merge(data, item, record, now, plan, path))
+        carried = (_split(data, item, record, now, plan, by == "factory") if verdict == "split"
+                   else _merge(data, item, record, now, plan, path, by == "factory"))
         door = plan["door"] if plan else None
         return dict({"stage": None, "route": None, "proposed": None,
                      "door": store.one_line(door["name"], store.DOOR_TEXT_MAX) if door else None,
@@ -842,6 +852,8 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
     result = {"stage": None, "route": None, "proposed": proposed, "door": None,
               "verdict": verdict, "lowered": False}
     if verdict == "retire":
+        if by == "factory":
+            core.edit_item(data, item_id, notes=str(after.get("notes") or "").rstrip() + CLOSED_NOTE)
         core.set_factory(data, item_id, None)   # discarded: nothing to remember
         return result
     fresh = dict(obj, groom=settled)
@@ -861,8 +873,9 @@ def _accept(data, item, cfg, now, by, route, groom, path) -> dict:
                     f"{item_id} matched the one-way door {door['name']} ({door['matched']}): it "
                     "is never routed hands-off; choose operator-merges or needs-decisions")
             chosen = "operator-merges"
-        if chosen == "hands-off" and noticed.proposed(item):
-            # The merge gates hold such an item whatever its route says.
+        if chosen == "hands-off" and noticed.proposed(item) and store.merge_level(cfg) == "kinds":
+            # The merge gates hold such an item whatever its route says; where
+            # changes are merged by their risk they do not.
             if route is not None:
                 raise core.BacklogError(
                     f"{item_id} is work the factory proposed itself: you merge it, so it is never "
@@ -1061,7 +1074,7 @@ def _carried(item_id: str, verdict: str, write) -> None:
                                 + " ".join(str(e).split()) + "); send it back or remove it")
 
 
-def _split(data, item, record, now, plan) -> dict:
+def _split(data, item, record, now, plan, unasked=False) -> dict:
     """Carry out a split in `data`: one new item per part, through core's own
     add (ids from its counter), with the original's priority, dependencies,
     do-not-build-before date and origin, when it has one, and a notes line; the original's dependents
@@ -1074,7 +1087,8 @@ def _split(data, item, record, now, plan) -> dict:
     too), when the record has no basis, or when the item's text changed
     since the groom read it (the record's basis): the parts were written
     from that text; and, after those, when a door cannot be carried.
-    Returns {"split": the new ids}."""
+    `unasked`: the factory accepted its own card, and the notes of the
+    original and of every part say so. Returns {"split": the new ids}."""
     item_id = item["id"]
     parts = _pending_of(record).get("parts")
     problems = stages._parts_problems(parts)
@@ -1106,18 +1120,20 @@ def _split(data, item, record, now, plan) -> dict:
                 data, name=name, description=text, origin=noticed.inherited(item),
                 priority=item["priority"], dependencies=list(item.get("dependencies") or []),
                 do_not_build_before=item.get("doNotBuildBefore"),
-                notes=f"Split from {item_id} by the factory's groom on {day}.{carries}",
+                notes=f"Split from {item_id} by the factory's groom on {day}.{carries}"
+                      + (PART_NOTE if unasked else ""),
                 your_steps=steps_of.carried(item, {}, False, now))["id"])
         _repoint(data, item_id, ids)
         core.edit_item(data, item_id, status="discarded", notes=_noted(
-            item, f"Split into {_and(ids)} by the factory's groom on {day}: {summary}"))
+            item, f"Split into {_and(ids)} by the factory's groom on {day}: {summary}"
+            + (CLOSED_NOTE if unasked else "")))
         core.set_factory(data, item_id, None)   # discarded: nothing to remember
 
     _carried(item_id, "split", write)
     return {"split": ids}
 
 
-def _merge(data, item, record, now, plan, path) -> dict:
+def _merge(data, item, record, now, plan, path, unasked=False) -> dict:
     """Carry out a merge in `data`: the item is discarded with its notes
     line and leaves the factory, as a retire does; the item it duplicates
     (the target) gets one notes line and nothing else; every other item that
@@ -1129,7 +1145,8 @@ def _merge(data, item, record, now, plan, path) -> dict:
     triage record that holds no door gets the card's door there too (the
     merge gate reads the records, not the notes). Refused when the target
     is the item itself, or no longer exists or is open, and then when a
-    door cannot be carried or the target has no room for a step. Returns {"mergedInto": the target}."""
+    door cannot be carried or the target has no room for a step. `unasked`: as for
+    _split, in the item's notes. Returns {"mergedInto": the target}."""
     import factory_build                # here: it loads the stages that load this module
     item_id = item["id"]
     target = _pending_of(record).get("duplicateOf")
@@ -1161,7 +1178,8 @@ def _merge(data, item, record, now, plan, path) -> dict:
         if plan is not None:
             _door_onto(data, target, item_id, plan["door"])
         core.edit_item(data, item_id, status="discarded", notes=_noted(
-            item, f"Merged into {target} by the factory's groom on {day}: {summary}"))
+            item, f"Merged into {target} by the factory's groom on {day}: {summary}"
+            + (CLOSED_NOTE if unasked else "")))
         core.set_factory(data, item_id, None)   # discarded: nothing to remember
 
     _carried(item_id, "merge", write)
@@ -1566,12 +1584,13 @@ def shares(found) -> dict:
     (agreed), and a send-back or remove of it marked oneClick is a
     disagreement. One not marked predates one-click (0.17.1), when the
     operator split by hand and then disposed of the card: it is skipped.
-    Anything else in `found` is skipped."""
+    What the factory settled itself is no answer of the operator's, and like
+    anything else in `found` it is skipped."""
     out = {"groom": {"agreed": 0, "total": 0}, "route": {"agreed": 0, "total": 0}}
     for event in found:
         if not (isinstance(event, dict) and event.get("type") == "review-settled"):
             continue
-        if event.get("outOfDate") is True:
+        if event.get("outOfDate") is True or event.get("by") == "factory":
             continue
         accepted = event.get("action") == "accept"
         if (not accepted and event.get("groomVerdict") in ONE_CLICK

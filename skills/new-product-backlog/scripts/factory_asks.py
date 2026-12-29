@@ -1923,7 +1923,7 @@ def _refused(item, reason, verdict, stale, target):
     return "changed-text" if stale == "the item changed" else None
 
 
-def card(item, plan=None, stale=None, target=None):
+def card(item, plan=None, stale=None, target=None, held=True):
     """The words of an item's review card, or None when its row has no
     review record: {"headline", "proposes", "why", "accept", "notes",
     "offerAccept", "removeOnly", "target"}.
@@ -1952,6 +1952,9 @@ def card(item, plan=None, stale=None, target=None):
     factory_intake._merge does. The key `target` names an open one, and only
     where nothing on the row refuses the Accept (a flag that the plan cannot
     pass on is no such thing: the item would still merge into it).
+
+    `held`: whether the operator merges what the factory proposed itself, as
+    they do unless changes are merged by their risk.
 
     Pure and cheap (the tab asks for it on every refresh); never raises,
     because a row can arrive with a pull."""
@@ -2006,7 +2009,7 @@ def card(item, plan=None, stale=None, target=None):
     # A rewrite alone is refused: the same button works without the changes.
     without = refused == "changed-text" or (refused == "no-basis" and verdict in ("stands", "revise"))
     offer = not plan.get("refusal") and (without or (can and (reason is None or accept is not None)))
-    if offer and factory_noticed.proposed(item) and verdict not in (
+    if held and offer and factory_noticed.proposed(item) and verdict not in (
             "done", "retire", "split", "merge"):
         notes.append(NOTICED["own, card"])
     merges = None

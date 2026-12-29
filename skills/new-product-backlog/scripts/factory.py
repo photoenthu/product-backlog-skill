@@ -91,6 +91,7 @@ import factory_notify as notify
 import factory_jobs
 import factory_note
 import factory_runner
+import factory_settle
 import factory_stages
 import factory_store as store
 import factory_windows as windows
@@ -801,6 +802,13 @@ def _admit(path, cfg, state, runner, clock, handlers) -> dict:
         events.append(path, type_, now=now, **fields)
     if step["line"]:
         _commit(path, [step["line"]], state, now)
+    # Then, in code: in a project where the factory settles what it would ask,
+    # each card that waits is accepted, looked at once more, or parked.
+    step = factory_settle.settle(path, cfg, now)
+    for type_, fields in step["events"]:
+        events.append(path, type_, now=now, **fields)
+    if step["lines"]:
+        _commit(path, step["lines"], state, now)
     # Then, in code and in every build mode: pull requests are opened and
     # watched, and local main is brought up to date. A git or gh failure is
     # recorded as mergeError, never the tick's; any other failure fails it.
@@ -2932,8 +2940,8 @@ def _before_build(stage) -> bool:
 
 def _staged(old: dict, stage: str, now) -> dict:
     """The factory object of an item the operator puts at `stage`: the
-    record kept, what belonged to the stage left, the review, the concern
-    and confirmedAt cleared, the deadline of every open decision cleared,
+    record kept, what belonged to the stage left, the review, the concern,
+    confirmedAt and retried cleared, the deadline of every open decision cleared,
     every attempt count started again. At a stage before build the build,
     verify, reviewed and rework records and a drawing's approval go too (pr
     stays, and so do the drawing and its notes). set_stage, the
@@ -2941,7 +2949,7 @@ def _staged(old: dict, stage: str, now) -> dict:
     # confirmedAt goes too: a confirmation belongs to the stay it was given
     # in, so an item put back at decide waits for Continue again.
     state = {k: v for k, v in old.items()
-             if k not in STAGE_KEYS + ("concern", "confirmedAt")}
+             if k not in STAGE_KEYS + ("concern", "confirmedAt", "retried")}
     # A stage before build means the build will be done again: its records
     # go (settled while planning, 23). pr stays, so the rebuild goes back
     # onto its own pull request.
@@ -3179,6 +3187,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         if not obj:
             continue
         entry = _shown_entry(board_entry(item), root)
+        if store.merge_level(cfg) != "kinds":
+            entry.pop("factoryProposed", None)      # its risk decides, as for any item
         if obj["stage"] in intake.WAITING_STAGES:
             entry["stale"] = intake.stale(item, cfg, data, root, now, git=git)
         if obj["stage"] == "decide":
@@ -3193,7 +3203,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                 entry["oneClickDoorCarried"] = plan["refusal"] is None
                 if plan["refusal"]:
                     entry["oneClickDoorNote"] = plan["refusal"]
-            review_card = asks.card(item, plan, entry["stale"], _repeat_target(item, data))
+            review_card = asks.card(item, plan, entry["stale"], _repeat_target(item, data),
+                                    held=store.merge_level(cfg) == "kinds")
             if review_card is not None:
                 entry["ask"] = review_card
         card = _questions_ask(item, cfg, now, halted)

@@ -49,7 +49,7 @@ answers waiting cards through `factory_intake.review`, as the operator's Accept 
   now)`; `_Step` asks it once before a merge and after a merge of its own;
   `state["deploy"]`; `factory.go_on(path, by)`. Tests: a new module
   `new_product_backlog_factory_deploy_test.py`, merge, ops.
-- [ ] **6. Settling.** `decisions.build` and `_apply` answer by `factory`; `factory_settle.step`
+- [x] **6. Settling.** `decisions.build` and `_apply` answer by `factory`; `factory_settle.step`
   in the tick, after the runs and before anything is sent; the build and questions prompts at
   `{settles}`. Tests: a new module `new_product_backlog_factory_settle_test.py`, decisions.
 - [ ] **7. Words.** `factory_asks` (the rating's point, the alerts, who settled), the digest, the

@@ -1660,7 +1660,8 @@ def _drops(item, verdict, data) -> bool:
     triage = obj.get("triage") if isinstance(obj.get("triage"), dict) else {}
     if any(step["by"] == "operator" for step in factory_steps.on_item(item)):
         return False                # they wrote down what they will do for it: they want it
-    if obj.get("concern") or triage.get("confirmedBy") or obj.get("confirmedAt"):
+    if obj.get("concern") or triage.get("confirmedBy") not in (None, "factory") \
+            or obj.get("confirmedAt"):      # the factory's own accept is nobody's ruling
         return False
     return (verdict in ("retire", "merge") and factory_noticed.untouched(item)
             and DROPPED_NOTE.strip() not in (item.get("notes") or "")

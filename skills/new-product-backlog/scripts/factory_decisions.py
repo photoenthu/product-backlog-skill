@@ -61,7 +61,7 @@ import factory_triage as triage
 TOO_MANY = "too-many-questions"          # the review reason of a too-vague item
 STATED = "stated by the run"            # the door of a decision only a run called irreversible
 UNNAMED = "a recorded door"             # the door of an item whose recorded door has no name
-WHO = {"operator": "you", "default": "the default at the deadline"}
+WHO = {"operator": "you", "default": "the default at the deadline", "factory": "the factory"}
 SOURCE_WORDS = {"file": "file", "commit": "commit", "item": "item", "precedent": "precedent"}
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
@@ -187,7 +187,12 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
     fields]]}. More than core.ASK_MAX ask verdicts make tooMany the asked
     questions and leave decisions and events empty; the counts are then what
     the item would have had. Verdicts that do not match the entries raise
-    BacklogError. Changes nothing it is given."""
+    BacklogError. Changes nothing it is given.
+
+    Where the factory settles questions itself every decision that would be
+    open gets its answer here (settled_here), also when there are more than
+    ASK_MAX and the item was groomed for that once already. The counts say
+    what was asked, whoever answered."""
     by_id = {}
     for verdict in verdicts or []:
         if verdict.get("id") in by_id:
@@ -264,7 +269,8 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
               "assumed": sum(1 for a in assumptions if a["source"] is None),
               "answered": sum(1 for a in assumptions if a["source"] is not None) + len(settled),
               "dropped": dropped}
-    if len(asked) > core.ASK_MAX:
+    settles = store.factory_settles(cfg, "questions")
+    if len(asked) > core.ASK_MAX and not (settles and _too_vague(item.get("factory") or {})):
         return {"decisions": [], "assumptions": assumptions, "counts": counts,
                 "tooMany": asked[:core.ENTRIES_MAX], "events": []}
     events = []
@@ -279,6 +285,11 @@ def build(entries, verdicts, item, cfg, doc, now) -> dict:
                 "decision": decision["id"], "reversible": decision["reversible"],
                 "door": decision["door"],
                 "precedent": (decision.get("suggested") or {}).get("precedent")}])
+            own = settled_here(decision, now) if settles else None
+            if own:
+                decision.update(answer=own, deadline=None)
+                events.append(["decision-settled", {"decision": decision["id"], "by": "factory",
+                                                    "option": own["option"]}])
     return {"decisions": made, "assumptions": assumptions, "counts": counts, "tooMany": None,
             "events": events}
 
@@ -307,7 +318,7 @@ def answer_text(decision: dict) -> str:
 
 def who(answer: dict) -> str:
     """Who settled a decision, in words: "you", "the default at the
-    deadline" or "precedent D-NNN"."""
+    deadline", "the factory" or "precedent D-NNN"."""
     if answer.get("by") == "precedent":
         return f"precedent {answer.get('precedent')}"
     return WHO.get(answer.get("by"), str(answer.get("by")))
@@ -393,6 +404,16 @@ def brief_edit(item: dict, day=None) -> dict:
 def _too_vague(obj: dict) -> bool:
     value = obj.get("tooVague")
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def settled_here(decision: dict, now) -> dict | None:
+    """The factory's own answer to an open decision in a project where it
+    settles them (factory_store.factory_settles): the recommended option, also
+    for one that is hard to undo and for one whose precedent the screen
+    doubts. None when there is no such option. It is no precedent."""
+    if "answer" in decision or decision.get("recommended") not in _option_keys(decision):
+        return None
+    return {"option": decision["recommended"], "by": "factory", "at": store.iso(now)}
 
 
 def _concern(asked: list) -> str:
@@ -1116,25 +1137,35 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
     """In `data`: the open reversible decisions of an item with a door under
     `cfg` today become one-way (_close_doors), and no default is applied to
     it or to an item put at decide by hand (_takes_defaults); in mode on,
-    every other due decision takes its recommended option;
+    every other due decision takes its recommended option, and where the
+    factory settles questions itself every open one does at once, one-way or
+    not, on an item the screen put there in this stay and that has no
+    drawing (the switch was set after they were asked);
     then every item ready to leave goes to build, or to a drawing first
     (factory_wireframe.target), with the brief's sections.
     An item whose write core refuses (a row at its size limit, say) is left
     as it was and listed in "skipped", so one bad row cannot fail every
     tick. Returns {"defaults": [(item, decision, option)], "doors": [(item,
     decision, door)], "moved": [(id, stage)], "skipped": [(id, stageSince,
-    error)]}."""
+    error)], "own": [(item, decision, option)] the factory's own answers}."""
     from factory import _entered            # here: factory.py imports this module
     import factory_wireframe                # here: it imports this module
-    defaults, doored, moved, skipped = [], [], [], []
+    defaults, doored, moved, skipped, owned = [], [], [], [], []
+    settles = store.factory_settles(cfg, "questions")
     for n in range(len(data["items"])):
         item = data["items"][n]
         if not _at_decide(item):
             continue
         obj = copy.deepcopy(item["factory"])
-        mine, leaves = [], None
+        mine, own, leaves = [], [], None
         closed = [(item["id"], qid, name) for qid, name in _close_doors(item, obj, cfg)]
-        if mode == "on" and _takes_defaults(item, cfg):
+        if settles and _screened_here(obj) and factory_wireframe.drawing(obj) is None:
+            for decision in open_ones(obj):
+                answer = settled_here(decision, now)
+                if answer:
+                    decision.update(answer=answer, deadline=None)
+                    own.append((item["id"], decision["id"], answer["option"]))
+        elif mode == "on" and _takes_defaults(item, cfg):
             for decision in open_ones(obj):
                 if _default_due(decision, now):
                     decision["answer"] = {"option": decision["recommended"], "by": "default",
@@ -1147,7 +1178,7 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
                 edits = brief_edit(dict(item, factory=obj), store.iso(now)[:10])
                 if edits:
                     core.edit_item(data, item["id"], **edits)
-            if mine or closed or leaves:
+            if mine or own or closed or leaves:
                 core.set_factory(data, item["id"], obj)
         except core.BacklogError as e:
             data["items"][n] = item         # core replaces the row; put the old one back
@@ -1155,10 +1186,12 @@ def _apply(data: dict, mode: str, now, cfg) -> dict:
             skipped.append((item["id"], item["factory"].get("stageSince"), error))
             continue
         defaults += mine
+        owned += own
         doored += closed
         if leaves:
             moved.append((item["id"], leaves))
-    return {"defaults": defaults, "doors": doored, "moved": moved, "skipped": skipped}
+    return {"defaults": defaults, "doors": doored, "moved": moved, "skipped": skipped,
+            "own": owned}
 
 
 def tick_step(backlog_path, cfg, state, now) -> dict:
@@ -1204,11 +1237,11 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
                                                "option": decision["recommended"],
                                                "deadline": decision["deadline"]}])
     done = _apply(copy.deepcopy(data), mode, now, cfg)
-    if done["defaults"] or done["doors"] or done["moved"]:
+    if done["defaults"] or done["doors"] or done["moved"] or done["own"]:
         with core.write_lock(path):
             data = core.load(path)
             done = _apply(data, mode, now, cfg)
-            if done["defaults"] or done["doors"] or done["moved"]:
+            if done["defaults"] or done["doors"] or done["moved"] or done["own"]:
                 core.save(path, data)
     for item_id, decision_id, door in done["doors"]:
         found.append(["decision-door", {"item": item_id, "decision": decision_id,
@@ -1216,6 +1249,9 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
     for item_id, decision_id, option in done["defaults"]:
         found.append(["decision-settled", {"item": item_id, "decision": decision_id,
                                            "by": "default", "option": option}])
+    for item_id, decision_id, option in done["own"]:
+        found.append(["decision-settled", {"item": item_id, "decision": decision_id,
+                                           "by": "factory", "option": option}])
     for item_id, to in done["moved"]:
         found.append(["stage-advanced", {"item": item_id, "stage": "decide", "to": to}])
     for item_id, since, error in done["skipped"]:
@@ -1232,6 +1268,8 @@ def tick_step(backlog_path, cfg, state, now) -> dict:
               for (item_id, door), ids in by_item.items()]
     if done["defaults"]:
         parts.append(f"{len(done['defaults'])} decision(s) settled at their deadline")
+    if done["own"]:
+        parts.append(f"{len(done['own'])} decision(s) settled by the factory")
     parts += [f"{item_id} decide -> {asks.stage_name(to)}" for item_id, to in done["moved"]]
     return {"events": found, "line": "factory: " + "; ".join(parts) if parts else None}
 
