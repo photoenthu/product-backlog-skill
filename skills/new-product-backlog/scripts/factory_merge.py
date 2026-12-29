@@ -80,6 +80,7 @@ import factory_store as store
 import factory_stages as stages     # first of the factory's modules: it loads the rest in order
 import factory_asks as asks
 import factory_build as build
+import factory_deploy as deploy
 import factory_doors as doors
 import factory_git as fgit
 import factory_intake as intake
@@ -138,7 +139,7 @@ NOT_SYNCED = "main was not brought up to date"
 # Field names checked against the strings of gh 2.x on 2026-12-22 (offline,
 # without running it); the real answers are a hand trial.
 VIEW_FIELDS = ("state,mergeable,headRefOid,baseRefName,baseRefOid,isCrossRepository,isDraft,"
-               "statusCheckRollup,url")
+               "statusCheckRollup,url,mergeCommit")
 LIST_FIELDS = "number,url,isCrossRepository"
 GH_STATES = ("OPEN", "CLOSED", "MERGED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
@@ -1525,7 +1526,8 @@ def view(slug, number) -> dict:
     cannot be read), "checks" (none, pending, passed, failed or unknown),
     "failed" (the failed checks' names) and "unknown" (each check whose
     value is not known, as "<name>: <value>", made safe), each list at most
-    core.FAILED_CHECKS_MAX, each one line}. GhError("other") for an answer
+    core.FAILED_CHECKS_MAX, each one line, "mergeCommit" (the commit a merge
+    made on the base, else None)}. GhError("other") for an answer
     it does not understand; Unreachable when gh got none."""
     out = _gh(["pr", "view", str(number), "--repo", slug, "--json", VIEW_FIELDS])
     found = _json(out, "gh pr view")
@@ -1546,7 +1548,9 @@ def view(slug, number) -> dict:
     checks = ("failed" if failed else "unknown" if unknown else "pending" if pending
               else "passed" if rollup else "none")
     mergeable, base = found.get("mergeable"), found.get("baseRefName")
+    made = _rec(found, "mergeCommit").get("oid")
     return {"state": found["state"], "mergeable": mergeable if mergeable in MERGEABLE else None,
+            "mergeCommit": made if _commit(made) else None,
             "head": found["headRefOid"],
             "base": base if isinstance(base, str) and base else None,
             "baseOid": found["baseRefOid"] if _commit(found.get("baseRefOid")) else None,
@@ -1555,6 +1559,18 @@ def view(slug, number) -> dict:
             "draft": found.get("isDraft") if isinstance(found.get("isDraft"), bool) else None,
             "checks": checks, "failed": failed[:core.FAILED_CHECKS_MAX],
             "unknown": unknown[:core.FAILED_CHECKS_MAX]}
+
+
+def deploys(slug, branch) -> list:
+    """The runs that pushes to `branch` started on GitHub, the newest first
+    (factory_deploy.cleaned). GhError("other") for an answer it does not
+    understand; Unreachable when gh got none."""
+    found = deploy.cleaned(_json(_gh(
+        ["run", "list", "--repo", slug, "--branch", branch, "--event", "push",
+         "--limit", str(deploy.RUNS_READ), "--json", deploy.FIELDS]), "gh run list"))
+    if found is None:
+        raise fgit.GhError("other", "gh run list gave an answer the factory does not understand")
+    return found
 
 
 def _workflows(root, head) -> bool:
@@ -1863,6 +1879,8 @@ class _Step:
         self.called = False             # a call to GitHub or the remote was made
         self.unclear = dict(state.get("mergeUnclear") or {})    # as the step found it
         self._tip = _UNREAD             # the base branch's tip on the remote (base_tip)
+        self.runs = _UNREAD             # what pushes to the base started (deploy_fine)
+        self.asked = False              # a merge was asked of GitHub in this step
 
     def repo(self) -> str:
         if self._slug is None:
@@ -1890,6 +1908,30 @@ class _Step:
             self.reached = True
             self._tip = tip
         return self._tip
+
+    def deploy_fine(self) -> bool:
+        """Whether nothing on GitHub that a push to git.branch started is
+        still running or has failed (factory_deploy.judge), read once a step.
+        False when it cannot be read: a failure that is not a transport kind
+        is noted, and merges nothing."""
+        if self.runs is _UNREAD:
+            repo, self.runs = self.repo(), None
+            self.called = True
+            try:
+                self.runs = deploys(repo, self.cfg["git"]["branch"])
+            except fgit.GitError as e:
+                if e.kind in TRANSPORT or isinstance(e, Unreachable):
+                    raise
+                self.problems.append(e.text)
+            self.reached = True
+        return self.runs is not None and deploy.judge(
+            self.runs, deploy.record(self.state), self.cfg, self.now)["state"] == "fine"
+
+    def _may_merge(self) -> bool:
+        """In a project that merges by risk, one merge in a step and none
+        while a deploy runs or stands failed: so two changes are never in one
+        deploy, and a failure can be told from the change before it."""
+        return not deploy.asked(self.cfg) or (not self.asked and self.deploy_fine())
 
     def item(self, item) -> None:
         """One item; a failure that is its own is noted and the walk goes on:
@@ -1945,8 +1987,11 @@ class _Step:
             seen["workflow"] = _workflows(self.root, seen["head"])
         decision = decide(item, self.cfg, seen, self.now)
         if decision["do"] == "merge":
-            self._merge(item, since, repo, number, seen)
-            return
+            if self._may_merge():
+                self._merge(item, since, repo, number, seen)
+                return
+            decision = {"do": "nothing"} if decision["pr"] == pr \
+                else {"do": "note", "pr": decision["pr"]}
         self._forget(item["id"])        # a clean reading: what failed before has passed
         if "repo" not in pr:            # a row from before pr.repo: recorded at this view
             if decision["do"] == "nothing":
@@ -1955,7 +2000,11 @@ class _Step:
                 decision["pr"].setdefault("repo", repo)
         if decision["do"] == "nothing":
             return
-        self._done(item, self._apply(item, since, decision, seen))
+        done = self._apply(item, since, decision, seen)
+        self._done(item, done)
+        if done is not None and done[0] == "shipped" and decision["by"] == "factory" \
+                and deploy.asked(self.cfg):
+            deploy.landed(self.state, item["id"], number, seen.get("mergeCommit"), self.now)
 
     def _pushes(self, pr) -> bool:
         """Whether _open would push this local record (tick_pushes)."""
@@ -2093,6 +2142,9 @@ class _Step:
                 self.out["lines"].append(line)      # the row moved: the line all the same
             self._done(item, done)
             return
+        self.asked = True
+        if deploy.asked(self.cfg):      # before the call: it may merge and get no answer
+            deploy.merged(self.state, item_id, number, self.now)
         try:
             fgit.gh(["pr", "merge", str(number), "--repo", repo,
                      f"--{intent['cfg']['merge']['method']}", "--delete-branch",
@@ -2114,6 +2166,7 @@ class _Step:
                 self.problems.append(fgit.clean(f"{item_id}: {e.text}"))
                 return
             self._forget(item_id)
+            deploy.dropped(self.state, item_id)
             self._done(item, self._apply(item, since, {"do": "refused", "text": e.text}, seen))
             return
         self._forget(item_id)
@@ -2175,6 +2228,8 @@ class _Step:
                     merged["otherCommit"] = True
                 # The instruction files the merged build edited: the digest
                 # reads them from this event, so it reads no row.
+                if risk.asked(self.cfg):
+                    merged["risk"] = risk.rated(row, self.cfg)["level"]
                 files = [e["file"] for e in instruction_notes(row)["instructions"]]
                 if files:
                     merged["instructions"] = files
@@ -2393,7 +2448,9 @@ def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
     walk. Then (unless stopped) the sweep of work folders no item claims
     (also after a failure: it is local), then, when nothing failed and
     something shipped or main is behind, the fetch and the bringing up to
-    date of local main. A failure or a stop after something shipped marks
+    date of local main. In a project that merges by risk one merge is asked
+    for in a step, and only while no deploy runs or stands failed
+    (factory_deploy; state["deploy"]). A failure or a stop after something shipped marks
     main behind (`by` None), so a later tick fetches. See the module
     docstring for failures. state["mergeError"], ["mainBehind"],
     ["mergeUnclear"], ["mergeRetries"] and ["sweepNoted"] are changed in
@@ -2417,7 +2474,11 @@ def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
     fetch = bool(state.get("mainBehind")) and cfg["git"]["sync"] != "off"
     step = _Step(path, cfg, state, now, out, emit)
     failure, stopped = None, False
+    if not deploy.asked(cfg):
+        state["deploy"] = None
     try:
+        if deploy.active(state):        # a merge's deploy, or one that stands failed
+            step.deploy_fine()
         for item in waiting:
             if store.stopped(path) is not None:
                 stopped = True
@@ -2428,6 +2489,8 @@ def tick_step(backlog_path, cfg, state, now, emit=None) -> dict:
         failure = e.reason
     except fgit.GitError as e:          # TRANSPORT and Unreachable reach here (_Step.item)
         failure = e.text
+    if isinstance(step.runs, list):
+        out["events"].extend(deploy.after(state, step.runs, cfg, step.repo(), now))
     if step.shipped and (stopped or failure is not None) and not state.get("mainBehind"):
         why = "the factory was stopped" if stopped else failure
         _behind(state, None, fgit.clean(f"{NOT_SYNCED} after a merge: {why}"), now, out)

@@ -2903,6 +2903,21 @@ function fxMergeErrorText(alerts) {
 }
 // </fxMergeErrorText>
 
+// <fxDeployLine>
+/* What merging waits for on GitHub (status.deploy, null for nothing): the
+   server's sentence for a deploy that failed or does not end (status.alerts,
+   kind deploy-<state>), else that one is running. {text, warn, url, goOn}. */
+function fxDeployLine(deploy, alerts) {
+  if (!deploy || typeof deploy !== "object") return null;
+  const found = (Array.isArray(alerts) ? alerts : []).filter(function (a) {
+    return a && typeof a === "object" && a.kind === "deploy-" + deploy.state && typeof a.text === "string";
+  })[0];
+  const url = typeof deploy.url === "string" && deploy.url.indexOf("https://github.com/") === 0 ? deploy.url : null;
+  return { text: found ? found.text : "A deploy is running. The next merge waits for it.",
+           warn: !!found, url: url, goOn: deploy.canGoOn === true };
+}
+// </fxDeployLine>
+
 // <fxBlockedCard>
 /* What a build that stopped on a question left for its review card (review
    reason build-blocked): the question and what was tried, from the entry's
@@ -4947,6 +4962,15 @@ function fxHealthPanel(fx) {
   });
   const mergeError = fxMergeErrorText(fx.alerts);
   if (mergeError) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-merge-error" }, mergeError));
+  const deploy = fxDeployLine(fx.deploy, fx.alerts);
+  if (deploy) {
+    lines.push(h("div", { class: "fx-detail" + (deploy.warn ? " fx-tone-warn" : ""), id: "fx-deploy" }, deploy.text,
+      deploy.url ? [" ", h("a", { href: deploy.url, target: "_blank", rel: "noopener noreferrer" }, "See it on GitHub")] : null,
+      deploy.goOn ? [" ", h("button", { class: "btn small", type: "button", id: "fx-go-on",
+        onClick: function () {
+          fxSend("POST", "/api/factory/go-on", {}, "The factory merges again from its next tick.");
+        } }, "Go on merging")] : null));
+  }
   fxNotNowLines(fx.notNow, fx.alerts).forEach(function (t) {
     lines.push(h("div", { class: "fx-detail fx-tone-warn fx-not-now" }, t));
   });

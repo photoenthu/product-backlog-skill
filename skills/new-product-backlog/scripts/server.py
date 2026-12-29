@@ -47,6 +47,9 @@ Routes:
                                    operator can end or one raised on a model;
                                    the status, plus resume:
                                    {cleared, holdCleared, busy, hold}
+  POST   /api/factory/go-on     -> merge again although a deploy failed or does
+                                   not end: that very run is passed over; the
+                                   status
   GET    /api/factory/settings  -> what the settings tab draws: the settings,
                                    their defaults, the topics with their words
                                    and controls (factory_settings.shown); it
@@ -138,6 +141,7 @@ import core
 import factory
 import factory_asks
 import factory_decisions
+import factory_deploy
 import factory_events
 import factory_intake
 import factory_merge
@@ -725,6 +729,14 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                     if act is factory.resume:
                         status["resume"] = done     # busy: the hold is still there
                     return self._send_json(200, status)
+                except (core.BacklogError, OSError) as e:
+                    return self._send_json(400, {"error": str(e)})
+            if route == "/api/factory/go-on":
+                # Not under the lock either: it writes the launcher's state only.
+                try:
+                    self._read_body()
+                    factory_deploy.go_on(path, by="editor")
+                    return self._send_json(200, self._factory_status())
                 except (core.BacklogError, OSError) as e:
                     return self._send_json(400, {"error": str(e)})
             if route == "/api/step":

@@ -34,6 +34,7 @@ Subcommands:
   factory tick <path>                  (one launcher pass; what launchd runs)
   factory status <path> [--json]
   factory stop <path> | factory resume <path>
+  factory go-on <path>                 (merge again although a deploy failed or does not end)
   factory enable <path> | factory disable <path>
   factory config <path> [--set FILE]   (print the settings, or replace them)
   factory set-stage <path> <id> <stage> | factory leave <path> <id>
@@ -78,7 +79,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core  # noqa: E402
 
-__version__ = "1.11"
+__version__ = "1.12"
 
 
 def default_backlog_path(root: str | Path | None = None) -> Path:
@@ -326,6 +327,18 @@ def _drawing_status(status: dict, path) -> list:
     return lines
 
 
+def _deploy_lines(status: dict, sentence) -> list:
+    """The deploy that merging waits for: the alert's sentence and the run's
+    address when it failed or does not end, else that one is running."""
+    deploy = status.get("deploy")
+    if not deploy:
+        return []
+    said = sentence(f"deploy-{deploy['state']}")
+    if not said:
+        return ["deploy: one is running, and the next merge waits for it"]
+    return [f"deploy: {said}"] + ([f"  {deploy['url']}"] if deploy.get("url") else [])
+
+
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
     jobs, the probe, the account's windows, this week's spend, Telegram,
@@ -417,6 +430,7 @@ def _factory_lines(status: dict, path=None) -> list:
     lines += _main_line(status)
     if sentence("merge"):
         lines.append(f"merge: {sentence('merge')}")
+    lines += _deploy_lines(status, sentence)
     counts = ", ".join(f"{stage_name(stage)} {len(items)}"
                        for stage, items in status["board"].items())
     lines.append("items: " + (counts or "none in the factory"))
@@ -977,6 +991,13 @@ def _factory(args, path: Path) -> int:
                   "answer on the next tick")
         return 0
 
+    if action == "go-on":
+        import factory_deploy
+        passed = factory_deploy.go_on(path, by="cli")
+        print(f"{_shown(passed['workflow'] or 'the deploy')} is passed over: the factory merges "
+              "again from its next tick")
+        return 0
+
     if action in ("enable", "disable"):
         cfg = factory_store.load_config(path)
         cfg["enabled"] = action == "enable"
@@ -1378,7 +1399,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--from", dest="from_events", help="comma-separated L-NNN event ids")
     sp = sub.add_parser("factory")
     fsub = sp.add_subparsers(dest="action", required=True)
-    for name in ("tick", "stop", "resume", "enable", "disable"):
+    for name in ("tick", "stop", "resume", "go-on", "enable", "disable"):
         fsub.add_parser(name).add_argument("path")
     fp = fsub.add_parser("status"); fp.add_argument("path")
     fp.add_argument("--json", action="store_true", help="print the full status as JSON")

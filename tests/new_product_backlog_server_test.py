@@ -316,6 +316,7 @@ import subprocess  # noqa: E402
 
 import factory  # noqa: E402
 import factory_asks  # noqa: E402
+import factory_deploy  # noqa: E402
 import factory_events  # noqa: E402
 import factory_settings  # noqa: E402
 import factory_mock  # noqa: E402
@@ -611,6 +612,7 @@ class ServerCommitTest(_Served):
 
 
 STATUS_KEYS = ["alerts", "blackout", "board", "budget", "config", "counts", "daily", "days", "decisions",
+               "deploy",
                "drawings", "editorRegistered", "main", "mergeError", "notNow", "note", "noticed", "now", "precedents", "prs", "recent", "review",
                "state", "steps", "stopped", "stoppedEverywhere", "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -778,6 +780,26 @@ class FactoryRoutesTest(_Served):
         self.assertEqual((body["resume"]["holdCleared"], body["resume"]["busy"]), (True, False))
         self.assertEqual(body["resume"]["hold"]["kind"], "connectors")
         self.assertEqual(sorted(k for k in body if k != "resume"), STATUS_KEYS)
+
+    def test_go_on_passes_over_a_failed_deploy(self):
+        status, body = self.req("POST", "/api/factory/go-on", {})
+        self.assertEqual((status, body), (400, {"error": factory_deploy.NOTHING}))
+        cfg = factory_store.load_config(self.path)
+        cfg["merge"]["upTo"] = "medium"
+        cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        factory_store.save_config(self.path, cfg)
+        state = factory_store.load_state(self.path)
+        state["deploy"] = {"state": "failed", "since": "2026-12-14T15:00:00Z", "runs": [7],
+                           "workflow": "Deploy /Users/ann/x", "item": "BL-001", "repo": "o/r"}
+        factory_store.save_state(self.path, state)
+        shown = self.req("GET", "/api/factory")[1]["deploy"]
+        self.assertEqual((shown["state"], shown["canGoOn"], shown["workflow"], shown["url"]),
+                         ("failed", True, "Deploy …/x", "https://github.com/o/r/actions/runs/7"))
+        status, body = self.req("POST", "/api/factory/go-on", {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(sorted(body), STATUS_KEYS)
+        self.assertIsNone(body["deploy"])
+        self.assertEqual(body["recent"][0]["type"], "deploy-passed-over")
 
     def test_stop_does_not_wait_for_the_write_lock(self):
         with core.write_lock(self.path):

@@ -2113,6 +2113,12 @@ ALERTS = {
               "changes wait until a commit works.",
     "merge": "The factory could not finish its work on pull requests: {reason}. It tries again "
              "by itself.",
+    "deploy-failed": "{after} did not go live: {detail} failed on GitHub. The factory merges "
+                     "nothing more until a later one succeeds or you tell it to go on, in the "
+                     "Factory tab or with factory go-on. It goes on building.",
+    "deploy-overdue": "{after} is not live yet: {detail} on GitHub has not ended for a long time. "
+                      "The factory merges nothing more until it ends or you tell it to go on, in "
+                      "the Factory tab or with factory go-on. It goes on building.",
     "not-now": "{opening} for now: {detail}. It starts again by itself once that is gone.",
     "main-behind": "Your copy of the main branch {behind} the remote copy, and the "
                    "factory could not bring it up to date: {reason}. Building does not wait for "
@@ -2224,8 +2230,11 @@ def alert(kind, facts, most=ALERT_MAX) -> str:
     if not (isinstance(kind, str) and kind in ALERTS):
         return ALERT_UNKNOWN
     marks = {}
-    text = store.one_line(facts.get("detail") if kind.startswith("hold-") or kind == "not-now"
-                          else facts.get("reason"), 1000).strip()
+    text = store.one_line(facts.get("detail") if kind.startswith(("hold-", "deploy-"))
+                          or kind == "not-now" else facts.get("reason"), 1000).strip()
+    if kind.startswith("deploy-"):
+        item = _start(store.one_line(facts.get("item"), core.PATH_MAX), ID_SHOWN)
+        marks["after"] = item or "The last change on the main branch"
     if kind.startswith("parked"):
         marks["id"] = _start(store.one_line(facts.get("id"), core.PATH_MAX), ID_SHOWN) or "An item"
         name = _start(store.one_line(facts.get("name"), 1000), NAME_SHOWN)
@@ -2264,8 +2273,9 @@ def alert(kind, facts, most=ALERT_MAX) -> str:
 def standing(like, most=ALERT_MAX) -> list:
     """Every standing state of a status, as [{"kind", "key", "text", "item"}],
     in the order they are worth reading: switched off, stopped, paused, a
-    commit that git refuses, the work on pull requests, main behind, what is
-    set aside, and each item that has stopped.
+    commit that git refuses, the work on pull requests, a deploy that failed
+    or does not end, main behind, what is set aside, and each item that has
+    stopped.
 
     `like` is what factory.status returns, or the smaller record the notifier
     builds (factory_notify.status_like): only config, state, board and the
@@ -2296,6 +2306,13 @@ def standing(like, most=ALERT_MAX) -> list:
         if fault:
             since = fault.get("since") or (fault.get("at") if kind == "commit" else None)
             add(kind, f"{kind}:{since}" if since else kind, fault)
+    deploy = _rec(state, "deploy")
+    if deploy.get("state") in ("failed", "overdue"):
+        ids = deploy.get("runs") if isinstance(deploy.get("runs"), list) else []
+        kind = f"deploy-{deploy['state']}"
+        add(kind, f"{kind}:{ids[0] if ids else deploy.get('since')}",
+            {"item": deploy.get("item"), "detail": deploy.get("workflow")},
+            deploy.get("item") if isinstance(deploy.get("item"), str) else None)
     behind = _rec(state, "mainBehind")
     if behind and _rec(cfg, "git").get("sync") not in (None, "off"):
         add("main-behind", "main-behind", {"count": behind.get("by"),

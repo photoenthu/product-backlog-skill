@@ -1192,10 +1192,11 @@ sys.exit(answer.get("code", 0))
 
 
 def view_answer(state="OPEN", mergeable="MERGEABLE", head=C2, checks=None, base="main",
-                base_oid=C1, cross=False, draft=False):
+                base_oid=C1, cross=False, draft=False, merged_as=None):
     return {"out": json.dumps({"state": state, "mergeable": mergeable, "headRefOid": head,
                                "baseRefName": base, "baseRefOid": base_oid,
                                "isCrossRepository": cross, "isDraft": draft,
+                               "mergeCommit": {"oid": merged_as} if merged_as else None,
                                "statusCheckRollup": checks or [], "url": URL})}
 
 
@@ -1215,11 +1216,11 @@ class ViewTest(Gh):
         self.assertEqual(self.calls()[0]["args"],
                          ["pr", "view", "5", "--repo", SLUG, "--json",
                           "state,mergeable,headRefOid,baseRefName,baseRefOid,"
-                          "isCrossRepository,isDraft,statusCheckRollup,url"])
+                          "isCrossRepository,isDraft,statusCheckRollup,url,mergeCommit"])
 
     def test_no_checks(self):
         self.assertEqual(self.view([]), {"state": "OPEN", "mergeable": "MERGEABLE", "head": C2,
-                                         "base": "main", "baseOid": C1, "cross": False,
+                                         "mergeCommit": None, "base": "main", "baseOid": C1, "cross": False,
                                          "draft": False, "checks": "none", "failed": [],
                                          "unknown": []})
 
@@ -4499,6 +4500,121 @@ def second_item(test, pr, files=None, since=None):
     core.set_factory(data, "BL-002", obj)
     core.save(test.backlog, data)
     return head, branch
+
+
+def pushed_run(n, sha, conclusion="success", minutes=0):
+    """gh run list's entry for a push of `sha`, made `minutes` after NOW."""
+    return {"databaseId": n, "workflowDatabaseId": 1, "workflowName": "Deploy",
+            "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
+            "headSha": sha, "createdAt": at(NOW + timedelta(minutes=minutes))}
+
+
+def runs(*found):
+    return {"out": json.dumps(list(found))}
+
+
+class DeployWaitTest(_Watching):
+    """In a project that merges by risk one change goes out at a time."""
+
+    def setUp(self):
+        super().setUp()
+        self.rate("low")
+
+    def rate(self, level):
+        self.set_row(pr=open_pr(head=self.head), reviewed=reviewed_record(
+            self.head, risk={"level": level, "why": "Nobody would notice."}))
+
+    def cfg_to(self, up_to="low"):
+        return config(merge_mode="on", upTo=up_to)
+
+    def merges(self):
+        return [c for c in self.calls() if c["args"][:2] == ["pr", "merge"]]
+
+    def lists(self):
+        return [c for c in self.calls() if c["args"][:2] == ["run", "list"]]
+
+    def test_the_question(self):
+        self.fake({"pr view": self.answer(), "run list": runs(pushed_run(1, C1, minutes=-60))})
+        self.step(cfg=self.cfg_to())
+        self.assertEqual(self.lists()[0]["args"],
+                         ["run", "list", "--repo", SLUG, "--branch", "main", "--event", "push",
+                          "--limit", "50", "--json",
+                          "databaseId,workflowDatabaseId,workflowName,status,conclusion,headSha,"
+                          "createdAt"])
+        self.assertTrue(all(c["lockFree"] for c in self.calls()))
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(self.state["deploy"]["watch"]["item"], "BL-001")
+
+    def test_nothing_is_merged_while_a_deploy_runs_or_failed(self):
+        for conclusion in ("", "failure"):
+            with self.subTest(conclusion=conclusion):
+                self.state = copy.deepcopy(store.EMPTY_STATE)
+                self.fake({"pr view": self.answer(),
+                           "run list": runs(pushed_run(1, C1, conclusion, minutes=-5))})
+                out = self.step(cfg=self.cfg_to())
+                self.assertEqual(self.merges(), [])
+                self.assertEqual([e[0] for e in out["events"] if e[0].startswith("deploy")],
+                                 ["deploy-failed"] if conclusion else [])
+                self.assertEqual(self.row()["factory"]["pr"]["who"], "factory")
+                self.assertNotIn("mergeAsked", self.row()["factory"]["pr"])
+
+    def test_an_answer_nobody_can_read_merges_nothing_and_is_said(self):
+        self.fake({"pr view": self.answer(), "run list": {"out": "[{}]"}})
+        self.step(cfg=self.cfg_to())
+        self.assertEqual(self.merges(), [])
+        self.assertIn("gh run list", self.state["mergeError"]["reason"])
+
+    def test_a_project_that_merges_by_kind_asks_nothing(self):
+        self.fake({"pr view": self.answer()})
+        self.step(cfg=config(merge_mode="on"))
+        self.assertEqual((len(self.merges()), self.lists()), (1, []))
+        self.assertIsNone(self.state["deploy"])
+
+    def test_nothing_is_asked_while_no_merge_is_due(self):
+        self.rate("high")
+        self.fake({"pr view": self.answer()})
+        self.step(cfg=self.cfg_to())
+        self.assertEqual((self.merges(), self.lists()), ([], []))
+
+    def test_from_the_merge_to_live(self):
+        cfg = self.cfg_to()
+        self.fake({"pr view": self.answer(), "run list": runs()})
+        self.step(cfg=cfg)
+        merged = self.merged_on_github()
+        self.replan({"pr view": self.answer(state="MERGED", merged_as=merged),
+                     "run list": runs(pushed_run(2, merged, "", minutes=1))})
+        out = self.step(NOW + timedelta(minutes=10), cfg=cfg)
+        said = dict(map(tuple, out["events"]))
+        self.assertEqual(said["pr-merged"], {"item": "BL-001", "number": 5, "by": "factory",
+                                             "risk": "low"})
+        self.assertEqual(self.state["deploy"]["state"], "waiting")
+        self.replan({"run list": runs(pushed_run(2, merged, minutes=1))})
+        out = self.step(NOW + timedelta(minutes=20), cfg=cfg)
+        self.assertIn(["deployed", {"item": "BL-001", "number": 5}], out["events"])
+        before = len(self.lists())
+        self.step(NOW + timedelta(minutes=30), cfg=cfg)
+        self.assertEqual(len(self.lists()), before)     # nothing to wait for any more
+
+    def test_a_merge_github_refuses_is_not_watched(self):
+        self.fake({"pr view": self.answer(), "run list": runs(),
+                   "pr merge": {"err": "HTTP 405: Merging is blocked\n", "code": 1}})
+        self.step(cfg=self.cfg_to())
+        self.assertIsNone((self.state["deploy"] or {}).get("watch"))
+
+    def test_two_that_are_ready_go_out_one_after_the_other(self):
+        head, _branch = second_item(self, open_pr(head=self.head, number=6))
+        data = core.load(self.backlog)
+        obj = dict(core.get_item(data, "BL-002")["factory"], reviewed=reviewed_record(
+            head, risk={"level": "low", "why": "Nobody would notice."}))
+        obj["pr"] = dict(obj["pr"], head=head)
+        core.set_factory(data, "BL-002", obj)
+        core.save(self.backlog, data)
+        self.fake({"pr view": [self.answer(), self.answer(head=head)], "run list": runs()})
+        self.step(cfg=self.cfg_to())
+        self.assertEqual([c["args"][2] for c in self.merges()], ["5"])
+        self.assertEqual(len([c for c in self.calls() if c["args"][:2] == ["pr", "view"]]), 2)
+        self.assertEqual(core.get_item(core.load(self.backlog), "BL-002")["factory"]["pr"]["who"],
+                         "factory")
 
 
 class DeletedBranchTest(Project):

@@ -2012,7 +2012,7 @@ class StatusShapeTest(Sending):
             "id", "name", "status", "priority", "stageSince", "attempts", "lastError", "parkedFrom",
             "parkedReason", "selectedAt", "groom", "triage", "review", "sentBack", "concern",
             "questions", "decisions", "assumptions", "confirmedAt", "tooVague", "build",
-            "verify", "reviewed", "pr", "rework", "wireframe"]))
+            "verify", "reviewed", "pr", "rework", "retried", "wireframe"]))
 
 TOKEN2 = "987654321:BBB-second_TOKEN-for-tests-only-4567"
 BOT2 = {"id": 987654321, "is_bot": True, "first_name": "Two", "username": "second_bot"}
@@ -2373,6 +2373,29 @@ class PullRequestAlertTest(unittest.TestCase):
         text = notify.alerts(like)[self.KEY]
         self.assertLessEqual(units(text), notify.MESSAGE_MAX)
         self.assertEqual(text.split("\n")[1], row["factory"]["pr"]["url"])
+
+
+class DeployAlertTest(unittest.TestCase):
+    def state(self, name, run=7):
+        return a_state(deploy={"state": name, "since": RAISED, "workflow": "Deploy", "runs": [run],
+                               "item": "BL-001", "number": 5, "repo": "o/r"})
+
+    def said(self, like):
+        return {k: v for k, v in notify.alerts(like).items() if k.startswith("deploy-")}
+
+    def test_one_alert_for_each_run_that_stands(self):
+        for name, start in (("failed", "proj: BL-001 did not go live: Deploy failed on GitHub."),
+                            ("overdue", "proj: BL-001 is not live yet: Deploy on GitHub")):
+            said = self.said(board_like([], self.state(name)))
+            self.assertEqual(list(said), [f"deploy-{name}:7"])
+            self.assertTrue(said[f"deploy-{name}:7"].startswith(start), said)
+            self.assertTrue(f"deploy-{name}:7".startswith(notify.MARKED_AFTER_QUIET))
+            self.assertEqual(list(self.said(board_like([], self.state(name, 8)))),
+                             [f"deploy-{name}:8"])
+            short = self.said(board_like([], self.state(name), config(detail="minimal")))
+            self.assertEqual(short, {f"deploy-{name}:7": notify.DEPLOY_SHORT[name]})
+        for name in ("waiting", "fine", None):
+            self.assertEqual(self.said(board_like([], self.state(name))), {})
 
 
 class MergeErrorAlertTest(unittest.TestCase):

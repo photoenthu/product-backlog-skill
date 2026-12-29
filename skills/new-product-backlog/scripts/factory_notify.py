@@ -54,6 +54,7 @@ from zoneinfo import ZoneInfo
 import core
 import factory_asks as asks
 import factory_decisions as decisions
+import factory_deploy
 import factory_events as events
 import factory_mock
 import factory_note
@@ -100,7 +101,7 @@ NETWORK = ("send", "edit")         # a forget with a text is an edit too
 # end (the digest names parked items, pull requests and standing faults); a
 # decision, a drawing and an operator hold are sent then.
 STEP_ITEMS_MAX = 3              # items with a step of the operator's, named in the digest
-MARKED_AFTER_QUIET = ("parked:", "commit:", "pr:", "merge:")
+MARKED_AFTER_QUIET = ("parked:", "commit:", "pr:", "merge:", "deploy-")
 
 
 # ------------------------------------------------------------------ texts ----
@@ -623,7 +624,9 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
     (None: every page is there). Without its page a drawing keeps its own key
     and sentence, so one never said before is still said. "merge:<since>"
     while the merge step fails (state["mergeError"], since: when that kind of
-    fault began, factory_merge.note_failure). "step:<item>:<id>" for each
+    fault began, factory_merge.note_failure). "deploy-failed:<run>" and
+    "deploy-overdue:<run>" while what a push to main started on GitHub stands
+    so (factory_deploy), once for each run. "step:<item>:<id>" for each
     item whose build waits only for the operator's steps (factory_steps.waits):
     all of them in one message, their words at full detail only. But for these, a pull request's and a
     drawing's, the text is the state's sentence (_standing); minimal has
@@ -691,7 +694,16 @@ def alerts(like: dict, said=(), has_page=None) -> dict:
         key = f"merge:{error['since']}"
         found[key] = ("The merge step failed." if minimal
                       else _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN)))
+    deploy = factory_deploy.record(state)
+    if deploy["state"] in factory_deploy.STANDING and deploy["runs"]:
+        key = f"deploy-{deploy['state']}:{deploy['runs'][0]}"
+        found[key] = (DEPLOY_SHORT[deploy["state"]] if minimal
+                      else _prefixed(project, standing.get(key, asks.ALERT_UNKNOWN)))
     return found
+
+
+DEPLOY_SHORT = {"failed": "A deploy failed.", "overdue": "A deploy has not ended."}
+"""Minimal's words for a deploy that stands."""
 
 
 def _hold_key(hold: dict) -> str:
@@ -825,6 +837,9 @@ def _faults(like: dict, said: dict) -> list:
         fault = state.get(name)
         if isinstance(fault, dict) and isinstance(fault.get("reason"), str):
             add(key, short)
+    deploy = factory_deploy.record(state)
+    if deploy["state"] in factory_deploy.STANDING:
+        add(f"deploy-{deploy['state']}", DEPLOY_SHORT[deploy["state"]])
     aside = state.get("notNow")
     for stage, record in sorted(aside.items() if isinstance(aside, dict) else []):
         if not isinstance(record, dict):
@@ -846,10 +861,11 @@ def _faults(like: dict, said: dict) -> list:
 def _send_backs(found: list) -> tuple:
     """(stage advances, send-backs) of the events: a stage advance to build
     that a sent-back-to-build event of the same item and stage explains is
-    left out, so a send-back is told once."""
+    left out, so a send-back is told once. One that only the base's moving on
+    explains is no send-back, and is told in neither."""
     explained: dict = {}
     for e in found:
-        if e.get("type") == "sent-back-to-build":
+        if e.get("type") in ("sent-back-to-build", "base-moved-on"):
             key = (e.get("item"), e.get("from"))
             explained[key] = explained.get(key, 0) + 1
     advanced = []

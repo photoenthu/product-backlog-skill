@@ -77,6 +77,7 @@ from pathlib import Path
 import core
 import factory_asks as asks
 import factory_decisions as decisions
+import factory_deploy
 import factory_events as events
 import factory_exec
 import factory_git
@@ -3252,6 +3253,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         "prs": factory_merge.pulls(data, cfg),
         "main": _main_status(path, cfg, state, deadline),
         "mergeError": state.get("mergeError"),
+        "deploy": factory_deploy.shown(state, cfg),
         "counts": {"waiting": intake.waiting(data, cfg, on),
                    "inFlight": intake.in_flight(data, cfg, on),
                    "limit": cfg["stages"]["select"]["limit"],
@@ -3272,7 +3274,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
 # config (the operator's own), the board (done per entry, _shown_entry, so
 # the decision texts the tab sends back stay as they are) and the figures.
 SHOWN_WITHOUT_PATHS = ("state", "daily", "notNow", "recent", "telegram", "precedentsError",
-                       "prs", "main", "mergeError", "note")
+                       "prs", "main", "mergeError", "deploy", "note")
 SHOWN_ENTRY_KEYS = ("lastError", "parkedReason") + core.EXECUTION_RECORD_KEYS
 UNPUSHED_SECONDS = 2            # what status() gives git to count unpushed commits
 

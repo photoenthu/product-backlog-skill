@@ -538,6 +538,26 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
+    def test_go_on_passes_over_a_failed_deploy(self):
+        self.assertIn("no failed or unfinished deploy", self.factory("go-on").stderr)
+        cfg = json.loads(self.ok("config"))
+        cfg["merge"]["upTo"] = "medium"
+        cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        factory_store.save_config(self.path, cfg)
+        state = factory_store.load_state(self.path)
+        state["deploy"] = {"state": "waiting", "runs": [7], "repo": "o/r"}
+        factory_store.save_state(self.path, state)
+        self.assertIn("deploy: one is running, and the next merge waits for it",
+                      self.ok("status").splitlines())
+        state["deploy"].update(state="failed", workflow="Deploy", item="BL-001")
+        factory_store.save_state(self.path, state)
+        lines = self.ok("status").splitlines()
+        at = next(n for n, line in enumerate(lines) if line.startswith("deploy: BL-001 did not go"))
+        self.assertEqual(lines[at + 1], "  https://github.com/o/r/actions/runs/7")
+        self.assertEqual(self.ok("go-on").strip(),
+                         "Deploy is passed over: the factory merges again from its next tick")
+        self.assertNotIn("deploy:", self.ok("status"))
+
     def test_a_stop_for_every_factory_is_shown_and_resumed(self):
         self.ok("enable")
         machine = self.root / "machine"
@@ -3293,9 +3313,11 @@ class AlertsTabTest(_Rows):
     health panel, the parked rows and the lines beside them show the
     sentence factory.status sends, for each kind of alert."""
 
-    HELPERS = ["factoryHealth", "fxParkedRows", "fxNotNowLines", "fxMergeErrorText", "fxMainText"]
+    HELPERS = ["factoryHealth", "fxParkedRows", "fxNotNowLines", "fxMergeErrorText", "fxDeployLine",
+               "fxMainText"]
     CALL = ("{health: factoryHealth(c, Date.parse(c.now)), parked: fxParkedRows(c.board, c.alerts), "
             "notNow: fxNotNowLines(c.notNow, c.alerts), merge: fxMergeErrorText(c.alerts), "
+            "deploy: (fxDeployLine({state: (c.state.deploy || {}).state}, c.alerts) || {}).text, "
             "main: fxMainText(c.main, c.alerts)}")
     NOW = "2026-12-24T10:00:00Z"
 
@@ -3319,6 +3341,10 @@ class AlertsTabTest(_Rows):
                               "nextProbeAt": "2026-12-24T10:30:00Z", "tries": 1, "model": None,
                               "item": None, "stage": None}, **over)}
 
+    def deploy(self, state):
+        return {"deploy": {"state": state, "runs": [7], "since": self.NOW, "workflow": "Deploy",
+                           "item": "BL-007"}}
+
     def cases(self):
         """(the alert's kind, the status, where the page shows it)."""
         board = {"parked": [
@@ -3340,6 +3366,8 @@ class AlertsTabTest(_Rows):
             ("commit", self.status({"commitFailed": {"at": self.NOW, "since": self.NOW,
                                                      "reason": "a hook refused it"}}), "health"),
             ("merge", self.status({"mergeError": {"reason": "HTTP 502", "since": self.NOW}}), "merge"),
+            ("deploy-failed", self.status(self.deploy("failed")), "deploy"),
+            ("deploy-overdue", self.status(self.deploy("overdue")), "deploy"),
             ("main-behind", self.status({"mainBehind": {"by": 3, "since": self.NOW,
                                                         "reason": "a file is staged"}}), "main"),
             ("not-now", self.status({"notNow": {
@@ -3364,7 +3392,7 @@ class AlertsTabTest(_Rows):
                     if kind in ("off", "stopped-everywhere"):
                         said = said[:len(texts[0])]
                     self.assertEqual([said], texts)
-                elif where == "merge":
+                elif where in ("merge", "deploy"):
                     self.assertEqual([got], texts)
                 elif where == "parked":
                     self.assertLessEqual(set(texts), {row["text"] for row in got})

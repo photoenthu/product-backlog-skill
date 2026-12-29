@@ -60,6 +60,7 @@ const fxBlockedCard = extract("fxBlockedCard");
 const fxCountsText = extract("fxCountsText");
 const fxNotNowLines = extract("fxNotNowLines");
 const fxMergeErrorText = extract("fxMergeErrorText");
+const fxDeployLine = extract("fxDeployLine");
 const fxEditorText = extract("fxEditorText");
 const fxAwayPullText = extract("fxAwayPullText");
 const fxBuildText = extract("fxBuildText");
@@ -109,7 +110,7 @@ for (const name of ["backlogPrompt", "groomPrompt", "implementPrompt", "sortBack
                     "dxCards", "dxDeadlineText", "dxAskLines", "dxCount", "dxDrawings", "dxDrawingRows", "dxDrawable", "dxRefusedText", "dxDrawingLeft",
                     "fxStageName", "dxShareText", "dxPrecedentRows",
                     "dxDecideBody", "fxResumeNotice", "fxTelegramLines", "fxPullRows", "fxAskLines", "fxMainText",
-                    "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText",
+                    "fxBlockedCard", "fxCountsText", "fxNotNowLines", "fxMergeErrorText", "fxDeployLine",
                     "fxEditorText", "fxAwayPullText", "fxBuildText", "fxInstructionsText", "deleteNotice", "fxSettledText", "fxPausedDrawings",
                     "fxNoteView", "fxNotePanel", "fxNoteSend", "stepsView", "stepPrompt",
                     "fsNumber", "fsNumberText", "fsClean", "fsSame", "fsAt", "fsChanges", "fsProblem",
@@ -2240,6 +2241,14 @@ assert.deepEqual(fxMainText({ sync: "merge", unpushed: 1 }, undefined),
   ["1 local commit is not on the remote: a build does not include it."]);
 assert.deepEqual(fxMainText({ sync: "merge", unpushed: 2 }, sent("main-behind")), ["Sent <b>main-behind</b>.", TWO]);
 assert.deepEqual(fxMainText(null, sent("main-behind")), ["Sent <b>main-behind</b>."]);
+
+/* ---------- fxDeployLine: the deploy that merging waits for ---------- */
+for (const none of [null, undefined, "x"]) assert.equal(fxDeployLine(none, []), null);
+assert.deepEqual(fxDeployLine({ state: "waiting", url: "https://github.com/o/r/actions/runs/7" }, []),
+  { text: "A deploy is running. The next merge waits for it.", warn: false,
+    url: "https://github.com/o/r/actions/runs/7", goOn: false });
+assert.deepEqual(fxDeployLine({ state: "failed", url: "javascript:x", canGoOn: true }, sent("off", "deploy-failed")),
+  { text: "Sent <b>deploy-failed</b>.", warn: true, url: null, goOn: true });
 
 /* ---------- fxMergeErrorText: what stops the work on pull requests ---------- */
 assert.equal(fxMergeErrorText(sent("off", "merge")), "Sent <b>merge</b>.");

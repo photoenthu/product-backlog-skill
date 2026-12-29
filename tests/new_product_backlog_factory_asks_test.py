@@ -2082,6 +2082,13 @@ ALERT_SAID = [
      "refused. Nothing is lost; the changes wait until a commit works."),
     ("merge", {"reason": "HTTP 502"}, "The factory could not finish its work on pull requests: "
      "HTTP 502. It tries again by itself."),
+    ("deploy-failed", {"item": "BL-012", "detail": "Deploy to Azure"}, "BL-012 did not go live: "
+     "Deploy to Azure failed on GitHub. The factory merges nothing more until a later one succeeds "
+     "or you tell it to go on, in the Factory tab or with factory go-on. It goes on building."),
+    ("deploy-overdue", {"item": None, "detail": "Deploy to Azure"}, "The last change on the main "
+     "branch is not live yet: Deploy to Azure on GitHub has not ended for a long time. The factory "
+     "merges nothing more until it ends or you tell it to go on, in the Factory tab or with "
+     "factory go-on. It goes on building."),
     ("not-now", {"stage": "verify", "detail": "npm ci failed"}, "Nothing is being tested for now: "
      "npm ci failed. It starts again by itself once that is gone."),
     ("main-behind", {"count": 4, "reason": "the merge would conflict"}, "Your copy of the main "

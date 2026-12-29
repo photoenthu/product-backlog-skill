@@ -28,24 +28,24 @@ answers waiting cards through `factory_intake.review`, as the operator's Accept 
 
 ## Tasks
 
-- [ ] **1. Records and settings.** `core.py`: `RISK_LEVELS`, `RISK_WHY_MAX` 300, `reviewed.risk`
+- [x] **1. Records and settings.** `core.py`: `RISK_LEVELS`, `RISK_WHY_MAX` 300, `reviewed.risk`
   `{level, why, cleared?}`, `reviewed.carried`, `triage.chosen`, `retried`, the answer `factory`,
   the reason `risk`, `AUTONOMY_SCHEMA_VERSION` 15 and `_needs_version_15`. `schema/*.json` the same.
   `factory_store.py`: `MERGE_LEVELS`, `merge.upTo`, `merge.deployWaitMinutes`,
   `decisions.settledBy`; `merge_level(cfg)` -> `kinds|low|medium|high`; `factory_settles(cfg)` ->
   bool. Tests: core, schema, store.
-- [ ] **2. The rating.** `factory_risk.py`: `kept(value)` -> record or None;
+- [x] **2. The rating.** `factory_risk.py`: `kept(value)` -> record or None;
   `raised(item, cfg)` -> list of keys of section 2; `rated(item, cfg)` -> `{"level", "said",
   "why", "raised"}`; `over(item, cfg)` -> bool. Prompt text `factory_prompts/autonomy.md` at the
   lines `{risk}` of `review.md`; `stages.filled(..., risk=, settles=)`. The review's schema gains
   `risk` only when asked. Tests: a new module `new_product_backlog_factory_risk_test.py`, review.
-- [ ] **3. The gates.** `factory_merge.gates` by `merge_level`; `triage.chosen` written by
+- [x] **3. The gates.** `factory_merge.gates` by `merge_level`; `triage.chosen` written by
   `intake._accept`; an unfinished escalation sent back once at `high`. Tests: a table of every level
   and rating, and `kinds` compared with a kept copy of the old function.
-- [ ] **4. Main moved.** `decide` gives `{"do": "back", "moved": True}`; `build.MOVED_PREFIX`,
+- [x] **4. Main moved.** `decide` gives `{"do": "back", "moved": True}`; `build.MOVED_PREFIX`,
   `build.is_replayable`; the replay keeps the review for an equal patch (`carried`); the review's
   shortcut goes on to merge. Tests: merge, build, review.
-- [ ] **5. The deploy.** `factory_deploy.py`: `read(slug, branch)`, `judge(runs, watch, ignored,
+- [x] **5. The deploy.** `factory_deploy.py`: `read(slug, branch)`, `judge(runs, watch, ignored,
   now)`; `_Step` asks it once before a merge and after a merge of its own;
   `state["deploy"]`; `factory.go_on(path, by)`. Tests: a new module
   `new_product_backlog_factory_deploy_test.py`, merge, ops.
