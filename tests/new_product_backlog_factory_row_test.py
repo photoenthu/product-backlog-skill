@@ -32,10 +32,10 @@ class FactoryRowTest(unittest.TestCase):
         self.assertEqual(core.validate({"schemaVersion": 2, "items": []}), [])
 
     def test_unknown_version_is_a_problem(self):
-        for version in (0, 15, "5", None):
+        for version in (0, 16, "5", None):
             problems = core.validate({"schemaVersion": version, "items": []})
-            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14", problems)
-        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+            self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15", problems)
+        for version in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
             self.assertEqual(core.validate({"schemaVersion": version, "items": []}), [])
 
     def test_a_factory_object_needs_version_2(self):
@@ -118,7 +118,7 @@ class FrontHalfRecordsTest(unittest.TestCase):
                          ("selectedAt", "groom", "triage", "review", "sentBack", "concern",
                           "questions", "decisions", "assumptions", "confirmedAt", "tooVague",
                           "build", "verify", "reviewed", "pr", "rework", "wireframe",
-                          "noticed"))
+                          "noticed", "retried"))
         self.assertEqual(core.GROOM_VERDICTS,
                          ("stands", "revise", "done", "retire", "split", "merge"))
         self.assertEqual(core.ROUTES, ("hands-off", "operator-merges", "needs-decisions"))
@@ -297,7 +297,7 @@ class DecisionRecordsTest(unittest.TestCase):
         self.assertEqual(core.ENTRY_KINDS, ("open", "assumption", "answered"))
         self.assertEqual(core.SOURCE_KINDS, ("file", "commit", "item", "precedent"))
         self.assertEqual(core.OPTION_KEYS, ("a", "b", "c", "d"))
-        self.assertEqual(core.ANSWER_BY, ("operator", "default", "precedent"))
+        self.assertEqual(core.ANSWER_BY, ("operator", "default", "precedent", "factory"))
         self.assertEqual(core.ANSWER_VIA, ("tab", "cli", "telegram"))
         self.assertEqual(core.RAISED_BY, ("factory", "operator"))
         self.assertEqual((core.ENTRIES_MAX, core.DECISIONS_MAX, core.ASSUMPTIONS_MAX,
@@ -554,7 +554,7 @@ class ExecutionRecordsTest(unittest.TestCase):
     def test_vocabulary_and_limits(self):
         self.assertEqual(core.EXECUTION_RECORD_KEYS,
                          ("build", "verify", "reviewed", "pr", "rework"))
-        self.assertEqual(core.FACTORY_RECORD_KEYS[-7:-2], core.EXECUTION_RECORD_KEYS)
+        self.assertEqual(core.FACTORY_RECORD_KEYS[-8:-3], core.EXECUTION_RECORD_KEYS)
         self.assertEqual(core.EXECUTION_SCHEMA_VERSION, 5)
         for k in core.EXECUTION_RECORD_KEYS:
             self.assertIn(k, core.FACTORY_OPTIONAL)
@@ -565,8 +565,8 @@ class ExecutionRecordsTest(unittest.TestCase):
         self.assertEqual(core.PR_STATES, ("local", "open", "merged", "closed"))
         self.assertEqual(core.PR_WHO, ("operator", "factory"))
         self.assertEqual(core.PR_REASONS,
-                         ("mode", "noticed", "route", "class", "door", "tests-changed", "escalated",
-                          "tried-to-push", "size", "verify", "review", "tip-moved",
+                         ("mode", "noticed", "route", "risk", "class", "door", "tests-changed",
+                          "escalated", "tried-to-push", "size", "verify", "review", "tip-moved",
                           "branch-exists", "repo-changed", "base-moved", "checks-failed",
                           "checks-missing", "checks-unknown", "checks-timeout", "taken-over",
                           "refused"))
@@ -665,9 +665,9 @@ class ExecutionRecordsTest(unittest.TestCase):
                                    "text": "t" * 500}] * 20,
                         withheld=["w" * 200] * 10)
         # Every reason an older plugin knows: checks-failed needs version 7
-        # (ChecksFailedVersionTest).
+        # (ChecksFailedVersionTest), risk 15 (AutonomyRecordsTest).
         pr = dict(PR, url="u" * 300,
-                  why=[reason for reason in core.PR_REASONS if reason != "checks-failed"],
+                  why=[reason for reason in core.PR_REASONS if reason not in ("checks-failed", "risk")],
                   base="b" * 120,
                   seen={"mergeable": "UNKNOWN", "checks": "unknown",
                         "failed": ["f" * 100] * 10, "unknown": ["u" * 100] * 10})
@@ -982,7 +982,7 @@ class ChecksFailedVersionTest(unittest.TestCase):
 
     def test_the_reason_moves_the_file_to_version_7(self):
         for why in (["checks-failed"], ["mode", "checks-failed"],
-                    ["base-moved", "checks-failed", "refused"], list(core.PR_REASONS)):
+                    ["base-moved", "checks-failed", "refused"], [r for r in core.PR_REASONS if r != "risk"]):
             with self.subTest(why=why):
                 data = self.set(pr=dict(PR, why=why))
                 self.assertEqual(data["schemaVersion"], 7)
@@ -1201,12 +1201,12 @@ class InstructionRecordsTest(unittest.TestCase):
         # version it does not know: the version's sentence comes first, so
         # the operator reads "upgrade", not "damaged".
         data = self.set(build=dict(BUILD, instructions=INSTRUCTIONS))
-        data["schemaVersion"] = 15
+        data["schemaVersion"] = 16
         self.assertEqual(core.validate(data),
-                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14"])
+                         ["schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15"])
         with self.assertRaises(core.BacklogError) as caught:
             core.set_factory(data, "BL-001", dict(F))
-        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14", str(caught.exception))
+        self.assertIn("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15", str(caught.exception))
 
 
 ASK = {"changed": "The history page has an Export button.",

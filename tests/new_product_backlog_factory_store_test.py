@@ -523,11 +523,13 @@ class DecisionsConfigTest(_Project):
 
     write = StagesConfigTest.write
 
+    DECISIONS = {"deadlineHours": 48, "settledBy": "operator"}
+
     def with_(self, **change):
         return dict(copy.deepcopy(store.DEFAULT_CONFIG), **change)
 
     def test_the_defaults(self):
-        self.assertEqual(store.DEFAULT_CONFIG["decisions"], {"deadlineHours": 48})
+        self.assertEqual(store.DEFAULT_CONFIG["decisions"], self.DECISIONS)
         self.assertEqual(store.DEFAULT_CONFIG["notify"], self.NOTIFY)
         self.assertEqual(store.validate_config(store.DEFAULT_CONFIG), [])
 
@@ -540,7 +542,7 @@ class DecisionsConfigTest(_Project):
         old["stages"]["groom"]["mode"] = "on"
         self.write(old)
         cfg = store.load_config(self.path)
-        self.assertEqual(cfg["decisions"], {"deadlineHours": 48})
+        self.assertEqual(cfg["decisions"], self.DECISIONS)
         self.assertEqual(cfg["notify"], self.NOTIFY)
         self.assertEqual(cfg["stages"]["questions"], StagesConfigTest.STAGES["questions"])
         self.assertEqual(cfg["stages"]["screen"], StagesConfigTest.STAGES["screen"])
@@ -556,24 +558,28 @@ class DecisionsConfigTest(_Project):
         loaded = store.load_config(self.path)
         self.assertEqual(loaded["notify"], {"telegram": "on", "detail": "full", "quiet": [],
                                             "digest": {"at": "08:00", "tz": "Asia/Kolkata"}})
-        self.assertEqual(loaded["decisions"], {"deadlineHours": 48})
+        self.assertEqual(loaded["decisions"], self.DECISIONS)
 
     def test_good_values_are_accepted(self):
-        ok = self.with_(decisions={"deadlineHours": 720},
+        ok = self.with_(decisions={"deadlineHours": 720, "settledBy": "factory"},
                         notify={"telegram": "on", "detail": "minimal", "quiet": [self.QUIET],
                                 "digest": {"at": "23:59", "tz": "UTC"}})
         self.assertEqual(store.validate_config(ok), [])
-        self.assertEqual(store.validate_config(self.with_(decisions={"deadlineHours": 1})), [])
+        self.assertEqual(store.validate_config(self.with_(
+            decisions=dict(self.DECISIONS, deadlineHours=1))), [])
 
     def test_bad_values_are_refused_naming_the_key(self):
         n = self.NOTIFY
         bad = [
             ("config.decisions", {"decisions": "x"}),
             ("config.decisions", {"decisions": {"deadlineHours": 48, "extra": 1}}),
-            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 0}}),
-            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 721}}),
-            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": 1.5}}),
-            ("config.decisions.deadlineHours", {"decisions": {"deadlineHours": True}}),
+            ("config.decisions.deadlineHours", {"decisions": dict(self.DECISIONS, deadlineHours=0)}),
+            ("config.decisions.deadlineHours", {"decisions": dict(self.DECISIONS, deadlineHours=721)}),
+            ("config.decisions.deadlineHours", {"decisions": dict(self.DECISIONS, deadlineHours=1.5)}),
+            ("config.decisions.deadlineHours", {"decisions": dict(self.DECISIONS, deadlineHours=True)}),
+            ("config.decisions", {"decisions": {"deadlineHours": 48}}),
+            ("config.decisions.settledBy", {"decisions": dict(self.DECISIONS, settledBy="me")}),
+            ("config.decisions.settledBy", {"decisions": dict(self.DECISIONS, settledBy=True)}),
             ("config.notify", {"notify": "x"}),
             ("config.notify", {"notify": dict(n, extra=1)}),
             ("config.notify", {"notify": {k: v for k, v in n.items() if k != "quiet"}}),
@@ -649,7 +655,8 @@ class ExecutionConfigTest(_Project):
     GIT = {"remote": "origin", "branch": "main", "sync": "merge"}
     MERGE = {"method": "squash", "auto": ["docs", "tests"],
              "classes": {"docs": ["docs/**", "README.md", "CHANGELOG.md"]},
-             "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60}
+             "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60,
+             "upTo": "kinds", "deployWaitMinutes": 60}
     COMMAND = {"name": "test", "run": "make test", "timeoutSeconds": 600}
 
     write = StagesConfigTest.write
@@ -765,10 +772,12 @@ class ExecutionConfigTest(_Project):
                                      "~/Library/Application Support/pypoetry/venv"]),
             (("protected",), ["p" * 200] * 100),
             (("merge",), {"method": "rebase", "auto": ["tests"], "classes": {},
-                          "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0}),
+                          "maxLines": 100000, "maxFiles": 1000, "checksWaitMinutes": 0,
+                          "upTo": "low", "deployWaitMinutes": 5}),
             (("merge",), {"method": "merge", "auto": [], "maxLines": 1, "maxFiles": 1,
                           "classes": {f"c-{n}": ["x"] * 50 for n in range(20)},
-                          "checksWaitMinutes": 1440}),
+                          "checksWaitMinutes": 1440, "upTo": "high",
+                          "deployWaitMinutes": 1440}),
             (("merge", "classes"), {"a" * 40: ["docs/**"], "docs": []}),
             (("stages", "build", "maxRework"), 0),
             (("stages", "build", "maxRework"), 5),
@@ -889,6 +898,10 @@ class ExecutionConfigTest(_Project):
             ("config.merge.maxFiles", ("merge", "maxFiles"), True),
             ("config.merge.checksWaitMinutes", ("merge", "checksWaitMinutes"), -1),
             ("config.merge.checksWaitMinutes", ("merge", "checksWaitMinutes"), 1441),
+            ("config.merge.upTo", ("merge", "upTo"), "everything"),
+            ("config.merge.upTo", ("merge", "upTo"), None),
+            ("config.merge.deployWaitMinutes", ("merge", "deployWaitMinutes"), 4),
+            ("config.merge.deployWaitMinutes", ("merge", "deployWaitMinutes"), 1441),
             ("config.stages.build", ("stages", "build"), {"mode": "off"}),
             ("config.stages.build.mode", ("stages", "build", "mode"), "maybe"),
             ("config.stages.build.maxRework", ("stages", "build", "maxRework"), -1),
@@ -1860,6 +1873,26 @@ class TickLockTest(_Project):
                 self.assertFalse(second)
         with store.tick_lock(self.path) as again:
             self.assertTrue(again)
+
+
+class AutonomySwitchesTest(unittest.TestCase):
+    """merge_level and factory_settles: anything unclear is the side on which
+    nothing changes."""
+
+    def test_what_they_read(self):
+        self.assertEqual(store.merge_level(store.DEFAULT_CONFIG), "kinds")
+        self.assertIs(store.factory_settles(store.DEFAULT_CONFIG), False)
+        for level in core.RISK_LEVELS:
+            self.assertEqual(store.merge_level({"merge": {"upTo": level}}), level)
+        self.assertIs(store.factory_settles({"decisions": {"settledBy": "factory"}}), True)
+
+    def test_anything_unclear_changes_nothing(self):
+        for cfg in (None, [], {}, {"merge": 5, "decisions": 5}, {"merge": {}, "decisions": {}},
+                    {"merge": {"upTo": ["high"]}, "decisions": {"settledBy": True}},
+                    {"merge": {"upTo": "all"}, "decisions": {"settledBy": "me"}}):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(store.merge_level(cfg), "kinds")
+                self.assertIs(store.factory_settles(cfg), False)
 
 
 if __name__ == "__main__":

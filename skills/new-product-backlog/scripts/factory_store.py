@@ -78,6 +78,11 @@ _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 MODEL_ALIASES = ("fable", "opus", "sonnet", "haiku")
 SYNC_MODES = ("merge", "ff", "off")            # git.sync
 MERGE_METHODS = ("squash", "merge", "rebase")  # merge.method
+# merge.upTo (0.28.0): which changes the factory merges by itself. "kinds" are
+# the rules by kind and size (classes, auto, maxLines, maxFiles), as before; a
+# level merges every change whose rated risk is not above it (factory_risk).
+MERGE_LEVELS = ("kinds",) + core.RISK_LEVELS
+SETTLERS = ("operator", "factory")             # decisions.settledBy
 SANDBOX_MODES = ("on", "off")                  # stages.verify.sandbox
 # stages.build.instructions (0.19.0): a build leaves a note for the project's
 # instruction files (notes, as before) or may edit the ones that exist (edit).
@@ -198,8 +203,9 @@ DEFAULT_CONFIG = {
     },
     # One-way doors: [{"name", "words", "paths"}]. Empty means the built-in list.
     "oneWayDoors": [],
-    # A reversible decision's deadline is raisedAt plus this.
-    "decisions": {"deadlineHours": 48},
+    # A reversible decision's deadline is raisedAt plus this. settledBy: who
+    # answers what the factory asks before a build (factory_settle.py).
+    "decisions": {"deadlineHours": 48, "settledBy": "operator"},
     # Telegram: off or on, full or minimal texts, quiet hours in the shape of
     # blackout, and the daily digest's time.
     "notify": {"telegram": "off", "detail": "full", "quiet": [],
@@ -217,7 +223,10 @@ DEFAULT_CONFIG = {
     "protected": [],
     "merge": {"method": "squash", "auto": ["docs", "tests"],
               "classes": {"docs": ["docs/**", "README.md", "CHANGELOG.md"]},
-              "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60},
+              "maxLines": 300, "maxFiles": 10, "checksWaitMinutes": 60,
+              # Up to which rated risk the factory merges, and how long a deploy
+              # may take before the operator is told (factory_deploy.py).
+              "upTo": "kinds", "deployWaitMinutes": 60},
 }
 # The blocks inside which load_config fills a missing key from the defaults,
 # so a later release can add one. A parent comes before its child. The
@@ -260,6 +269,7 @@ EMPTY_STATE = {
     # returns, or when the stage is switched off or has no item left.
     "notNow": {},
     "plugin": None,            # the plugin's version at the last tick (plugin_version)
+    "deploy": None,            # what the last merges' workflow runs did (factory_deploy)
 }
 PLUGIN_FILE = Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json"
 RETRIES_HIGH = 100              # mergeRetries: a count above this is not one
@@ -672,15 +682,22 @@ def _validate_merge(merge) -> list[str]:
         problems.append("config.merge.maxFiles: must be a whole number from 1 to 1000")
     if not _whole(merge["checksWaitMinutes"], 0, 1440):
         problems.append("config.merge.checksWaitMinutes: must be a whole number from 0 to 1440")
+    if merge["upTo"] not in MERGE_LEVELS:
+        problems.append(f"config.merge.upTo: must be one of {', '.join(MERGE_LEVELS)}")
+    if not _whole(merge["deployWaitMinutes"], 5, 1440):
+        problems.append("config.merge.deployWaitMinutes: must be a whole number from 5 to 1440")
     return problems
 
 
 def _validate_decisions(decisions) -> list[str]:
     if not isinstance(decisions, dict) or set(decisions) != set(DEFAULT_CONFIG["decisions"]):
-        return ["config.decisions: must have exactly deadlineHours"]
+        return ["config.decisions: must have exactly deadlineHours and settledBy"]
+    problems = []
     if not _whole(decisions["deadlineHours"], 1, 720):
-        return ["config.decisions.deadlineHours: must be a whole number from 1 to 720"]
-    return []
+        problems.append("config.decisions.deadlineHours: must be a whole number from 1 to 720")
+    if decisions["settledBy"] not in SETTLERS:
+        problems.append(f"config.decisions.settledBy: must be {' or '.join(SETTLERS)}")
+    return problems
 
 
 def _validate_notify(notify) -> list[str]:
@@ -757,6 +774,25 @@ def steps_on(cfg) -> bool:
     stages = cfg.get("stages") if isinstance(cfg, dict) else None
     groom = stages.get("groom") if isinstance(stages, dict) else None
     return not (isinstance(groom, dict) and groom.get("yourSteps") == "off")
+
+
+def merge_level(cfg) -> str:
+    """Up to which rated risk the factory merges by itself (merge.upTo): a
+    level of core.RISK_LEVELS, or "kinds", the rules by kind and size. Also
+    "kinds" for a config it cannot read: the side on which nothing changes.
+    Never raises."""
+    merge = cfg.get("merge") if isinstance(cfg, dict) else None
+    level = merge.get("upTo") if isinstance(merge, dict) else None
+    return level if isinstance(level, str) and level in core.RISK_LEVELS else "kinds"
+
+
+def factory_settles(cfg) -> bool:
+    """Whether the factory answers what it asks before a build by itself:
+    decisions.settledBy is "factory". False for anything it cannot read.
+    Whoever acts on it asks the mode of the stage too: only a stage that is
+    "on" is settled (factory_settle). Never raises."""
+    entry = cfg.get("decisions") if isinstance(cfg, dict) else None
+    return isinstance(entry, dict) and entry.get("settledBy") == "factory"
 
 
 def noticed_limits(cfg) -> tuple:

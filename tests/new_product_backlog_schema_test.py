@@ -189,7 +189,19 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
                            "why": line(core.GROOM_WHY_MAX)}})
         self.assertNotIn("ask", props["groom"]["required"])
         self.assertEqual(SCHEMA["properties"]["schemaVersion"]["enum"][-1],
-                         core.STEPS_SCHEMA_VERSION)
+                         core.AUTONOMY_SCHEMA_VERSION)
+
+    def test_the_rating_and_what_a_hands_free_project_writes_match_core(self):
+        props = ITEM["properties"]["factory"]["properties"]
+        self.assertEqual(props["reviewed"]["properties"]["risk"], {
+            "type": "object", "additionalProperties": False, "required": ["level", "why"],
+            "properties": {"level": {"type": "string", "enum": list(core.RISK_LEVELS)},
+                           "why": {"type": "string", "minLength": 1,
+                                   "maxLength": core.RISK_WHY_MAX},
+                           "cleared": {"const": True}}})
+        self.assertEqual(props["reviewed"]["properties"]["carried"], {"const": True})
+        self.assertEqual(props["triage"]["properties"]["chosen"], {"type": "boolean"})
+        self.assertEqual(props["retried"], {"const": True})
 
     def test_the_schema_holds_the_drawing(self):
         record = SCHEMA["$defs"]["wireframe"]
@@ -412,7 +424,7 @@ class SchemaAgreesWithCoreTest(unittest.TestCase):
         self.assertEqual(set(reviewed["properties"]),
                          {"at", "run", "head", "verdict", "model", "reason", "acceptance",
                           "findings", "withheld", "unfinished", "notPlain", "ask",
-                          "screens", "offDrawing", "undrawn"})
+                          "screens", "offDrawing", "undrawn", "risk", "carried"})
         rp = reviewed["properties"]
         self.assertEqual(rp["head"], commit)
         self.assertEqual(rp["verdict"]["enum"], list(core.REVIEW_VERDICTS))

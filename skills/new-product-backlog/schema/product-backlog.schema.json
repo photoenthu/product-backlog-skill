@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "items"],
   "properties": {
-    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] },
+    "schemaVersion": { "type": "integer", "enum": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] },
     "items": {
       "type": "array",
       "items": { "$ref": "#/$defs/item" }
@@ -109,6 +109,7 @@
             "parkedReason": { "type": "string" },
             "selectedAt": { "type": "string", "minLength": 1 },
             "sentBack": { "type": "integer", "minimum": 0 },
+            "retried": { "const": true },
             "concern": { "type": "string", "maxLength": 500 },
             "review": {
               "type": "object",
@@ -206,6 +207,7 @@
                 "couldNotCheck": { "type": "array", "items": { "type": "string" } },
                 "questions": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
                 "confirmedBy": { "type": ["string", "null"] },
+                "chosen": { "type": "boolean" },
                 "screens": { "type": "string", "enum": ["small", "new"] }
               }
             },
@@ -419,6 +421,15 @@
                   }
                 },
                 "undrawn": { "const": true },
+                "carried": { "const": true },
+                "risk": {
+                  "type": "object", "additionalProperties": false, "required": ["level", "why"],
+                  "properties": {
+                    "level": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "why": { "type": "string", "minLength": 1, "maxLength": 300 },
+                    "cleared": { "const": true }
+                  }
+                },
                 "reason": { "type": "string", "maxLength": 1000 },
                 "acceptance": {
                   "type": "array", "maxItems": 20,
@@ -519,11 +530,11 @@
                 "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
                 "who": { "type": "string", "enum": ["operator", "factory"] },
                 "why": {
-                  "type": "array", "maxItems": 21, "uniqueItems": true,
+                  "type": "array", "maxItems": 22, "uniqueItems": true,
                   "items": {
                     "type": "string",
-                    "enum": ["mode", "noticed", "route", "class", "door", "tests-changed", "escalated",
-                             "tried-to-push", "size", "verify", "review", "tip-moved",
+                    "enum": ["mode", "noticed", "route", "risk", "class", "door", "tests-changed",
+                             "escalated", "tried-to-push", "size", "verify", "review", "tip-moved",
                              "branch-exists", "repo-changed", "base-moved", "checks-failed",
                              "checks-missing", "checks-unknown", "checks-timeout", "taken-over",
                              "refused"]
@@ -662,7 +673,7 @@
       "then": { "required": ["via"] },
       "else": { "not": { "required": ["via"] } },
       "properties": {
-        "by": { "type": "string", "enum": ["operator", "default", "precedent"] },
+        "by": { "type": "string", "enum": ["operator", "default", "precedent", "factory"] },
         "at": { "type": "string" },
         "option": { "type": "string", "enum": ["a", "b", "c", "d"] },
         "text": { "type": "string", "maxLength": 1000 },

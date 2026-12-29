@@ -47,12 +47,16 @@ NOTICED_SCHEMA_VERSION = 13    # required once an item carries `origin` or a fac
                                # `noticed`, keys 0.24.0 does not know
 STEPS_SCHEMA_VERSION = 14      # required once an item carries `yourSteps`, a key 0.25.0 does
                                # not know
+AUTONOMY_SCHEMA_VERSION = 15   # required once a reviewed record carries `risk` or `carried`, a
+                               # triage record `chosen`, a pull request's why `risk`, a decision
+                               # an answer by the factory, or a factory object `retried`: 0.27.1
+                               # knows none of them
 SCHEMA_VERSIONS = (SCHEMA_VERSION, FACTORY_SCHEMA_VERSION, FRONT_HALF_SCHEMA_VERSION,
                    DECISIONS_SCHEMA_VERSION, EXECUTION_SCHEMA_VERSION, METHOD_SCHEMA_VERSION,
                    CHECKS_FAILED_SCHEMA_VERSION, INSTRUCTIONS_SCHEMA_VERSION,
                    ASK_SCHEMA_VERSION, PLAIN_SCHEMA_VERSION,
                    WIREFRAME_SCHEMA_VERSION, MOCK_SCHEMA_VERSION, NOTICED_SCHEMA_VERSION,
-                   STEPS_SCHEMA_VERSION)
+                   STEPS_SCHEMA_VERSION, AUTONOMY_SCHEMA_VERSION)
 STATUSES = ("new", "pending", "shipped", "discarded")
 PRIORITIES = ("critical", "high", "medium", "low")
 DEFAULT_STATUS = "new"
@@ -88,8 +92,11 @@ DRAWING_RECORD_KEYS = ("wireframe",)
 # What a build or a review came across and did not fix (0.25.0). Its own
 # tuple for the same reason: it needs version 13.
 NOTICED_RECORD_KEYS = ("noticed",)
+# That the factory, settling its own questions, sent this item back for its one
+# further try (0.28.0, factory_settle). Its own tuple again: it needs version 15.
+SETTLE_RECORD_KEYS = ("retried",)
 FACTORY_RECORD_KEYS = (FRONT_HALF_RECORD_KEYS + DECISION_RECORD_KEYS + EXECUTION_RECORD_KEYS
-                       + DRAWING_RECORD_KEYS + NOTICED_RECORD_KEYS)
+                       + DRAWING_RECORD_KEYS + NOTICED_RECORD_KEYS + SETTLE_RECORD_KEYS)
 FACTORY_OPTIONAL = ("lastError", "parkedFrom", "parkedReason") + FACTORY_RECORD_KEYS
 GROOM_VERDICTS = ("stands", "revise", "done", "retire", "split", "merge")
 ROUTES = ("hands-off", "operator-merges", "needs-decisions")
@@ -108,7 +115,9 @@ REVIEW_REASONS_MAX = 8
 ENTRY_KINDS = ("open", "assumption", "answered")
 SOURCE_KINDS = ("file", "commit", "item", "precedent")
 OPTION_KEYS = ("a", "b", "c", "d")
-ANSWER_BY = ("operator", "default", "precedent")
+# `factory`: the recommended answer, taken at once where the project lets the
+# factory settle its questions (0.28.0, decisions.settledBy).
+ANSWER_BY = ("operator", "default", "precedent", "factory")
 ANSWER_VIA = ("tab", "cli", "telegram")
 RAISED_BY = ("factory", "operator")
 SCREEN_VERDICTS = ("ask", "assume", "answered", "drop")
@@ -139,10 +148,11 @@ PR_WHO = ("operator", "factory")
 # checks-failed (0.18.1) makes the file version 7 (_needs_version_7).
 # noticed (0.25.0) is on an item the factory proposed itself, whose `origin`
 # already makes the file version 13.
-PR_REASONS = ("mode", "noticed", "route", "class", "door", "tests-changed", "escalated",
-              "tried-to-push", "size", "verify", "review", "tip-moved", "branch-exists",
-              "repo-changed", "base-moved", "checks-failed", "checks-missing",
-              "checks-unknown", "checks-timeout", "taken-over", "refused")
+# risk (0.28.0): the change is rated above the level the project merges up to.
+PR_REASONS = ("mode", "noticed", "route", "risk", "class", "door", "tests-changed",
+              "escalated", "tried-to-push", "size", "verify", "review", "tip-moved",
+              "branch-exists", "repo-changed", "base-moved", "checks-failed",
+              "checks-missing", "checks-unknown", "checks-timeout", "taken-over", "refused")
 REWORK_FROM = ("verify", "review", "merge", "operator")
 CHECK_STATES = ("none", "pending", "passed", "failed", "unknown")   # pr.seen.checks
 VERIFY_SANDBOX = ("on", "off")
@@ -218,6 +228,11 @@ INSTRUCTION_CHARS_MAX = 4000   # the added lines of those files a review is show
 NOT_PLAIN_MAX = 10             # reviewed.notPlain
 NOT_PLAIN_TEXT_MAX = 200       # the line itself, as the review quotes it
 NOT_PLAIN_WHY_MAX = 300
+# How dangerous a finished change is, as its review rates it (0.28.0):
+# reviewed.risk, {level, why, cleared?}. `cleared` is only ever true: what the
+# item was flagged for does not apply to the finished change.
+RISK_LEVELS = ("low", "medium", "high")
+RISK_WHY_MAX = 300
 # What a review writes for the person who merges its pull request (0.20.0):
 # reviewed.ask, {changed, points, after}, each optional and at least one
 # there. factory_asks owns the words and keeps only what fits these limits;
@@ -673,6 +688,8 @@ def _validate_factory_records(factory: dict, p: str) -> list[str]:
                        ("noticed", _validate_noticed)):
         if key in factory:
             problems.extend(check(factory[key], f"{p}.{key}"))
+    if "retried" in factory and factory["retried"] is not True:
+        problems.append(f"{p}.retried: must be true when it is there")
     if not problems:
         size = _json_bytes(factory)
         if size is None:
@@ -737,7 +754,7 @@ def _validate_triage(triage: object, p: str) -> list[str]:
     problems = _object_problems(
         triage, p, ("at", "run", "route"),
         ("door", "scores", "reasons", "taskType", "complexity", "evaluated",
-         "couldNotCheck", "questions", "confirmedBy", "screens"))
+         "couldNotCheck", "questions", "confirmedBy", "screens", "chosen"))
     if problems or not isinstance(triage, dict):
         return problems
     for k in ("at", "run"):
@@ -769,6 +786,8 @@ def _validate_triage(triage: object, p: str) -> list[str]:
         problems.append(f"{p}.screens: must be one of {', '.join(SCREEN_CHANGES[1:])}")
     if "evaluated" in triage and not isinstance(triage["evaluated"], bool):
         problems.append(f"{p}.evaluated: must be true or false")
+    if "chosen" in triage and not isinstance(triage["chosen"], bool):
+        problems.append(f"{p}.chosen: must be true or false")
     if "couldNotCheck" in triage and not _is_str_list(triage["couldNotCheck"]):
         problems.append(f"{p}.couldNotCheck: must be a list of strings")
     if "questions" in triage and not _is_str_list(triage["questions"], TRIAGE_QUESTIONS_MAX):
@@ -1439,7 +1458,7 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
     problems = _object_problems(reviewed, p, ("at", "run", "head", "verdict", "model"),
                                 ("reason", "acceptance", "findings", "withheld", "unfinished",
                                  "notPlain", "ask", "screens",
-                                 "offDrawing", "undrawn"))
+                                 "offDrawing", "undrawn", "risk", "carried"))
     if problems:
         return problems
     problems.extend(_strings(reviewed, p, ("at", "run", "model")))
@@ -1471,8 +1490,26 @@ def _validate_reviewed(reviewed, p: str) -> list[str]:
                               _off_drawing_entry))
     if "undrawn" in reviewed and reviewed["undrawn"] is not True:
         problems.append(f"{p}.undrawn: must be true when it is there")
+    if "carried" in reviewed and reviewed["carried"] is not True:
+        problems.append(f"{p}.carried: must be true when it is there")
+    if "risk" in reviewed:
+        problems.extend(_validate_risk(reviewed["risk"], f"{p}.risk"))
     if "ask" in reviewed:
         problems.extend(_validate_ask(reviewed["ask"], f"{p}.ask"))
+    return problems
+
+
+def _validate_risk(risk, p: str) -> list[str]:
+    """A review's rating of its change. Strict: factory_risk.kept leaves out
+    what is not well-formed before the row is written."""
+    problems = _object_problems(risk, p, ("level", "why"), ("cleared",))
+    if problems:
+        return problems
+    if risk["level"] not in RISK_LEVELS:
+        problems.append(f"{p}.level: must be one of {', '.join(RISK_LEVELS)}")
+    problems.extend(_line_problems(risk, p, {"why": RISK_WHY_MAX}))
+    if "cleared" in risk and risk["cleared"] is not True:
+        problems.append(f"{p}.cleared: must be true when it is there")
     return problems
 
 
@@ -1667,6 +1704,26 @@ def _needs_version_14(item) -> bool:
     return isinstance(item, dict) and "yourSteps" in item
 
 
+def _needs_version_15(item) -> bool:
+    """An item that only schema version 15 can hold: its factory object has
+    `retried`, a reviewed record with `risk` or `carried`, a triage record with
+    `chosen`, a pull request whose `why` holds risk, or a decision the factory
+    answered. Asked of the item, in any shape."""
+    factory = item.get("factory") if isinstance(item, dict) else None
+    if not isinstance(factory, dict):
+        return False
+    reviewed, triage, pr, decisions = (factory.get(key) for key in
+                                       ("reviewed", "triage", "pr", "decisions"))
+    why = pr.get("why") if isinstance(pr, dict) else None
+    return ("retried" in factory
+            or (isinstance(reviewed, dict) and ("risk" in reviewed or "carried" in reviewed))
+            or (isinstance(triage, dict) and "chosen" in triage)
+            or (isinstance(why, list) and "risk" in why)
+            or (isinstance(decisions, list) and any(
+                isinstance(d, dict) and isinstance(d.get("answer"), dict)
+                and d["answer"].get("by") == "factory" for d in decisions)))
+
+
 def validate(data: object) -> list[str]:
     """Return a list of human-readable problems. Empty list == valid.
 
@@ -1678,7 +1735,7 @@ def validate(data: object) -> list[str]:
         return ["top level: must be an object"]
     version = data.get("schemaVersion")
     if version not in SCHEMA_VERSIONS:
-        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 or 14")
+        problems.append("schemaVersion: must be 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 or 15")
     items = data.get("items")
     if not isinstance(items, list):
         return problems + ["items: must be an array"]
@@ -1738,6 +1795,12 @@ def validate(data: object) -> list[str]:
     if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(STEPS_SCHEMA_VERSION)] and any(
             _needs_version_14(it) for it in items):
         problems.append("schemaVersion: must be 14 when an item has yourSteps")
+    if version in SCHEMA_VERSIONS[:SCHEMA_VERSIONS.index(AUTONOMY_SCHEMA_VERSION)] and any(
+            _needs_version_15(it) for it in items):
+        problems.append("schemaVersion: must be 15 when a factory object has retried, a "
+                        "reviewed record has risk or carried, a triage record has chosen, a "
+                        "pull request waits because of its risk, or the factory answered a "
+                        "decision")
     problems.extend(_validate_integrity(items))
     return problems
 
@@ -1943,8 +2006,8 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
     a decision or an assumption carries `detail`, `says` or `notice` or its
     groom record `ask`, 11 if the item is at the stage wireframe, or it
     carries a drawing, a triage `screens`, or a reviewed `screens`,
-    `offDrawing` or `undrawn`, 12 if its drawing carries `mock`, or 13 if it
-    carries `noticed`. A version
+    `offDrawing` or `undrawn`, 12 if its drawing carries `mock`, 13 if it
+    carries `noticed`, or 15 for what _needs_version_15 names. A version
     is never lowered. Raises (leaving `data` untouched) if the result would
     be invalid. Returns the item."""
     idx = _find_index(data, item_id)
@@ -1954,7 +2017,9 @@ def set_factory(data: dict, item_id: str, factory: dict | None,
         current.pop("factory", None)
     else:
         current["factory"] = factory
-        if _needs_version_13(current):
+        if _needs_version_15(current):
+            wanted = AUTONOMY_SCHEMA_VERSION
+        elif _needs_version_13(current):
             wanted = NOTICED_SCHEMA_VERSION
         elif _needs_version_12(factory):
             wanted = MOCK_SCHEMA_VERSION
