@@ -138,7 +138,7 @@ The dependency flag is `--depends`, **not** `--deps`. `add` auto-creates the fil
 **Python is the only writer** for `product-backlog.json`. Never hand-edit it with sed,
 Edit, or Write — that bypasses the schema validator and atomic write.
 
-`backlog.py`'s `__version__` is the CLI's own interface version (`1.12`; `1.10` came after
+`backlog.py`'s `__version__` is the CLI's own interface version (`1.13`; `1.10` came after
 `1.9`), separate from the plugin version. Bump it when a subcommand or flag is added;
 `SKILL.md`, `README.md` and `test_version_flag` all quote it.
 
@@ -215,7 +215,9 @@ settings a tab of their own, a form in place of a box of JSON (spec:
 planning" and "Settled while building" sections override its earlier text). 0.28.0 lets a project
 be merged by the risk its review gave a change, and lets the factory settle what it would ask
 (spec: `docs/superpowers/specs/2026-12-29-factory-autonomy-design.md`, whose "Settled while
-planning" and "Settled while building" sections override its earlier text).
+planning" and "Settled while building" sections override its earlier text). 0.29.0 lets an item be
+marked manual only, and the factory never builds it (spec:
+`docs/superpowers/specs/2026-12-29-manual-only-design.md`).
 
 - **A model is started in exactly one place:** the one `Popen` of `claude` is in
   `factory_runner.run`, and it has exactly two callers: the tick (`factory._run`) and
@@ -518,7 +520,8 @@ planning" and "Settled while building" sections override its earlier text).
   item's `origin` (no key of the factory object at all) to 13 (`NOTICED_SCHEMA_VERSION`), and an
   item's `yourSteps` (likewise no key of the factory object) to 14 (`STEPS_SCHEMA_VERSION`), and a
   reviewed record's `risk` or `carried`, a triage record's `chosen`, a pull-request `why` with
-  `risk`, an answer by `factory` or `retried` to 15 (`AUTONOMY_SCHEMA_VERSION`), so an
+  `risk`, an answer by `factory` or `retried` to 15 (`AUTONOMY_SCHEMA_VERSION`), and an item's
+  `manualOnly` (no key of the factory object) to 16 (`MANUAL_SCHEMA_VERSION`), so an
   older plugin reports an unsupported version, not a damaged file. `validate` cuts
   `SCHEMA_VERSIONS` at each version's own index, never from the end: a new version adds
   its own check and leaves the older ones as they are.
@@ -2508,6 +2511,24 @@ planning" and "Settled while building" sections override its earlier text).
   judgement; a workflow that only tests counts as a release; a workflow started by another one
   (`workflow_run`) is not a push's run and is not seen; a release that ends well can leave a
   broken product; what the factory dropped, split or combined is undone only by hand.
+
+### Manual only (an item the factory never builds)
+
+- **`manualOnly` is a key of the item, and its only value is `true`.** Ask `core.is_manual`, which
+  goes by the key alone: in doubt the factory keeps off. No run's result has a field for it, and no
+  skill sets it on its own judgement.
+- **It is not a step `all`** (`factory_steps`): that says nothing in the repository changes. Do not
+  merge the two.
+- **An open item never has both the flag and a factory record.** Whoever sets the flag calls
+  `intake.hand_over` before the save and `intake.handed_over` after it, inside one
+  `core.write_lock`. A git pull can still bring both, so `intake.settle_manual` is the first step of
+  the tick, before the merge step. A new way to edit an item has to call the pair too.
+- **`_begin` asks again after the prepare**, as for a step of the operator's.
+- **Remove sets the flag** and writes nothing to the config. `stages.select.exclude` is still read.
+- **The page sends `manualOnly` only when the tick changed** (`manualView(...).change`): a form open
+  since before a Remove would otherwise clear it.
+- A shipped or discarded item keeps its factory record. Auto-prioritize ranks a manual item as any
+  other, on purpose.
 
 ### The settings tab (a form for `config.json`)
 

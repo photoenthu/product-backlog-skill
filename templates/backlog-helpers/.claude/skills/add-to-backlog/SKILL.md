@@ -13,6 +13,8 @@ A thin, operator-in-the-loop front end for the **`new-product-backlog`** store. 
 
 **Invocation:** the operator calls this with a short description, e.g. `/add-to-backlog add a nightly error-rate alert email`. If no description was supplied, ask for it once before proceeding.
 
+**Optional: `--manual`.** `/add-to-backlog --manual <description>` marks the item *Manual only*: the operator builds it themselves, and the backlog factory (if the project runs one) never picks it. Their own words count the same ("I'll build this one myself", "keep the factory off this"). It is off by default: without either, add the item as usual, **do not ask about it, and never set it on your own judgement**, however risky the item looks. `--manual` is not part of the description. Step 6 says how to write it.
+
 ## Read the project profile first
 
 Read `.claude/backlog-helpers.yml` at the repo root. From it you need:
@@ -38,7 +40,7 @@ BL="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skil
 BACKLOG="$(python3 "$BL" default-path)"
 ```
 
-Every command below is `python3 "$BL" <cmd> "$BACKLOG" ...`. Key subcommands: `list` / `find` / `get` (read, print JSON), `add` (create, prints the new id), `edit` (change passed fields), `discard` (soft-delete → `status=discarded`, kept for history), `validate`. Add `--help` to any for flags. The schema fields you set are: `--name`, `--description`, `--status`, `--priority` (critical|high|medium|low), `--depends <ID>[,<ID>]`, `--dnbb YYYY-MM-DD` (a "don't build before" gate), `--notes`, `--artifact "label=url"` (repeatable).
+Every command below is `python3 "$BL" <cmd> "$BACKLOG" ...`. Key subcommands: `list` / `find` / `get` (read, print JSON), `add` (create, prints the new id), `edit` (change passed fields), `discard` (soft-delete → `status=discarded`, kept for history), `validate`. Add `--help` to any for flags. The schema fields you set are: `--name`, `--description`, `--status`, `--priority` (critical|high|medium|low), `--depends <ID>[,<ID>]`, `--dnbb YYYY-MM-DD` (a "don't build before" gate), `--manual` (only when the operator asked for it: see above), `--notes`, `--artifact "label=url"` (repeatable).
 
 ## The procedure
 
@@ -144,7 +146,7 @@ Map the answer onto the schema in Step 6:
 **Something only the operator can do.** From what they said, work out whether the item needs something no build can do: a sign-in, a secret, a live system, a payment, a device, a person outside the repository. If it clearly needs nothing of the kind, do not ask. Otherwise ask in one question whether there is anything only they can do, and whether it must happen first. Map the answer onto `add` in Step 6, each flag repeatable, one plain sentence that says what to do and where:
 - **it must happen before the item is built** → `--before "<what>"`. A factory build waits until they tick it off.
 - **it is left once the item has shipped** → `--after "<what>"`.
-- **the whole item is theirs, and nothing in the repository changes** → `--mine "<what>"`. The factory leaves it alone.
+- **the whole item is theirs, and nothing in the repository changes** → `--mine "<what>"`. The factory leaves it alone. (Code they want to write themselves is not this: that is `--manual`.)
 
 Never write a password, a key or a token there: the backlog file is committed. A choice they still have to make is no such step, and neither is looking at the finished change. For an item that exists already, use `step "$BACKLOG" <ID> --before|--after|--mine "<what>"`.
 
@@ -159,8 +161,10 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
     --status pending --priority <critical|high|medium|low> \
     [--depends <ID>[,<ID>]] [--dnbb YYYY-MM-DD] \
     [--before "<only the operator can, first>"] [--after "<... once it has shipped>"] \
+    [--manual] \
     [--notes "<event-based timing and/or uniqueness-boundary note>"])"
   ```
+  Pass `--manual` only when the operator asked for it. If the CLI refuses the flag as unknown, it is older than 1.13: add the item without it and tell them that the factory can still pick it until the plugin is upgraded.
   `add` prints (and here captures) the new id; it also self-initializes the file/dir if the backlog doesn't exist yet.
 
 - **Phased split (multiple linked items)** → create them **in dependency order**, capturing each id and feeding it into the next item's `--depends`. The validator rejects a `--depends` on a non-existent id, so earlier phases MUST be created first:
@@ -178,7 +182,7 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
     --depends "$V1" --dnbb <YYYY-MM-DD> \
     --notes "Soak-gated: build after $V1 soaks ~<window>; --dnbb is an estimate from today — slip it if v1 ships later.")"
   ```
-  If `add` prints more than the bare id, extract the id before reusing it in `--depends`.
+  If `add` prints more than the bare id, extract the id before reusing it in `--depends`. When the operator asked for `--manual`, every part gets it, unless they said which parts it is for.
 
 - **Scope expansion (Step 3 B1-yes)** → edit the existing item; append the widened scope to its notes (read-modify-write so nothing is lost), and re-set priority/timing on the combined item if they changed:
   ```bash
@@ -186,6 +190,7 @@ Do the actual mutation with **`new-product-backlog` CLI calls** (never hand-edit
   python3 "$BL" edit "$BACKLOG" <ID> --notes "${OLD}
   Scope expanded (<currentDate>): <what was added>." [--priority ...] [--depends ...] [--dnbb ...]
   ```
+  When the operator asked for `--manual`, it goes on this `edit` too, and then holds for the whole item: say so before writing. An item the factory is working on leaves it at once; pass on what the command prints about that.
 
 - **Duplicate, keep new (Step 3 B2)** → add the new item as above **and** supersede the old one:
   ```bash
@@ -215,7 +220,7 @@ Never `git add .` / `git add -A` — other dirty files in the tree are not this 
 
 ### Step 8 — Report
 
-One-line summary: the new id(s) (or the updated/superseded id), the priority, and the build-timing/wiring — for a split, name each id and its gate (`v2 depends <v1-id>, soak-gated <date>`) — plus the commit hash. Don't restate the whole flow.
+One-line summary: the new id(s) (or the updated/superseded id), the priority, and the build-timing/wiring — for a split, name each id and its gate (`v2 depends <v1-id>, soak-gated <date>`) — plus "manual only" when it is, and the commit hash. Don't restate the whole flow.
 
 ## Quick reference
 
@@ -225,7 +230,7 @@ One-line summary: the new id(s) (or the updated/superseded id), the priority, an
 | 2 | Scope: one atomic item or phased split? | Split on risk-boundary / independently-valuable parts / soak between parts; keep tight v1, push rest to v2+; surface the split in ONE message for a yes |
 | 3 | Dedup / adjacency scan via CLI `list`/`find` (all statuses), per item | Surface matches (id + status + relation); resolve expand-vs-split-vs-duplicate |
 | 4 | Priority | `AskUserQuestion` selector: Critical / High / Medium / Low → `--priority`; ask once for a split set |
-| 5 | Build timing | now / date (`--dnbb`) / event (notes) / depends-on (`--depends`); later phase → `--depends` earlier + `--dnbb` soak estimate; what only the operator can do (`--before` / `--after` / `--mine`) |
+| 5 | Build timing | now / date (`--dnbb`) / event (notes) / depends-on (`--depends`); later phase → `--depends` earlier + `--dnbb` soak estimate; what only the operator can do (`--before` / `--after` / `--mine`); `--manual` only when they asked for it |
 | 6 | Write item(s) | `new-product-backlog` CLI (`add`/`edit`/`discard`); split → create in dependency order, feed each id into the next `--depends` |
 | 7 | Commit (+ push per profile) | Stage the backlog file by explicit path; one commit naming all ids |
 | 8 | Report | One line: id(s), priority, timing/wiring, commit |
@@ -239,5 +244,6 @@ One-line summary: the new id(s) (or the updated/superseded id), the priority, an
 - **Over-interrogating in Step 1.** This skill captures a requirement, it does not design the feature. The execution skills expand it. Ask the minimum.
 - **Hand-editing the JSON.** Never open the backlog file with file tools, `sed`, or hand-written JSON. Every change goes through the `new-product-backlog` CLI, which is the sole writer and the only thing that keeps the file always-valid.
 - **Stuffing priority/deps/timing into `notes`.** The schema has real `priority`, `dependencies`, and `doNotBuildBefore` fields — use them. Reserve `notes` for free-text with no field of its own (event-based timing, uniqueness boundary, supersede line, relative soak rule).
+- **Marking an item `--manual` because it looks risky.** Whether the factory may build it is the operator's choice. Leave the flag off, and do not ask, unless they brought it up.
 - **Inventing a dependency.** Only pass `--depends <ID>` when that id actually exists and the blocking relationship is real; the validator rejects phantom ids and cycles. For a split, create earlier phases first so the id exists before you reference it.
 - **Physically deleting a duplicate.** Don't `rm` it — supersede via `discard` (status flips to `discarded`, the item is kept for history).
