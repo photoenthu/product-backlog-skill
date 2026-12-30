@@ -7,6 +7,7 @@ from there with HOME pointed at a temp folder. Destination projects are temp git
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -55,13 +56,18 @@ class _Setup(unittest.TestCase):
                               capture_output=True, text=True, check=True).stdout
 
     def run_setup(self, *args, stdin=None, check=True):
-        env = dict(os.environ, HOME=str(self.home))
+        # A temporary machine folder and no real launchctl, whatever a test asks for.
+        env = dict(os.environ, HOME=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
+                   BACKLOG_FACTORY_MACHINE_DIR=str(self.tmp / "machine"))
         r = subprocess.run(
-            [sys.executable, str(self.repo / "skills/backlog-setup/scripts/setup.py"), *args],
+            [sys.executable, *self.python_args(), *args],
             input=stdin, capture_output=True, text=True, env=env)
         if check and r.returncode != 0:
             self.fail(f"setup.py {' '.join(args)} failed: {r.stderr}")
         return r
+
+    def python_args(self):
+        return [str(self.repo / "skills/backlog-setup/scripts/setup.py")]
 
     def inspect(self):
         return json.loads(self.run_setup("inspect", str(self.proj)).stdout)
@@ -372,6 +378,7 @@ class ProjectStateTest(_Setup):
         text = text.replace('cli_path: ""', f'cli_path: "{self.repo / "skills/new-product-backlog/scripts/backlog.py"}"')
         prof.write_text(text)
         self.run_setup("goals", str(self.proj), "--decline")
+        self.run_setup("factory", str(self.proj), "--decline")
         self.assertTrue(self.inspect()["nothingToDo"], "declined goals are settled")
         self.run_setup("goals", str(self.proj), stdin="Ship the demo.\n")
         self.assertTrue(self.inspect()["nothingToDo"])
@@ -456,6 +463,211 @@ class CliPluginCacheTest(_Setup):
         out = self.inspect()
         self.assertEqual(out["source"]["kind"], "plugin-cache")
         self.assertEqual((out["cli"]["action"], out["cli"]["recommended"]), ("none", ""))
+
+
+FACTORY_PY = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import factory_install as install, factory_store as store
+from subprocess import CompletedProcess
+path = Path(sys.argv[2])
+if sys.argv[3] == "config":
+    store.save_config(path, dict(store.load_config(path), **json.loads(sys.argv[4])))
+else:
+    install.install(path, run=lambda argv, **k: CompletedProcess(argv, 0, "", ""),
+                    home=Path(sys.argv[4]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the factory's job is a Mac's")
+class FactoryStateTest(_Setup):
+    """inspect's `factory`: what is there, and which action the skill takes."""
+
+    def setUp(self):
+        super().setUp()
+        self.platform = None
+        self.store = self.proj / "docs/backlog/product-backlog.json"
+
+    def python_args(self):
+        script = str(self.repo / "skills/backlog-setup/scripts/setup.py")
+        if self.platform is None:
+            return [script]
+        # As it runs on another system: the platform's name, and no `pwd` to import.
+        return ["-c", "import sys, runpy; sys.path.insert(0, %r)\n"
+                      "import core, shutil, subprocess, tempfile\n"
+                      "sys.platform = %r; sys.modules['pwd'] = None\n"
+                      "sys.argv = [%r] + sys.argv[1:]\n"
+                      "runpy.run_path(%r, run_name='__main__')"
+                % (str(self.repo / "skills/new-product-backlog/scripts"), self.platform,
+                   script, script)]
+
+    def factory(self):
+        return self.inspect()["factory"]
+
+    def in_repo(self, *args):
+        env = dict(os.environ, HOME=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
+                   BACKLOG_FACTORY_MACHINE_DIR=str(self.tmp / "machine"))
+        subprocess.run([sys.executable, "-c", FACTORY_PY,
+                        str(self.repo / "skills/new-product-backlog/scripts"),
+                        str(self.store), *args], env=env, check=True, capture_output=True, text=True)
+
+    def config(self, **changes):
+        self.in_repo("config", json.dumps(changes))
+
+    def job(self):
+        self.in_repo("job", str(self.home))
+
+    def test_a_new_project_is_offered_one_and_inspect_writes_nothing(self):
+        self.assertEqual(self.factory(), {
+            "supported": True, "reason": "", "configExists": False, "enabled": False, "error": "",
+            "stagesOff": True, "hasVerifyCommands": False, "job": "missing", "declined": False,
+            "action": "offer"})
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertFalse((self.tmp / "machine").exists())
+
+    def test_a_no_is_remembered_and_can_be_forgotten(self):
+        self.install()
+        self.run_setup("factory", str(self.proj), "--decline")
+        out = self.factory()
+        self.assertEqual((out["declined"], out["action"]), (True, "none"))
+        self.install()
+        self.assertTrue(self.factory()["declined"], "an install keeps the no")
+        self.run_setup("factory", str(self.proj), "--undecline")
+        self.assertEqual(self.factory()["action"], "offer")
+        lock = (self.proj / ".claude/backlog-helpers.lock.json").read_text()
+        self.run_setup("factory", str(self.proj), "--undecline")
+        self.assertEqual((self.proj / ".claude/backlog-helpers.lock.json").read_text(), lock)
+        self.assertNotEqual(self.run_setup("factory", str(self.proj), check=False).returncode, 0)
+
+    def test_a_config_switched_off_with_no_job_is_offered(self):
+        self.install()
+        self.config(enabled=False)
+        out = self.factory()
+        self.assertEqual((out["configExists"], out["action"]), (True, "offer"))
+        self.assertIn("docs/backlog/factory/config.json", self.inspect()["uncommitted"])
+        self.assertIn("docs/backlog/factory/.gitignore", self.inspect()["uncommitted"])
+
+    def test_on_with_no_job_here_may_run_elsewhere(self):
+        self.install()
+        self.config(enabled=True)
+        self.assertEqual(self.factory()["action"], "elsewhere")
+        self.run_setup("factory", str(self.proj), "--decline")
+        self.assertEqual(self.factory()["action"], "none")
+
+    def test_a_current_job_needs_nothing_and_an_outdated_one_is_installed_again(self):
+        self.install()
+        self.config(enabled=True)
+        self.job()
+        out = self.factory()
+        self.assertEqual((out["job"], out["enabled"], out["action"]), ("current", True, "none"))
+        self.config(enabled=False)
+        self.assertEqual(self.factory()["action"], "none", "switched off by the operator")
+        self.config(tickMinutes=25)
+        self.run_setup("factory", str(self.proj), "--decline")
+        out = self.factory()
+        self.assertEqual((out["job"], out["action"]), ("outdated", "reinstall"))
+
+    def test_a_damaged_config_is_to_be_fixed(self):
+        self.install()
+        self.config(enabled=False)
+        (self.proj / "docs/backlog/factory/config.json").write_text("{")
+        out = self.factory()
+        self.assertEqual(out["action"], "fix")
+        self.assertIn("not valid JSON", out["error"])
+        self.assertFalse(self.inspect()["nothingToDo"])
+
+    def test_the_stages_and_the_commands_are_read(self):
+        self.install()
+        self.config(enabled=False)
+        path = self.proj / "docs/backlog/factory/config.json"
+        cfg = json.loads(path.read_text())
+        cfg["stages"]["groom"]["mode"] = "report"
+        cfg["stages"]["verify"]["commands"] = [{"name": "tests", "run": "true",
+                                                "timeoutSeconds": 60}]
+        path.write_text(json.dumps(cfg))
+        out = self.factory()
+        self.assertEqual((out["error"], out["stagesOff"], out["hasVerifyCommands"]),
+                         ("", False, True))
+
+    def test_another_system_says_so_and_loads_nothing_it_lacks(self):
+        self.install()
+        for name in ("win32", "linux"):
+            self.platform = name
+            out = self.factory()
+            self.assertEqual((out["supported"], out["action"]), (False, "none"), name)
+            self.assertIn("only on a Mac", out["reason"])
+
+    def test_a_linked_worktree_is_not_a_place_for_it(self):
+        self.install()
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "setup")
+        self.git("worktree", "add", "-q", "--detach", str(self.tmp / "linked"))
+        self.proj = self.tmp / "linked"
+        self.assertIn("linked git worktree", self.factory()["reason"])
+
+    def test_a_backlog_elsewhere_in_the_repository(self):
+        profile = self.proj / ".claude/backlog-helpers.yml"
+        profile.parent.mkdir()
+        profile.write_text('backlog:\n  path: "app/docs/backlog/product-backlog.json"\n')
+        self.assertIn("top level", self.factory()["reason"])
+
+    def test_a_project_that_holds_the_plugin_itself(self):
+        inner = self.proj / "tools/plugin"
+        inner.parent.mkdir()
+        shutil.move(str(self.repo), str(inner))
+        self.repo = inner
+        out = self.factory()
+        self.assertEqual((out["supported"], out["action"]), (False, "none"))
+        self.assertIn("separate clone", out["reason"])
+        self.install()
+        self.job()
+        out = self.factory()
+        self.assertEqual((out["supported"], out["job"]), (True, "current"))
+
+
+class SkillTextTest(unittest.TestCase):
+    """What SKILL.md tells a session to run and to propose."""
+    TEXT = (ROOT / "skills/backlog-setup/SKILL.md").read_text(encoding="utf-8")
+    SCRIPTS = ROOT / "skills/new-product-backlog/scripts"
+
+    def step_8(self):
+        return self.TEXT.split("## Step 8:")[1].split("## Step 9:")[0]
+
+    def starting_set(self):
+        block = re.search(r"```json\n\s*(\{.*?\})\n\s*```", self.step_8(), re.S)
+        return json.loads(block.group(1))
+
+    def test_every_factory_command_exists(self):
+        used = set(re.findall(r'(?:"<cli>"|`)\s?factory ([a-z-]+)', self.TEXT))
+        self.assertLessEqual({"config", "disable", "enable", "launchd", "doctor", "stop"}, used)
+        shown = subprocess.run([sys.executable, str(self.SCRIPTS / "backlog.py"), "factory", "-h"],
+                               capture_output=True, text=True, check=True).stdout
+        known = set(re.search(r"\{([a-z,\s-]+)\}", shown).group(1).split(","))
+        self.assertLessEqual(used, known)
+
+    def test_the_starting_set_is_the_readmes_first_pilot(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        pilot = readme.split("The value of `stages` for a first pilot")[1]
+        pilot = json.loads(re.search(r"```json\n(\{.*?\})\n```", pilot, re.S).group(1))
+        self.assertEqual(self.starting_set(), {name: s["mode"] for name, s in pilot.items()})
+
+    def test_the_starting_set_is_valid_and_builds_nothing(self):
+        modes = self.starting_set()
+        self.assertFalse({"build", "merge"} & set(modes))
+        code = ("import copy, json, sys; sys.path.insert(0, sys.argv[1])\n"
+                "import factory_store as store\n"
+                "cfg = copy.deepcopy(store.DEFAULT_CONFIG)\n"
+                "for name, mode in json.loads(sys.argv[2]).items():\n"
+                "    cfg['stages'][name]['mode'] = mode\n"
+                "print(json.dumps(store.validate_config(cfg)))")
+        out = subprocess.run([sys.executable, "-c", code, str(self.SCRIPTS), json.dumps(modes)],
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn(json.loads(out), ([], None))
+
+    def test_every_action_of_inspect_is_in_the_skill(self):
+        for action in ("none", "fix", "reinstall", "elsewhere", "offer"):
+            self.assertIn(f"`{action}`", self.TEXT)
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""backlog-setup: inspect, install, record and goals for a project's backlog tooling.
+"""backlog-setup: inspect, install, record, goals and factory for a project's backlog tooling.
 
   setup.py inspect <root>                      what is there (JSON, writes nothing)
   setup.py install <root> [--skill NAME]...    copy missing/outdated skills, profile, store, folders
   setup.py record  <root> --skill NAME [--expect HASH]   record a skill copy as it stands (after a review)
   setup.py goals   <root> [--replace | --decline]       write outcome-goals.md from stdin, or record "none given"
+  setup.py factory <root> --decline | --undecline       record that the operator wants no factory here, or forget it
 
 Pure stdlib. It finds the repo it belongs to from its own location, so it runs the
 same from the plugin cache, a clone, or a working tree. SKILL.md beside this folder
@@ -30,6 +31,7 @@ CLI = REPO / "skills" / "new-product-backlog" / "scripts" / "backlog.py"
 
 sys.path.insert(0, str(CLI.parent))
 import core  # noqa: E402
+import factory_store  # noqa: E402  (owns the factory's config and its paths)
 import prioritize  # noqa: E402  (owns the goals file's path and format)
 
 SKILLS_REL = ".claude/skills"
@@ -345,6 +347,7 @@ def uncommitted(root: Path, profile) -> list:
     paths = [PROFILE_REL, RECORD_REL, _rel(root, store), _rel(root, prioritize.goals_path(store))]
     paths += [f"{SKILLS_REL}/{n}" for n in template_skill_names()]
     paths += [_rel(root, p) for p in folder_paths(root, profile).values()]
+    paths += [_rel(root, p) for p in factory_store.owned_paths(store)]
     r = subprocess.run(["git", "-C", str(root), "status", "--porcelain=v1", "-z",
                         "--untracked-files=all", "--", *paths], capture_output=True, text=True)
     out, tokens = [], r.stdout.split("\0")
@@ -367,6 +370,73 @@ def goals_state(root: Path, store: Path, record: dict) -> dict:
         has_text = False
     return {"path": _rel(root, prioritize.goals_path(store)), "hasText": has_text,
             "declined": not has_text and record.get("goals") == "declined"}
+
+
+# ---------------------------------------------------------------- factory ----
+
+NOT_A_MAC = "the factory runs only on a Mac for now"
+LINKED_WORKTREE = ("this folder is a linked git worktree; run set-up in the project's main "
+                   "folder to install its factory")
+NOT_TOP_LEVEL = "the factory needs the backlog in docs/backlog/ at the repository's top level"
+OWN_CODE = ("this copy of the plugin is inside the project itself, so the job would run "
+            "whatever the factory's own merges write; install it from a separate clone")
+
+
+def _linked_worktree(root: Path) -> bool:
+    """Whether root is a worktree made by `git worktree add` (not a submodule)."""
+    r = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir", "--git-common-dir"],
+                       capture_output=True, text=True)
+    dirs = r.stdout.splitlines()
+    return len(dirs) == 2 and (root / dirs[0]).resolve() != (root / dirs[1]).resolve()
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    return parent == child or parent in child.parents
+
+
+def factory_state(root: Path, store: Path, record: dict) -> dict:
+    """The project's factory on this computer, and what set-up does about it
+    (`action`). Reads files only: launchd is not asked, and nothing is written."""
+    out = {"supported": False, "reason": "", "configExists": False, "enabled": False,
+           "error": "", "stagesOff": True, "hasVerifyCommands": False, "job": "missing",
+           "declined": record.get("factory") == "declined", "action": "none"}
+    out["configExists"] = factory_store.config_path(store).exists()
+    try:
+        cfg = factory_store.load_config(store)
+    except core.BacklogError as e:
+        cfg = None
+        out["error"] = str(e)
+    if cfg is not None:
+        stages = cfg["stages"].values()
+        out["enabled"] = cfg["enabled"]
+        out["stagesOff"] = all(s.get("mode", "off") == "off" for s in stages)
+        out["hasVerifyCommands"] = bool(cfg["stages"]["verify"]["commands"])
+
+    if sys.platform != "darwin":
+        out["reason"] = NOT_A_MAC
+    elif _linked_worktree(root):
+        out["reason"] = LINKED_WORKTREE
+    elif store.resolve().parent != root / "docs" / "backlog":
+        out["reason"] = NOT_TOP_LEVEL
+    if out["reason"]:
+        return out
+
+    import factory_install      # only on a Mac: it does not import on Windows
+    # A config nobody can read says nothing of the interval, so the default stands in.
+    out["job"] = factory_install.job_on_disk(store, cfg or factory_store.DEFAULT_CONFIG)
+    if out["job"] == "missing" and _inside(REPO, root):
+        out["reason"] = OWN_CODE
+        return out
+    out["supported"] = True
+    if out["error"]:
+        out["action"] = "fix"
+    elif out["job"] == "outdated":
+        out["action"] = "reinstall"
+    elif out["job"] == "current" or out["declined"]:
+        out["action"] = "none"
+    else:
+        out["action"] = "elsewhere" if out["enabled"] else "offer"
+    return out
 
 
 # --------------------------------------------------------------- commands ----
@@ -395,6 +465,7 @@ def cmd_inspect(root: Path) -> dict:
         "profile": prof,
         "store": store_state(root, store),
         "goals": goals_state(root, store, record),
+        "factory": factory_state(root, store, record),
         "folders": folders,
         "markdownBacklog": {"path": MARKDOWN_REL, "exists": (root / MARKDOWN_REL).is_file()},
         "record": {"path": RECORD_REL, "exists": (root / RECORD_REL).exists()},
@@ -406,6 +477,7 @@ def cmd_inspect(root: Path) -> dict:
         and out["cli"]["action"] == "none"
         and out["store"]["valid"] is True
         and (out["goals"]["hasText"] or out["goals"]["declined"])
+        and out["factory"]["action"] == "none"
         and all(f["exists"] for f in folders.values()))
     return out
 
@@ -497,6 +569,17 @@ def cmd_goals(root: Path, text: str, replace: bool = False) -> dict:
     return {"written": _rel(root, prioritize.goals_path(store))}
 
 
+def cmd_factory(root: Path, declined: bool) -> dict:
+    """Record the operator's no to a factory here, or forget it."""
+    record = read_record(root)
+    if declined:
+        record["factory"] = "declined"
+    elif record.pop("factory", None) is None:
+        return {"factory": "not declined"}
+    write_record(root, record)
+    return {"factory": "declined" if declined else "not declined"}
+
+
 def source_kind() -> str:
     cache = (Path.home() / CACHE_REL).resolve()
     try:
@@ -518,6 +601,10 @@ def main(argv=None) -> int:
     g = sp.add_mutually_exclusive_group()
     g.add_argument("--replace", action="store_true", help="overwrite goals that already have text")
     g.add_argument("--decline", action="store_true", help="record that the operator gave no goals")
+    sp = sub.add_parser("factory"); sp.add_argument("root")
+    g = sp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--decline", action="store_true", help="record that the operator wants no factory here")
+    g.add_argument("--undecline", action="store_true", help="forget that they declined")
     args = p.parse_args(argv)
     try:
         root = git_root(args.root)
@@ -527,6 +614,8 @@ def main(argv=None) -> int:
             out = cmd_install(root, args.skill)
         elif args.cmd == "record":
             out = cmd_record(root, args.skill, args.expect)
+        elif args.cmd == "factory":
+            out = cmd_factory(root, args.decline)
         elif args.decline:
             out = cmd_goals_decline(root)
         else:

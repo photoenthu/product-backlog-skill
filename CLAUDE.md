@@ -106,6 +106,18 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
   installed skill) and the eight-case state table in the spec
   (`docs/superpowers/specs/2026-12-12-backlog-setup-design.md`). `tests/backlog_setup_test.py`
   pins every case. Change a case there and in the test together.
+- **It can install the factory (0.30.0; spec:
+  `docs/superpowers/specs/2026-12-29-setup-installs-factory-design.md`).** `setup.py` only
+  says what is there (`inspect`'s `factory`, whose `action` is the spec's table) and keeps a
+  no in the lock file; the skill's Step 8 drives `factory config`, `launchd`, `doctor` and
+  `enable`. Never give `setup.py` an install of its own, and never let the skill switch on
+  `build` or `merge` or run Telegram's set-up. The starting set is README's first pilot, and
+  a test ties the two.
+  - `inspect` asks launchd nothing: `factory_install.job_on_disk` reads the job's file, by
+    the same function as doctor's `launchd` line (`_plist_problem`). `factory_install` is
+    imported on a Mac only, because it does not import on Windows.
+  - In the case `elsewhere` (on in the settings, no job here) a failure removes the job and
+    never runs `factory disable`: `enabled` is committed, so it would reach the other computer.
 - **A copy in state `review` is never written by the script.** Only Claude edits it, one
   approved change at a time, then calls `record`. That is the promise to projects whose
   copies hold their own instructions (the Day Trading Bot's do). Keep it.
@@ -119,7 +131,9 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
 - The walkthrough that used to be a paste-in prompt in the templates README lives only in
   `SKILL.md` Step 5 now. Don't reintroduce a second copy.
 - Trial a change to the skill with fresh subagents on throwaway repos in at least three
-  states (empty, half-installed with an edited copy, complete) before releasing it.
+  states (empty, half-installed with an edited copy, complete) before releasing it. Give each
+  a temporary `HOME`, `BACKLOG_FACTORY_MACHINE_DIR` and stand-ins for `claude` and `launchctl`
+  first on `PATH`, or a trial installs a real job on this computer.
 
 ## `backlog.py` CLI signature
 

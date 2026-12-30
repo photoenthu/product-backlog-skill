@@ -1,16 +1,16 @@
 ---
 name: backlog-setup
-description: Use when a project needs the product-backlog tooling set up, upgraded or checked. Installs the seven backlog-helpers template skills into the project's .claude/skills/, fills in .claude/backlog-helpers.yml by exploring the repo and asking only what it cannot find out, records the operator's outcome goals in their own words, creates the JSON backlog store, and reports what was done and what was left empty. Running it again is the upgrade and the health check, and says "nothing to do" when that is true. A skill copy the project has changed is never overwritten; set-up reads it beside the template and proposes only generic improvements, keeping every project-specific instruction. Triggers include "/backlog-setup", "set up the backlog", "configure the backlog from this repo", "set up the backlog from github.com/photoenthu/product-backlog-skill", "install the backlog helpers", "upgrade the backlog skills" and "check my backlog setup". Not for adding items (add-to-backlog) or ranking them (auto-prioritize).
+description: Use when a project needs the product-backlog tooling set up, upgraded or checked. Installs the seven backlog-helpers template skills into the project's .claude/skills/, fills in .claude/backlog-helpers.yml by exploring the repo and asking only what it cannot find out, records the operator's outcome goals in their own words, creates the JSON backlog store, offers to install the backlog factory on a Mac, and reports what was done and what was left empty. Running it again is the upgrade and the health check, and says "nothing to do" when that is true. A skill copy the project has changed is never overwritten; set-up reads it beside the template and proposes only generic improvements, keeping every project-specific instruction. Triggers include "/backlog-setup", "set up the backlog", "configure the backlog from this repo", "set up the backlog from github.com/photoenthu/product-backlog-skill", "install the backlog helpers", "upgrade the backlog skills", "set up the factory", "install the factory" and "check my backlog setup". Not for adding items (add-to-backlog) or ranking them (auto-prioritize).
 ---
 
 # Backlog set-up
 
 One command that leaves a project ready to use the backlog: the seven template skills in
 `.claude/skills/`, a profile that is true for this repo, the outcome goals in the
-operator's words, a valid backlog store, and a short report. The same command is the
-upgrade and the health check.
+operator's words, a valid backlog store, the backlog factory if they want it, and a short
+report. The same command is the upgrade and the health check.
 
-**The two rules that matter most:**
+**The three rules that matter most:**
 
 1. **Never override a project's own instructions.** A skill copy that differs from the
    template may hold years of project knowledge (how to research, how to deploy, what
@@ -19,6 +19,8 @@ upgrade and the health check.
 2. **Never invent.** Not a command, not a deploy step, not a goal. An empty field is
    safe: every skill documents its fallback. A wrong command is not: the skills will run
    it faithfully.
+3. **Never start the factory without a yes in this run.** It works on its own, in the
+   background, after this session has ended (Step 8).
 
 The deterministic work (what is installed, copying, the record of what was installed) is
 done by `scripts/setup.py`. You do the reasoning: the review, the interview and the report.
@@ -66,7 +68,8 @@ is, whether there is a backlog and goals. The keys:
 | `cli` | Where the backlog CLI is. `action` is `none`, `write` (set `backlog.cli_path` to `recommended`) or `fix` (the profile's `cli_path` points nowhere) |
 | `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed |
 | `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`, or `declined` when the operator chose to give none; the decline is kept in the lock file), the specs and plans folders |
-| `uncommitted` | Set-up's own files (profile, lock file, the seven skills, store, goals, folders) that git shows as untracked or changed. Nothing else in the project is listed |
+| `factory` | The backlog factory on this computer. `action` says what Step 8 does: `none`, `offer` (not installed here), `elsewhere` (switched on in the settings, with no job on this computer), `reinstall` (the job is out of date) or `fix` (the settings cannot be read; `error` says why). `supported` is false with a `reason` where it cannot run; `job` is `missing`, `outdated` or `current`; `stagesOff` and `hasVerifyCommands` say what the settings hold; `declined` is a no from before |
+| `uncommitted` | Set-up's own files (profile, lock file, the seven skills, store, goals, folders, the factory's settings) that git shows as untracked or changed. Nothing else in the project is listed |
 | `markdownBacklog` | The older markdown backlog, if this project has one |
 | `nothingToDo` | True when there is nothing for set-up to do |
 
@@ -79,8 +82,10 @@ that applies:
 - goals `declined` ("auto-prioritize has no goals to rank against; ask set-up to add
   them, or write them in the editor's Auto-prioritize tab");
 - `missingBlocks`, by name (no question; the operator can ask for them);
-- a factory config (Step 8) with no `stages.verify.commands`: offer Step 8, and run it
-  on a yes;
+- `factory.configExists` with `hasVerifyCommands` false: offer the build settings of Step 8,
+  part 2, and run it on a yes;
+- a factory that is installed and switched off (`factory.job` `current`, `enabled` false),
+  one that was `declined`, or the `reason` it is not supported here;
 - `uncommitted` files: list them and offer to commit them, under the rules at the end of
   Step 9.
 
@@ -305,17 +310,53 @@ Compare `git status --porcelain` with the Step 1 baseline. Files the commands cr
 build output) are not set-up's: leave them in place, mention them in one line (a
 `.gitignore` entry may be worth suggesting), and keep them out of the commit list.
 
-## Step 8: the factory's build settings
+## Step 8: the factory
 
-Only when the project has a factory config: `factory/config.json` in the store's folder
-(`docs/backlog/factory/config.json` for the usual store). Without one the factory was
-never set up here: skip this step and leave it out of the report. Run it after Step 7, so
-that only commands that ran are proposed. `<cli>` and `<store>` are as in Step 9 (the
-editor line).
+The backlog factory works through the backlog on a schedule, also when no session is open.
+This step offers it and, on a yes, sets it up. Run it after Step 7, so that only commands
+that ran are proposed. `<cli>` and `<store>` are as in Step 9 (the editor line). Run
+`inspect` again first: Steps 3 to 7 changed what it says.
+
+### Part 1: whether to go on
+
+If `factory.supported` is false, give `factory.reason` in one line of the report and skip
+this step. Otherwise go by `factory.action`:
+
+| `action` | What to do |
+|---|---|
+| `offer` | Ask the question below. On a yes, parts 2 to 4 |
+| `elsewhere` | The settings say this project's factory is on, and this computer has no job for it, so it may be running on another computer. Say so, and that two computers working on one project can build the same item twice. Ask whether it runs anywhere else. Go on (parts 2 to 4) only when they say it does not and that they want it here |
+| `reinstall` | Say that the factory's job here is out of date and ask whether to install it again. On a yes, run only the install of part 3 and `factory doctor` without `--probe` |
+| `fix` | Show `factory.error`. Change nothing: the file is the operator's to repair |
+| `none` | The factory is installed here, or was declined. When `configExists` is true and `hasVerifyCommands` is false, offer part 2 for the build settings alone, then run `factory doctor` without `--probe` for its `verify` line. Otherwise skip the step |
+
+The question for `offer`, in these words or close to them:
+
+> Set up the factory on this computer too? It works through the backlog on a schedule, also
+> when no session is open, and uses your Claude plan. I would install a background job and
+> make one tiny run to check the login. Building and merging stay off. Before you say yes,
+> turn off extra usage in your Claude account, so that nothing is billed beyond your plan.
+
+- **On a no**, record it, so later runs don't ask again:
+  `python3 "$SETUP" factory "$ROOT" --decline`. It counts for this project on every computer.
+- **When the operator asks for the factory** and `declined` is true, run
+  `python3 "$SETUP" factory "$ROOT" --undecline` and `inspect` again. Their request is the
+  yes to `offer`; still say what the question says before you install anything.
+- A yes to set-up as a whole is not a yes to this question. No answer is a no for this run:
+  install nothing and record nothing.
+
+### Part 2: the settings
+
+When `configExists` is false, create them, switched off:
+
+```bash
+python3 "<cli>" factory disable "<store>"
+```
 
 1. **Read the config as it is:** `python3 "<cli>" factory config "<store>"` prints it as
    JSON. Keep that output: it is what you change and write back.
-2. **Propose three settings, from the profile's `verification:` block and the repo.**
+2. **Propose three build settings, from the profile's `verification:` block and the repo.**
+   They are for later: nothing builds until the operator switches building on.
    Never invent one: an empty value is safe, a wrong command makes every build fail.
    - `stages.verify.commands`: one entry per `verification:` command that passed in
      Step 7 (`tests`, `lint`, `format_check`, `typecheck`, `build`, each `extra`), as
@@ -344,33 +385,70 @@ editor line).
        `azure-pipelines.yml`, `bitbucket-pipelines.yml`
      - git: `.gitmodules`, and the hook folders `.husky/**` and `.githooks/**`
 
-   Keep a value the operator already set unless they ask to change it; show it beside
+3. **Propose the starting set, only when `stagesOff` is true.** These modes, and no others:
+
+   ```json
+   {"prioritize": "report", "select": "on", "groom": "report", "triage": "report"}
+   ```
+
+   In the operator's words: the factory ranks the backlog, checks each item and works out how
+   to handle it, and asks before anything counts ("Ask me first"); it picks the items to look
+   at itself ("On its own"). It uses some of their Claude plan every day.
+   Leave `prioritize` at `off` when `goals.hasText` is false, because ranking needs the goals,
+   and say so in the report. When `stagesOff` is false the project has chosen its modes: keep
+   every one as it is.
+4. **Show it all once**, the build settings and the modes, as one JSON block with the current
+   value of each key beside it, and ask whether to write them (all, none, or which).
+   Keep a build setting the operator already set unless they ask to change it; show it beside
    your proposal instead.
-3. **Show them** as one JSON block, with the current value of each key beside it, and ask
-   whether to write them (all, none, or which).
-4. **On a yes, write only the approved keys:** take the whole config from 1, change those
-   keys and nothing else, write it to a temporary file outside the repository, and run
-   `python3 "<cli>" factory config "<store>" --set <file>`. It checks the whole config
-   first; when it refuses, show its message and change only what it names.
-5. **Read the preflight:** `python3 "<cli>" factory doctor "<store>"`. Its `verify` line
-   says whether each set-up and verification command's program can start under the
-   sandbox, with the launchd job's `PATH`. When it says a program is in a folder the
-   sandbox closes and names a `"~/..."` folder to add to `workspace.read`, propose that
-   entry, show it, and write it only on a yes, the same way as in 4. Never propose a
-   folder the config would refuse as too wide (the home folder itself, `~/Library`,
-   `~/.config`, `~/.local`, `~/.cache` and the other standard folders): when `--set`
-   refuses an entry, drop it and say why. When the line says no folder can open the
-   program ("install it elsewhere, or take its folder off PATH"), report that instead.
-   Read only the `verify` line here. Doctor also prints lines that are the factory's own
-   set-up, not this step's (`FAIL launchd` while no job is installed, `FAIL login` before
-   a probe has run), and exits 1 because of them: do not report them one by one. At most
-   one line in the report: "run `factory doctor` for the factory's own state". Doctor's
-   other lines about a build appear only once build is switched on.
-6. **Never switch a stage on.** Say in the report that `stages.build.mode` and
-   `stages.merge.mode` stay `off` until the operator turns them on (in the editor's
-   Factory settings tab or with `factory config`), and that `factory doctor` checks the rest of
-   what a build needs (the sandbox, `gh`, the remote, local `main`, the job's copy of
-   the code) once build is on.
+5. **On a yes, write only the approved keys:** take the whole config from 1, change those
+   keys and nothing else (a stage's `mode`, never its other keys), write it to a temporary
+   file outside the repository, and run `python3 "<cli>" factory config "<store>" --set <file>`.
+   It checks the whole config first; when it refuses, show its message and change only what it
+   names. A no here changes no setting and does not take back the yes of part 1.
+
+### Part 3: the job and the check
+
+```bash
+python3 "<cli>" factory launchd "<store>" install
+python3 "<cli>" factory doctor "<store>" --probe
+```
+
+- **The install** can fail once with "Bootstrap failed: 5: Input/output error". Wait about five
+  seconds and run it once more. If it fails again, go on to part 4 as after a `FAIL`.
+- **Doctor with `--probe`** makes one real run on the cheapest model (at most 0.25 dollars) and
+  can take three minutes. It exits 1 when any line says `FAIL`.
+- **Read its `verify` line** when there are verification commands. It says whether each
+  command's program can start under the sandbox a build is tested in. When it says a program
+  is in a folder the sandbox closes and names a `"~/..."` folder to add to `workspace.read`,
+  propose that entry, show it, and write it only on a yes, the same way as in part 2. Never
+  propose a folder the config would refuse as too wide (the home folder itself, `~/Library`,
+  `~/.config`, `~/.local`, `~/.cache` and the other standard folders): when `--set` refuses an
+  entry, drop it and say why. When the line says no folder can open the program ("install it
+  elsewhere, or take its folder off PATH"), report that instead.
+- **When this session may not run one of these commands** (a refused permission, a sandbox),
+  don't look for a way around it. Print the commands of parts 3 and 4, with the real paths, for
+  the operator's own terminal, and say in the report that the factory is not on yet.
+
+### Part 4: switching it on
+
+- **No line says `FAIL`:** `python3 "<cli>" factory enable "<store>"`.
+- **Any line says `FAIL`:** leave it switched off. Report each `FAIL` line, what fixes it, and
+  the two commands to run then: `factory doctor "<store>" --probe` and `factory enable
+  "<store>"`. Don't fix a login, a key or an account setting yourself.
+- **`elsewhere` is different:** the settings already say "on", so the job of part 3 starts work
+  as soon as it is loaded. There is nothing to enable. When doctor says `FAIL`, remove the job
+  again with `python3 "<cli>" factory launchd "<store>" uninstall`. Never run `factory disable`
+  there: the setting is committed and would switch the factory off on the other computer.
+
+### What this step never does
+
+- Switch on `build`, `merge`, or any stage outside the starting set. The operator does that in
+  the editor's Factory settings tab, and runs `factory doctor` again: with building on it also
+  checks the sandbox, `gh`, the remote, local `main` and the job's copy of the code.
+- Set up Telegram. The bot's token must never pass through a session. The report names the
+  commands for the operator's own terminal.
+- Install a job without a yes to its question in this run.
 
 ## Step 9: finish
 
@@ -385,8 +463,14 @@ python3 "$SETUP" inspect "$ROOT"
 Then report, briefly:
 
 - **Done:** skills copied, updated or reviewed (and which proposals were applied), the
-  profile fields written, the goals, the store, and the factory settings written in
-  Step 8 (with build and merge still `off`).
+  profile fields written, the goals and the store.
+- **The factory**, when Step 8 ran: whether it is on, off (and why) or declined, and what it
+  may do now. When it was installed, also: where to look (the editor's Factory tab), how to
+  stop it (`factory stop "<store>"`), switch it off (`factory disable "<store>"`) and remove
+  its job (`factory launchd "<store>" uninstall`); that a project's factory belongs on one
+  computer; that building and merging are off until they switch them on in Factory settings;
+  and that Telegram is optional, in their own terminal: `factory telegram "<store>" setup`,
+  then `test`, then `install`, with a new bot for each computer.
 - **Left empty, and why:** each profile field you didn't fill, goals if none were given.
 - **Kept with local changes:** each skill in state `kept`, any upstream suggestions from
   Step 4, and, for a kept copy that doesn't read the profile, where it and the profile
@@ -404,10 +488,7 @@ Then report, briefly:
   `auto-prioritize` once there are a few items and goals.
 
 Last, list the files set-up created or changed (the final inspect's `uncommitted`; not the
-verification byproducts) and ask whether to commit them. If Step 8 ran `factory config
---set`, add `docs/backlog/factory/config.json` and the `.gitignore` beside it when
-`git status` shows them changed or untracked: `uncommitted` does not name them, and only a
-running launcher or editor commits them otherwise. On a yes,
+verification byproducts) and ask whether to commit them. On a yes,
 commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
 `git add -A`, `git add .` or `commit -a`). Push only when `project.push_policy` is `auto`;
 otherwise ask (for `branch`, offer a branch and a PR instead of pushing to the primary branch).
