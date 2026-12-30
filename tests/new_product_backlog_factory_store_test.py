@@ -242,7 +242,7 @@ class StagesConfigTest(_Project):
         "wireframe": {"mode": "off", "model": "opus", "maxTurns": 60, "maxBudgetUsd": 2.0,
                       "timeoutSeconds": 1200},
         "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
-                  "maxInstructionLines": 40,
+                  "maxInstructionLines": 40, "unsandboxed": False,
                   "noticed": {"mode": "on", "perItem": 3, "openMax": 15}, "byComplexity": {
             "simple": {"method": "direct", "model": "sonnet", "maxTurns": 150,
                        "maxBudgetUsd": 6.0, "timeoutSeconds": 2700},
@@ -435,7 +435,8 @@ class InstructionsConfigTest(_Project):
         build = store.DEFAULT_CONFIG["stages"]["build"]
         self.assertEqual((build["instructions"], build["maxInstructionLines"]), ("notes", 40))
         self.assertEqual(list(build), ["mode", "maxRework", "network", "instructions",
-                                       "maxInstructionLines", "noticed", "byComplexity"])
+                                       "maxInstructionLines", "unsandboxed", "noticed",
+                                       "byComplexity"])
         self.assertEqual(store.validate_config(copy.deepcopy(store.DEFAULT_CONFIG)), [])
 
     def test_a_config_written_before_takes_both_defaults_and_keeps_what_it_holds(self):
@@ -446,7 +447,8 @@ class InstructionsConfigTest(_Project):
         # As 0.18.1 wrote it: without the keys it is not valid to save, and loads.
         self.assertEqual(store.validate_config(old),
                          ["config.stages.build: must have exactly mode, maxRework, network, "
-                          "instructions, maxInstructionLines, noticed, byComplexity"])
+                          "instructions, maxInstructionLines, unsandboxed, noticed, "
+                          "byComplexity"])
         self.write(old)
         loaded = store.load_config(self.path)
         self.assertEqual(loaded["stages"]["build"],

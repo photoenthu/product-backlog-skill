@@ -10,13 +10,6 @@ it is called. The work and temporary roots are temporary folders in every
 test (support.temporary_work_dir), and so is the machine folder. A test that
 leaves a process behind on purpose records its pid and ends it in its
 cleanup; the process also ends itself after a few seconds."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: the verification")
-
 import copy
 import os
 import re
@@ -40,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
+import compat  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
@@ -49,8 +43,10 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_verify as verify  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (fixture_git, git_project, requires_ps, requires_sandbox,  # noqa: E402
-                     temporary_work_dir)
+from support import (allow_builds, fixture_git, git_project, requires_ps,  # noqa: E402
+                     requires_sandbox, requires_unix, temporary_work_dir)
+
+setUpModule, tearDownModule = allow_builds()
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-thing"
@@ -174,6 +170,8 @@ class Project(unittest.TestCase):
         store.save_config(self.backlog, cfg)
 
     def clear_flags(self):
+        if os.name == "nt":
+            return                      # no flags there
         for root in (self.work, store.tmp_root()):
             subprocess.run(["/usr/bin/chflags", "-R", "0", str(root)], capture_output=True,
                            timeout=60)
@@ -803,6 +801,7 @@ class SecondPassEdgesTest(Project):
         self.assertEqual((obj["stage"], obj["verify"]["baseTests"]), ("review", "fail"))
         self.assertIn("KeyError", self.of_type("verify-base-incomplete")[0]["reason"])
 
+    @requires_unix("a file's flags")
     def test_leftovers_a_second_pass_saw_before_it_raised_are_reported(self):
         self.configure(commands=[command("flag", f"if {FIRST_PASS}; then touch \"$HOME/stuck\" "
                                                  "&& chflags uchg \"$HOME/stuck\"; fi")])
@@ -877,6 +876,7 @@ class FreshFoldersTest(Project):
             self.assertNotEqual(token, attempt["token"])
         self.assertEqual((attempt["home"] / "build-file").read_text(), "the build's\n")
 
+    @requires_unix("a file's flags")
     def test_a_flagged_leftover_does_not_fail_the_next_pass(self):
         self.configure(commands=[command("flag", f"if {FIRST_PASS}; then "
                                                  "touch \"$HOME/stuck\" && "
@@ -888,6 +888,7 @@ class FreshFoldersTest(Project):
         self.last_pass()                        # the first pass's folders are gone
         self.assertEqual(self.of_type("verify-leftover"), [])
 
+    @requires_unix("a file's flags")
     def test_a_leftover_that_cannot_be_removed_is_reported_and_fails_nothing(self):
         self.configure(commands=[command("flag", f"if {FIRST_PASS}; then "
                                                  "touch \"$HOME/stuck\" && "
@@ -1321,6 +1322,7 @@ class HomeClosedTest(Project):
         self.assertNotIn(str(self.home), obj["rework"]["evidence"])
 
 
+@requires_unix("the Mac's sandbox")
 class ToolLinkTest(Project):
     """I-A: a program on PATH that is a link into a folder the profile
     closes, as `uv tool` and pipx make them: ~/.local/bin/tool into
@@ -1488,7 +1490,7 @@ class SandboxOffTest(Project):
         profile, argv = seen[0]
         self.assertIsNone(profile)
         self.assertNotIn(fexec.SANDBOX_EXEC, argv)
-        self.assertEqual(argv[0], "/bin/sh")
+        self.assertEqual(argv[0], compat.git_bash() if compat.WINDOWS else "/bin/sh")
         self.assertFalse(any(p.suffix == ".sb" for p in self.run_dir().iterdir()))
         self.assertEqual(self.factory_obj()["verify"]["sandbox"], "off")
 
@@ -1634,6 +1636,7 @@ class PrepareTest(Project):
         self.assertIsNone(self.prepare())
         self.assertFalse((store.runs_dir(self.backlog) / "run-1").exists())
 
+    @requires_unix("the Mac's sandbox")
     def test_a_sandbox_that_cannot_be_applied_refuses_when_it_is_on(self):
         self.make_branch({"src/thing.py": "THING = 1\n"})
         cfg = self.configure(sandbox="on")
@@ -1672,6 +1675,7 @@ class PrepareTest(Project):
         self.assertIn("temporary root is not an absolute path", caught.exception.detail)
         self.assertFalse(os.path.lexists(relative.split("/")[0]))
 
+    @requires_unix("the Mac's sandbox")
     def test_a_hidden_path_no_profile_can_name_refuses_as_verify_not_as_an_attempt(self):
         # Final review A, N1: the config holds a clean entry, but it resolves
         # to a path with a double quote, which a profile cannot hold.
@@ -1799,6 +1803,7 @@ class ValidateTest(unittest.TestCase):
                 self.assertNotEqual(self.problems(bad), [])
 
 
+@requires_unix("the Mac's sandbox")
 class HiddenTest(Project):
     def test_the_list_is_the_secrets_the_hide_list_and_the_main_repository(self):
         cfg = store.load_config(self.backlog)

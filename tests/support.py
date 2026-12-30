@@ -64,6 +64,21 @@ def requires_unix(reason: str):
     return unittest.skipIf(os.name == "nt", reason)
 
 
+# A test whose commands run in the sandbox on a Mac, and with nothing around them
+# on Windows, where there is none. SANDBOXED is what their record then says.
+requires_commands = unittest.skipUnless(
+    os.name == "nt" or sandbox_works(),
+    "sandbox-exec cannot be applied here (sandboxes do not nest)")
+SANDBOXED = "off" if os.name == "nt" else "on"
+
+
+def allow_builds() -> tuple:
+    """(setUpModule, tearDownModule) for a test file about a build: on Windows
+    the operator has to allow one first (factory_store.builds_here)."""
+    allowed = mock.patch("factory_store.builds_here", lambda cfg: True)
+    return allowed.start, allowed.stop
+
+
 # A test about a step that only runs where the factory may build: on Windows the
 # operator has to allow that first (factory_store.builds_here).
 builds_here = mock.patch("factory_store.builds_here", lambda cfg: True)

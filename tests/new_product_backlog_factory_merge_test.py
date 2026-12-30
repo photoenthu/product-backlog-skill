@@ -7,13 +7,6 @@ BACKLOG_FACTORY_GH_BINARY (support.fake_gh), and the remote is a local bare
 repository in a temporary folder (support.git_project). The remote's GitHub
 name is given by patching factory_git.remote_slug. The work and temporary
 roots and the machine folder are temporary folders in every test."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: the merge step")
-
 import copy
 import json
 import os
@@ -49,7 +42,10 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import fake_gh, fixture_git, git_project, plumbed_commit, temporary_work_dir  # noqa: E402
+from support import (allow_builds, fake_gh, fixture_git, folder_locked,  # noqa: E402
+                     git_project, planned_gh, plumbed_commit, temporary_work_dir)
+
+setUpModule, tearDownModule = allow_builds()
 
 NOW = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-guide"
@@ -1153,41 +1149,8 @@ class Gh(unittest.TestCase):
     lock_dir = None
 
     def fake(self, plan):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        base = Path(os.path.realpath(folder.name))
-        self.plan_path, self.log_path = base / "plan.json", base / "calls.jsonl"
-        self.plan_path.write_text(json.dumps(plan))
-        lock_dir = str(self.lock_dir or base)
-        script = f"""#!{sys.executable}
-import fcntl, json, os, sys
-PLAN, LOG, LOCKDIR = {str(self.plan_path)!r}, {str(self.log_path)!r}, {lock_dir!r}
-args = sys.argv[1:]
-data = sys.stdin.read() if "--body-file" in args else ""
-free = True
-fd = os.open(LOCKDIR, os.O_RDONLY)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    fcntl.flock(fd, fcntl.LOCK_UN)
-except BlockingIOError:
-    free = False
-os.close(fd)
-key = " ".join(args[:2])
-seen = 0
-if os.path.exists(LOG):
-    with open(LOG) as f:
-        seen = sum(1 for line in f if json.loads(line)["key"] == key)
-with open(LOG, "a") as f:
-    f.write(json.dumps({{"key": key, "args": args, "stdin": data, "lockFree": free}}) + "\\n")
-with open(PLAN) as f:
-    answer = json.load(f).get(key, {{}})
-if isinstance(answer, list):
-    answer = answer[min(seen, len(answer) - 1)]
-sys.stderr.write(answer.get("err", ""))
-sys.stdout.write(answer.get("out", ""))
-sys.exit(answer.get("code", 0))
-"""
-        fake_gh(self, script)
+        self.log_path = Path(planned_gh(self, plan, self.lock_dir or tempfile.gettempdir()))
+        self.plan_path = self.log_path.with_name("plan.json")
 
     def replan(self, plan):
         self.plan_path.write_text(json.dumps(plan))
@@ -3062,15 +3025,8 @@ class StepWatchTest(Project):
         real = fgit._run_group
 
         def checked(argv, *args, **kwargs):
-            import fcntl
-            fd = os.open(self.lock_dir, os.O_RDONLY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except BlockingIOError:
+            if folder_locked(self.lock_dir):
                 held.append(argv[:3])
-            finally:
-                os.close(fd)
             return real(argv, *args, **kwargs)
 
         cfg = config(merge_mode="on")

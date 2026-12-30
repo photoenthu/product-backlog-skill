@@ -6,13 +6,6 @@ build.
 No real model run is started: every tick passes a fake runner. The work and
 temporary roots are temporary folders in every test
 (support.temporary_work_dir), and so is the machine folder."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: the review")
-
 import copy
 import json
 import os
@@ -43,7 +36,10 @@ import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import fixture_git, git_project, plumbed_commit, temporary_work_dir  # noqa: E402
+from support import (allow_builds, fixture_git, git_project, plumbed_commit,  # noqa: E402
+                     temporary_work_dir)
+
+setUpModule, tearDownModule = allow_builds()
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-thing"

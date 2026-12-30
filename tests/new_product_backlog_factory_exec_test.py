@@ -5,15 +5,7 @@ run under. Every command here is a harmless shell line; none is claude.
 A test that applies a real profile carries requires_sandbox (sandboxes do not
 nest, and this suite is itself run inside one), and a test that starts `ps`
 carries requires_ps."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: a build's commands and their sandbox")
-
 import os
-import pwd
 import shutil
 import signal
 import socket
@@ -36,7 +28,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import factory_exec as fexec  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import group_gone, requires_ps, requires_sandbox  # noqa: E402
+from support import (group_gone, requires_ps, requires_sandbox, requires_unix)  # noqa: E402
 
 # A process that says it is running (a file it makes) and ends itself.
 SLEEPER = "import sys, time; open(sys.argv[2], 'w').close(); time.sleep(float(sys.argv[1]))"
@@ -76,6 +68,7 @@ class Folder(unittest.TestCase):
         self.addCleanup(machine.stop)
 
 
+@requires_unix("the Mac's sandbox")
 class ProfileTest(Folder):
     def test_one_write_folder_without_the_network(self):
         work = self.dir / "work"
@@ -265,6 +258,7 @@ class ProfileTest(Folder):
                     fexec.profile([self.dir], [self.dir / name])
 
 
+@requires_unix("the Mac's sandbox")
 class DenyWriteProfileTest(Folder):
     def test_denied_writes_follow_the_allow_with_every_folder_on_the_way(self):
         work = self.dir / "work"
@@ -312,6 +306,7 @@ class DenyWriteProfileTest(Folder):
         self.assertEqual(fexec.profile([work], []), fexec.profile([work], [], deny_write=()))
 
 
+@requires_unix("the Mac's sandbox")
 class HiddenTest(unittest.TestCase):
     def test_the_secrets_under_home_then_the_extras(self):
         home = "/h/me"
@@ -353,6 +348,7 @@ class HiddenTest(unittest.TestCase):
                 self.assertIn(repr(entry), str(caught.exception))
 
 
+@requires_unix("the Mac's sandbox")
 class SandboxProblemTest(unittest.TestCase):
     def test_a_check_that_passes(self):
         calls = []
@@ -394,6 +390,7 @@ class SandboxProblemTest(unittest.TestCase):
 
 
 class CommandEnvTest(Folder):
+    @requires_unix("four variables")
     def test_exactly_four_variables(self):
         env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"), home=made(self.dir / "h"))
         self.assertEqual(sorted(env), ["HOME", "LANG", "PATH", "TMPDIR"])
@@ -403,6 +400,7 @@ class CommandEnvTest(Folder):
             p for p in os.environ["PATH"].split(os.pathsep) if p and os.path.isabs(p)))
         self.assertFalse((self.dir / "home").exists())      # nothing made beside `work`
 
+    @requires_unix("a PATH of a Mac")
     def test_path_keeps_only_absolute_entries(self):
         with mock.patch.dict(os.environ, {"PATH": "::bin:./x:/usr/bin::/bin:"}):
             env = fexec.command_env(self.dir, tmp=made(self.dir / "tmp"),
@@ -539,6 +537,7 @@ class RunTest(Folder):
             self.run_line("sleep 60", on_start=start)
         self.assertTrue(group_gone(pids[-1]))
 
+    @requires_unix("a process group")
     def test_a_raise_during_the_grace_still_kills_the_group(self):
         # A group that ignores SIGTERM, and a wait that is interrupted (as a
         # SIGTERM to the tick would): the SIGKILL is still sent.
@@ -582,11 +581,13 @@ class RunTest(Folder):
         self.assertEqual(done["exit"], 0, done)
         self.assertEqual((self.dir / "log.txt").read_bytes(), b"z" * 2000000 + b"end\n")
 
+    @requires_unix("/dev/fd")
     def test_the_log_is_never_given_to_the_command(self):
         done = self.run_line("ls -l /dev/fd/1 /dev/fd/2 | grep -c log.txt; "
                              "[ -p /dev/stdout ] && echo a-pipe")
         self.assertEqual(done["tail"], "0\na-pipe\n", done)
 
+    @requires_unix("a process that leaves its group")
     def test_a_process_holding_the_pipe_does_not_hold_the_run(self):
         """m2: a child that has left the command's group (it made `ready` after
         its setsid, and the shell waits for that before it exits) keeps the
@@ -625,6 +626,7 @@ class RunTest(Folder):
         self.assertEqual(said.read_text(), "32")
         self.assertEqual((self.dir / "log.txt").read_text(), "started\n")
 
+    @requires_unix("a limit on descriptors")
     def test_a_descriptor_above_1024_is_read(self):
         """m1: select.select refuses a descriptor at or above FD_SETSIZE; the
         run uses a selector. The test raises its own soft limit, holds
@@ -657,15 +659,18 @@ class RunTest(Folder):
         self.assertTrue(done["tail"].startswith("sh: "), done["tail"])
         self.assertNotIn("--session-id", done["tail"])
 
+    @requires_unix("signals")
     def test_a_child_killed_by_a_signal_gives_128_plus_its_number(self):
         done = self.run_line("sh -c 'kill -9 $$'")
         self.assertEqual((done["exit"], done["timedOut"]), (137, False))
 
+    @requires_unix("signals")
     def test_a_command_killed_by_a_signal_has_no_exit_code(self):
         done = self.run_line("kill -9 $$")
         self.assertIsNone(done["exit"])
         self.assertFalse(done["timedOut"])
 
+    @requires_unix("/bin/sh")
     def test_a_single_simple_command_still_carries_the_mark(self):
         # sh execs a lone simple command in place of itself, which would take
         # the mark off the group leader's command line: the line keeps it.
@@ -783,6 +788,7 @@ class SandboxTest(Folder):
     @requires_sandbox
     def test_preferences_cannot_be_written_through_cfprefsd(self):
         domain = f"com.example.factory-exec-test.{uuid.uuid4().hex}"
+        import pwd
         plist = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Preferences" / (
             domain + ".plist")
 
@@ -1088,6 +1094,7 @@ class DenyWriteSandboxTest(Folder):
         self.assertEqual((done["exit"], done["tail"]), (0, "ok\n"))
 
 
+@requires_unix("the Mac's sandbox")
 class LaunchctlTest(Folder):
     def test_every_profile_refuses_launchctl(self):
         for network in (False, True):
@@ -1115,6 +1122,7 @@ class LaunchctlTest(Folder):
         self.assertEqual(done["exit"], 0, done)
 
 
+@requires_unix("the Mac's sandbox")
 class OpenListTest(unittest.TestCase):
     HOME = "/h/me"
 
@@ -1215,6 +1223,7 @@ def above(hidden):
             "hidden path can be)")
 
 
+@requires_unix("the Mac's sandbox")
 class ReadProblemTest(unittest.TestCase):
     HOME = "/h/me"
 
@@ -1314,6 +1323,7 @@ class ReadProblemTest(unittest.TestCase):
                 self.assertIsNone(fexec.read_problem(entry, self.HOME))
 
 
+@requires_unix("the Mac's sandbox")
 class HomeProfileTest(Folder):
     """A stand-in home made by the test, with the work root and the main
     repository (hidden, as verify and the build's set-up hide it) inside it."""
@@ -1465,6 +1475,7 @@ class HomeProfileTest(Folder):
         self.assertTrue((self.own_tmp / "t").exists())
 
 
+@requires_unix("the Mac's sandbox")
 class ClosedTest(Folder):
     """profile's `closed`: a stand-in shared folder made by the test, which
     holds another program's file and the temporary root."""
@@ -1555,6 +1566,7 @@ class ShimCacheTest(Folder):
         self.assertIn("Operation not permitted", done["tail"])
 
 
+@requires_unix("the Mac's sandbox")
 class CacheProfileTest(Folder):
     def test_the_cache_rule_follows_the_closed_rules(self):
         shared = made(self.dir / "shared")
@@ -1595,6 +1607,7 @@ class CacheProfileTest(Folder):
         self.assertFalse(fexec.short_root("/private/tmp"))
 
 
+@requires_unix("the Mac's sandbox")
 class ProgramOfTest(unittest.TestCase):
     def test_the_first_plain_word(self):
         for line, program in (("ruff check .", "ruff"), ("pytest -q && ruff", "pytest"),
@@ -1613,6 +1626,7 @@ class ProgramOfTest(unittest.TestCase):
                 self.assertIsNone(fexec.program_of(line))
 
 
+@requires_unix("the Mac's sandbox")
 class ClosedProgramsTest(Folder):
     """The preflight on a stand-in home made by the test (real files and
     links, nothing of the account's). It finds a program as the sandboxed
@@ -2189,6 +2203,7 @@ class FakeProcs:
         return (self.table or {}).get(pid, {}).get("sb", False)
 
 
+@requires_unix("a process found by its environment")
 class EndLeftBehindUnitTest(unittest.TestCase):
     """The rules, with no process signalled: os.kill is replaced. The roots
     are /t/w (a stand-in work root) and /u/w (a stand-in temporary root)."""
@@ -2362,6 +2377,7 @@ def alive(pid) -> bool:
     return known is not None and not known[3]
 
 
+@requires_unix("a process found by its environment")
 class EndLeftBehindTest(Folder):
     """Real processes, every one started by the test, each carrying a mark
     under the test's own temporary folder and ending itself after a short

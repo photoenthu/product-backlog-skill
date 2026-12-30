@@ -4,13 +4,6 @@ work root is a temporary folder (BACKLOG_FACTORY_WORK_DIR) in every test.
 
 A test that starts a sandboxed command carries requires_sandbox (sandboxes
 do not nest, and this suite is itself run inside one)."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: a build's work folders")
-
 import os
 import subprocess
 import sys
@@ -33,8 +26,11 @@ import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (group_gone, fixture_git, git_project, plumbed_commit, requires_ps,  # noqa: E402
-                     requires_sandbox, temporary_work_dir)
+from support import (allow_builds, fixture_git, git_project, group_gone,  # noqa: E402
+                     plumbed_commit, requires_ps, requires_sandbox, requires_unix,
+                     temporary_work_dir)
+
+setUpModule, tearDownModule = allow_builds()
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 
@@ -140,6 +136,7 @@ class PathsTest(Project):
         with self.assertRaises(ValueError):
             ws.paths(self.backlog, "../x")
 
+    @requires_unix("a folder named by the account's number")
     def test_npms_cache_is_in_the_folder_claude_code_makes_inside_the_attempts_own(self):
         # Measured on 2026-12-24: directly in cctmp a command cannot list the
         # cache, and the sandboxed TMPDIR is shared by every session.
@@ -209,6 +206,7 @@ class TmpFolderTest(Project):
         self.assertEqual(ws.sweep(self.backlog, {"items": []}), ["BL-001"])
         self.assertFalse(os.path.lexists(tmp.parent))
 
+    @requires_unix("a folder's mode")
     def test_a_root_that_is_not_private_is_refused(self):
         root = Path(os.environ[store.TMP_ENV])
         os.chmod(root, 0o755)
@@ -282,6 +280,7 @@ class TmpFolderTest(Project):
         self.assertTrue(made["tmp"].is_dir() and not made["tmp"].is_symlink())
         self.assertEqual(snapshot(), before)
 
+    @requires_unix("a file's flags")
     def test_a_flagged_file_at_an_old_temporary_name_stops_nothing(self):
         # Measured by Task 7's re-review: a command replaced its TMPDIR with
         # a file flagged uchg, and every later make failed.
@@ -305,6 +304,7 @@ class TmpFolderTest(Project):
         self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [])
         self.assertFalse(os.path.lexists(legacy))
 
+    @requires_unix("a folder held open by its descriptor")
     def test_a_folder_swapped_for_a_link_during_removal_is_never_followed(self):
         # A command's escaped descendant can swap a temporary folder for a
         # link between the check and the removal: nothing outside moves.
@@ -328,6 +328,7 @@ class TmpFolderTest(Project):
         self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [])
         self.assertEqual(snapshot(), before)
 
+    @requires_unix("a folder held open by its descriptor")
     def test_a_folder_inside_swapped_for_a_link_is_never_followed(self):
         outside, snapshot = self.outside()
         before = snapshot()
@@ -354,6 +355,7 @@ class TmpFolderTest(Project):
             ws._rmtree(top)
         self.assertEqual(snapshot(), before)
 
+    @requires_unix("a folder's mode")
     def test_a_bad_root_does_not_keep_the_work_folder(self):
         made = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         p = ws.paths(self.backlog, "BL-001")
@@ -390,6 +392,7 @@ class TmpFolderTest(Project):
         with self.assertRaises(RuntimeError):
             ws._owned_folder(folder)
 
+    @requires_unix("a folder's mode")
     def test_modes_are_0700_whatever_the_umask(self):
         for mask in (0, 0o277):
             with self.subTest(umask=oct(mask)):
@@ -411,6 +414,7 @@ class TmpFolderTest(Project):
                     self.assertEqual(os.stat(made).st_mode & 0o777, 0o700, made)
                 ws.remove(self.backlog, "BL-001")
 
+    @requires_unix("a folder named by the account's number")
     def test_the_production_path_is_at_most_40_characters(self):
         with mock.patch.dict(os.environ), \
                 mock.patch.object(store, "project_key", return_value="0123456789abcdef" * 4):
@@ -613,6 +617,7 @@ class NoteTest(Project):
         ws.note(self.backlog, "BL-001", "replay", None)
         self.assertIsNone(ws.read_meta(self.backlog, "BL-001")["replay"])
 
+    @requires_unix("a folder's owner")
     def test_a_note_makes_the_items_folder(self):
         self.assertFalse(ws.exists(self.backlog, "BL-002"))
         ws.note(self.backlog, "BL-002", "replay", {"result": "failed"})
@@ -1397,6 +1402,7 @@ class RenameFirstTest(Project):
         self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [second["tmp"].parent])
         self.assertTrue(second["repo"].is_dir() and second["tmp"].is_dir())
 
+    @requires_unix("a file's flags")
     def test_a_flagged_top_is_cleared_before_the_rename(self):
         ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         p = ws.paths(self.backlog, "BL-001")
@@ -1548,6 +1554,7 @@ class SetupTest(Project):
     def test_no_commands(self):
         self.assertIsNone(self.call(self.with_setup([])))
 
+    @requires_unix("the Mac's sandbox")
     def test_denied_writes_reach_the_profile_and_there_are_none_by_default(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])
         done = {"exit": 0, "seconds": 0, "tail": "", "cut": False, "timedOut": False}
@@ -1684,6 +1691,7 @@ class SetupTest(Project):
             ws.setup(self.backlog, "BL-001", cfg, self.where, self.log, "mark-1",
                      time.monotonic() + 60, folders=dict(self.folders, token="../x"))
 
+    @requires_unix("the Mac's sandbox")
     def test_the_profile_may_not_sit_where_a_command_can_write(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}])
         p = ws.paths(self.backlog, "BL-001")
@@ -1847,6 +1855,7 @@ class EarlierTest(Project):
 
 
 class HomeRulesTest(Project):
+    @requires_unix("the Mac's sandbox")
     def test_the_repository_and_the_roots_are_kept_out(self):
         home = os.path.dirname(self.root)        # a stand-in: the folder holding the repository
         path = os.pathsep.join([f"{home}/{os.path.basename(self.root)}/bin",
@@ -1866,6 +1875,7 @@ class HomeRulesTest(Project):
             got = ws.home_rules(self.backlog, cfg, {"PATH": f"{self.root}/x/bin"})
         self.assertEqual(got["home_open"], [f"{home}/tools/sdk"])
 
+    @requires_unix("the Mac's sandbox")
     def test_the_preflight_names_a_program_behind_a_link(self):
         # I-A, on a stand-in home: the folder holding the repository.
         home = Path(os.path.dirname(self.root))

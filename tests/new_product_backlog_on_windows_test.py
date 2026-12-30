@@ -36,15 +36,7 @@ WAIT = 60
 
 # Every test file that Windows leaves out, and until which release. A file is
 # added here on purpose or not at all.
-LEFT_OUT = {
-    "new_product_backlog_factory_build_test.py": "release 3",
-    "new_product_backlog_factory_exec_test.py": "release 3",
-    "new_product_backlog_factory_isolation_test.py": "release 3",
-    "new_product_backlog_factory_merge_test.py": "release 3",
-    "new_product_backlog_factory_review_test.py": "release 3",
-    "new_product_backlog_factory_verify_test.py": "release 3",
-    "new_product_backlog_factory_workspace_test.py": "release 3",
-}
+LEFT_OUT = {}
 
 
 class Project(unittest.TestCase):

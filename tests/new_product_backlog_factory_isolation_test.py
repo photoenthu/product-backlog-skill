@@ -38,13 +38,6 @@ A fake runner answers every run; no real run is ever started, gh is a fake
 GitHub name is given by patching factory_git.remote_slug, Telegram is a
 local fake, and the machine folder, the work and temporary roots and HOME
 are temporary."""
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 3: an item from groom to merge")
-
 import copy
 import functools
 import http.client
@@ -98,7 +91,10 @@ import gitsync  # noqa: E402
 import prioritize  # noqa: E402
 import server  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import fake_gh, gh_calls, planned_gh, requires_sandbox, temporary_work_dir  # noqa: E402
+from support import (SANDBOXED, allow_builds, fake_gh, gh_calls, home_env,  # noqa: E402
+                     planned_gh, requires_commands, temporary_work_dir)
+
+setUpModule, tearDownModule = allow_builds()
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")
@@ -306,11 +302,11 @@ class FullDayIsolationTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
         tmp = Path(self._dir.name).resolve()
-        self._env = {k: os.environ.get(k) for k in (machine.ENV, "HOME")}
+        self._env = {k: os.environ.get(k) for k in (machine.ENV, "HOME", "USERPROFILE")}
         os.environ[machine.ENV] = str(tmp / "machine")
         temporary_work_dir(self)     # every test that ticks: never the real work folders
         (tmp / "home").mkdir()
-        os.environ["HOME"] = str(tmp / "home")
+        os.environ.update(home_env(tmp / "home"))
         self.root = tmp / "repo"
         (self.root / "src").mkdir(parents=True)
         (self.root / "src" / "app.py").write_text("print('app')\n")
@@ -837,7 +833,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(fgit.current_branch(self.root), "main", what)
         return result
 
-    @requires_sandbox
+    @requires_commands
     def test_the_same_item_goes_on_through_build_verify_review_and_merge(self):
         now = self.walk_to_build()
         base = self.git("rev-parse", "origin/main").strip()
@@ -898,7 +894,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(self.stage_of("BL-002"), "review")
         checked = self.row("BL-002")["verify"]
         self.assertEqual((checked["passed"], checked["sandbox"], checked["head"]),
-                         (True, "on", record["head"]))
+                         (True, SANDBOXED, record["head"]))
 
         # Review: a pass; the item waits at merge with a local record.
         now += timedelta(minutes=10)
@@ -1032,7 +1028,7 @@ class FullDayIsolationTest(unittest.TestCase):
         ticks.now = DAY
         return ticks
 
-    @requires_sandbox
+    @requires_commands
     def test_a_hands_free_project_ships_an_item_and_asks_nothing(self):
         """The settings page's own button fills the project in. The item has a
         question that is hard to undo, its first build is not finished, and
@@ -1083,7 +1079,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertIn("Settled by the factory: 3.", text)
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + row["build"]["branch"]])
 
-    @requires_sandbox
+    @requires_commands
     def test_at_medium_the_second_change_waits_for_the_firsts_release_on_the_new_main(self):
         """Two changes are ready together. One is merged; the other is put on
         the new main without a run, waits while the first one's release goes
@@ -1147,7 +1143,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(self.runs, paid)
         self.assertNotIn("refs/heads/main", self.pushed_refs())
 
-    @requires_sandbox
+    @requires_commands
     def test_what_a_build_noticed_is_dropped_or_built_and_the_operator_merges_it(self):
         """What came of a shipped item goes round the factory itself: one the
         groom finds not worth doing is discarded with no card,
@@ -1236,7 +1232,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(item("Not worth it")["status"], "discarded")
         self.assertNotIn("factory", item("Not worth it"))
 
-    @requires_sandbox
+    @requires_commands
     def test_a_build_waits_for_the_operators_step_and_the_rest_is_listed_after_merging(self):
         """The groom finds one step before the build and one after merging. The
         item waits at build, no run starts, until the operator closes the first
@@ -1332,7 +1328,7 @@ class FullDayIsolationTest(unittest.TestCase):
             self.assertNotIn(word, github)
         self.assert_owned(day_start, "over the whole walk")
 
-    @requires_sandbox
+    @requires_commands
     def test_a_code_fence_in_the_runs_texts_costs_no_run_and_reaches_nobody(self):
         self.fenced = 0
         self.review_adds = {"ask": ASK, "findings": [
@@ -1371,7 +1367,7 @@ class FullDayIsolationTest(unittest.TestCase):
         for text in (self.path.read_text(), json.dumps(created), *said):
             self.assertNotIn("```", text)
 
-    @requires_sandbox
+    @requires_commands
     def test_a_full_item_goes_through_build_verify_review_and_merge(self):
         # The project has an instruction file, so a doc note has a file to name.
         # Committed by path: the other session's staged file stays staged.
@@ -1467,7 +1463,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
-    @requires_sandbox
+    @requires_commands
     def test_an_item_whose_build_edits_claude_md_goes_through_to_merge(self):
         # The project has an instruction file at the base. Committed by path:
         # the other session's staged file stays staged.
@@ -1625,7 +1621,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertEqual(self.pushed_refs(), ["refs/heads/" + branch])
         self.assertEqual(sorted(self.remote_refs()), ["refs/heads/" + branch, "refs/heads/main"])
 
-    @requires_sandbox
+    @requires_commands
     def test_an_item_with_a_new_screen_is_drawn_approved_built_and_compared(self):
         day_start = self.git("rev-parse", "HEAD").strip()
         base = self.git("rev-parse", "origin/main").strip()
@@ -1768,7 +1764,7 @@ class FullDayIsolationTest(unittest.TestCase):
         self.assertNotIn("wireframe", subjects)
         self.assert_owned(day_start, "over the whole walk")
 
-    @requires_sandbox
+    @requires_commands
     def test_an_item_with_a_question_and_a_new_screen_waits_for_both(self):
         """The fifth walk: the question is answered and the item is drawn. The
         operator has confirmed the item by answering, so only the drawing holds
@@ -1857,7 +1853,7 @@ class FullDayIsolationTest(unittest.TestCase):
                                                    "wireframe-approved")], [2, 1, 1])
         self.assert_owned(day_start, "over the whole walk")
 
-    @requires_sandbox
+    @requires_commands
     def test_a_mock_page_is_asked_for_made_and_guides_the_build(self):
         """The sixth walk: a drawing waits, the operator asks for a mock page.
         The first page cannot be used, twice, and the drawing comes back as it
