@@ -49,6 +49,20 @@ requires_sandbox = unittest.skipUnless(
     sandbox_works(), "sandbox-exec cannot be applied here (sandboxes do not nest)")
 
 
+# A test about what only a Mac or Linux has (a file's mode, launchd, a link that
+# needs a right on Windows): the reason is what the report shows.
+def requires_unix(reason: str):
+    return unittest.skipIf(os.name == "nt", reason)
+
+
+def not_on_windows(reason: str) -> None:
+    """Called at the top of a test file about something Windows does not have
+    yet: there, the whole file is reported as skipped with `reason`. The list
+    of these files is held by new_product_backlog_on_windows_test.py."""
+    if os.name == "nt":
+        raise unittest.SkipTest(reason)
+
+
 SHORT_TMP_MAX = 40
 
 
