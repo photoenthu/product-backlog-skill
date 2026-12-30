@@ -577,6 +577,8 @@ def shown(backlog_path) -> dict:
         for topic in group["topics"]:
             if topic["id"] == "telegram":
                 topic.update(_telegram_note(where))
+            elif topic["id"] in ("build", "merge") and not store.builds_here(cfg):
+                topic["note"] = store.NO_BUILDS_HERE
     return {
         "file": file, "problem": None, "config": cfg,
         "defaults": copy.deepcopy(store.DEFAULT_CONFIG),

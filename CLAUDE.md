@@ -115,7 +115,7 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
   a test ties the two.
   - `inspect` asks launchd nothing: `factory_install.job_on_disk` reads the job's file, by
     the same function as doctor's `launchd` line (`_plist_problem`). `factory_install` is
-    imported on a Mac only, because it does not import on Windows.
+    imported on a Mac and on Windows only.
   - **The login is checked before a job is installed, and a failure leaves no job.** So a second
     run starts over, and in the case `elsewhere` (on in the settings, no job here) nothing runs
     before it was checked. Never undo with `factory disable`: `enabled` is committed and reaches
@@ -144,12 +144,23 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
 
 The backlog, the editor and `/backlog-setup` run on native Windows (0.31.0; spec:
 `docs/superpowers/specs/2026-12-29-windows-backlog-and-editor-design.md`, whose "Settled while
-building" section overrides its earlier text). No WSL and no installs: the user's rule.
+building" section overrides its earlier text), and so does the factory without its build (0.32.0; spec:
+`docs/superpowers/specs/2026-12-30-windows-factory-front-half-design.md`). No WSL and no installs: the user's rule.
 
 - **`compat.py` is the one place that knows the difference** and imports no module of ours. Use its
   `replace`, `read_bytes`, `write_text`, `try_lock`, `TEXT` and `QUIET`; never `fcntl`, `pwd`,
   `os.replace`, `Path.write_text` or `text=True` in new code. `text=True` reads UTF-8 as cp1252 there.
 - **`os.kill(pid, 0)` interrupts a program on Windows** (0 is Ctrl-C). Never ask that way.
+- **A program is held by a job object there** (`win_process`, through `compat.start`, `end`, `release`), named
+  by the run's session, so `_is_the_run` and `_kill_run` ask by name and never by a pid. A tick that dies takes its
+  run with it. The launcher holds its tick likewise: Task Scheduler ends only the program it started.
+- **The job is a task** (`win_tasks`). Never read `schtasks`' words: they are in the PC's language. What was
+  installed is kept as a plist in `~/.claude/product-backlog-factory/jobs/`, so `job_on_disk` is one function. The
+  Windows launchers are texts of their own (`WINDOWS_LAUNCHER_SOURCE`): `LAUNCHER_SOURCE` stays pinned.
+- **The prompt goes in through standard input** there, and only `claude.exe` is started, never npm's `.cmd`.
+- **`store.builds_here(cfg)` is the one question about building there.** `stage_mode` answers `off` for
+  `NEED_BUILDS` where it says no. Ask `stage_mode`, never `cfg["stages"]["build"]["mode"]`.
+- **A test for the real Task Scheduler** runs only where `BACKLOG_TEST_REAL_TASKS` is set (GitHub's machines).
 - **Git warns about line endings before it says anything else**, so `gitsync` passes
   `-c core.safecrlf=false`. A new git call that shows git's words needs it too.
 - **A test file that cannot run there says so** with `support.not_on_windows("release N: ...")` and stands in

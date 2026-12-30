@@ -614,7 +614,7 @@ class ServerCommitTest(_Served):
         self.assertEqual(self.req("GET", "/api/git")[1]["pending"], 0)
 
 
-STATUS_KEYS = ["alerts", "blackout", "board", "budget", "buildsHere", "config", "counts", "daily", "days",
+STATUS_KEYS = ["alerts", "blackout", "board", "budget", "buildsNote", "config", "counts", "daily", "days",
                "decisions",
                "deploy",
                "drawings", "editorRegistered", "jobName", "main", "mergeError", "notNow", "note", "noticed", "now", "precedents", "prs", "recent", "review",

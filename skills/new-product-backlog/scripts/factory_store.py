@@ -381,6 +381,13 @@ def builds_here(cfg) -> bool:
     return not compat.WINDOWS
 
 
+def builds_note(cfg):
+    """The sentence for a project that builds, on a computer that may not;
+    else None."""
+    mode = cfg["stages"]["build"]["mode"]
+    return None if mode == "off" or builds_here(cfg) else NO_BUILDS_HERE
+
+
 def tmp_root() -> Path:
     """The root of the items' temporary folders: /private/tmp/pbf-<uid>, or
     what TMP_ENV names. Short on purpose: a unix socket's path is limited to

@@ -385,9 +385,8 @@ def _factory_lines(status: dict, path=None) -> list:
     else:
         head = "idle"
     lines = [f"factory: {head}"]
-    if not status.get("buildsHere", True) and cfg["stages"]["build"]["mode"] != "off":
-        import factory_store
-        lines.append("  " + factory_store.NO_BUILDS_HERE)
+    if status.get("buildsNote"):
+        lines.append("  " + status["buildsNote"])
     for text in (sentence("stopped"), sentence("stopped-everywhere")):
         if text and text != head:       # each stop the head does not name, the project's first
             lines.append(f"stop: {text}")
@@ -1555,7 +1554,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "in your own terminal. test: try a message, a button press and an edit "
                     "on Telegram and record what it does. status: the bot, the secret, the "
                     "reader job and this project's settings. install / uninstall: the "
-                    "reader's launchd job (one per computer). poll: the reader's loop, what "
+                    "reader's job (one per computer). poll: the reader's loop, what "
                     "the job runs.")
     fp.add_argument("path")
     fp.add_argument("op", choices=("setup", "test", "status", "install", "uninstall", "poll"))

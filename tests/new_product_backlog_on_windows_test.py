@@ -361,7 +361,7 @@ class FactoryShownTest(Project):
         status, _ = self.ask(address, "/api/factory/mock?id=BL-002")
         self.assertEqual(status, 404)
         board = self.ask(address, "/api/factory")[1]
-        self.assertEqual(board["buildsHere"], not WINDOWS)
+        self.assertEqual(board["buildsNote"], None)
         self.assertEqual(board["jobName"], "scheduled task" if WINDOWS else "launchd job")
         self.assertEqual({entry["id"] for entries in board["board"].values() for entry in entries},
                          {f"BL-{n:03d}" for n in range(1, 7)})

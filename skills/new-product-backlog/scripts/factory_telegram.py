@@ -1176,7 +1176,7 @@ def poll(stop=None, sleep=time.sleep, clock=store.now_utc) -> None:
                     print(_said(kind, seconds), file=sys.stderr, flush=True)
                     last = kind
             if (clock() - started).total_seconds() >= POLL_HOURS * 3600:
-                print(f"factory telegram: ending after {POLL_HOURS} hours; launchd starts the "
+                print(f"factory telegram: ending after {POLL_HOURS} hours; the job starts the "
                       f"reader again", file=sys.stderr, flush=True)
                 break
             if seconds is not None:

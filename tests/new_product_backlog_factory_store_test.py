@@ -657,6 +657,20 @@ class StageModeTest(unittest.TestCase):
         self.assertEqual(store.stage_mode(cfg, "merge"), "on")
         self.assertEqual(store.stage_mode(cfg, "verify"), "off")
 
+    def test_a_computer_that_may_not_build_has_the_build_and_the_merge_off(self):
+        cfg = copy.deepcopy(store.DEFAULT_CONFIG)
+        for name in ("build", "merge", "groom"):
+            cfg["stages"][name]["mode"] = "on"
+        self.assertEqual(store.builds_note(cfg), None if store.builds_here(cfg)
+                         else store.NO_BUILDS_HERE)
+        with mock.patch.object(store, "builds_here", return_value=False):
+            for name in ("build", "verify", "review", "merge"):
+                self.assertEqual(store.stage_mode(cfg, name), "off")
+            self.assertEqual(store.stage_mode(cfg, "groom"), "on")
+            self.assertEqual(store.builds_note(cfg), store.NO_BUILDS_HERE)
+            cfg["stages"]["build"]["mode"] = "off"
+            self.assertIsNone(store.builds_note(cfg))
+
 
 class ExecutionConfigTest(_Project):
     GIT = {"remote": "origin", "branch": "main", "sync": "merge"}

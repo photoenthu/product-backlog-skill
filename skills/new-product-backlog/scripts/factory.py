@@ -3126,8 +3126,8 @@ def _repeat_target(item: dict, data: dict):
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
-    `buildsHere` is false on a computer that may not build (Windows), and
-    `jobName` is what this computer calls the job that ticks.
+    `buildsNote` is the sentence for a project that builds on a computer that
+    may not (Windows), else None, and `jobName` is what this computer calls the job that ticks.
     A board entry at decide, questions, screen, wireframe or build carries
     `stale`: the reason its groom may be out of date (intake.stale), or None.
     The git this needs is at most one HEAD read for the whole board, under one
@@ -3265,7 +3265,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         shown_state["run"] = {k: v for k, v in state["run"].items() if k != "cwd"}
     out = {
         "now": store.iso(now),
-        "buildsHere": store.builds_here(cfg),
+        "buildsNote": store.builds_note(cfg),
         "jobName": "scheduled task" if compat.WINDOWS else "launchd job",
         "config": cfg,
         "budget": figures,

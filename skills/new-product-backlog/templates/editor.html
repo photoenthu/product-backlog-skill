@@ -5073,6 +5073,7 @@ function fxHealthPanel(fx) {
   });
   const editor = fxEditorText(fx.editorRegistered);
   if (editor) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-editor" }, editor));
+  if (fx.buildsNote) lines.push(h("div", { class: "fx-detail fx-tone-warn", id: "fx-builds" }, fx.buildsNote));
   const stop = (fx.stopped || fxHoldResumable(st.hold))
     ? h("button", { class: "btn small primary", type: "button", id: "fx-resume",
         onClick: function () {

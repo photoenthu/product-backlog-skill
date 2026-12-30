@@ -670,7 +670,7 @@ class StageTest(Project):
 class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
-        self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "buildsHere",
+        self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "buildsNote",
                                           "config", "counts",
                                           "daily", "days", "decisions", "deploy", "drawings", "jobName",
                                           "main", "mergeError",
