@@ -3,8 +3,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: a model's run")
+import support  # noqa: E402
 
 import json
 import os
@@ -29,7 +28,7 @@ import factory_runner as runner  # noqa: E402
 FAKE = """#!{python}
 import json, os, sys, time
 args = sys.argv[1:]
-prompt = args[args.index("-p") + 1]
+prompt = sys.stdin.read() if os.name == "nt" else args[args.index("-p") + 1]
 import subprocess
 def child(detached=False):
     return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (4 if detached else 30)],
@@ -223,9 +222,7 @@ class RunnerTest(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
         self.dir = Path(self._dir.name).resolve()
-        self.fake = self.dir / "claude"
-        self.fake.write_text(FAKE.replace("{python}", sys.executable))
-        self.fake.chmod(0o755)
+        self.fake = Path(support.program(self.dir / "claude", FAKE))
 
     def tearDown(self):
         self._dir.cleanup()

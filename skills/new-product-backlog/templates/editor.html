@@ -2282,23 +2282,16 @@ function factoryHealth(status, nowMs) {
   const machineText = !machine ? "" : ownStop
     ? " Every factory on this computer is stopped too (by " + (machine.by || "a stop file") + "). Resume ends both."
     : " " + only("stopped-everywhere") + " Resume ends it for all of them.";
-  // A computer that cannot run the factory (Windows): nothing here says how it
-  // is doing, so nothing is said of a launcher or a job.
-  if (status.runsHere === false) {
-    return { state: "off", label: "The factory does not run on Windows yet",
-      detail: ("What you see and change here is for the computer that runs it. " +
-        (cfg.enabled ? "It is switched on in this project's settings." : only("off")) +
-        (ownStop ? " " + only("stopped") : "") + machineText).trim() };
-  }
+  const job = status.jobName || "launchd job";
   if (!cfg.enabled) {
     return { state: "off", label: "Switched off", detail: only("off") + (stale
-      ? " The launcher is not running here either. Install the launchd job before you switch on."
+      ? " The launcher is not running here either. Install the " + job + " before you switch on."
       : " The launcher is ticking.") + machineText };
   }
   if (stale) {
     return { state: "stale", label: "The factory is not running", detail: (last
-      ? "The last tick was " + minutes(last) + " minutes ago. Check the launchd job."
-      : "The launcher has never run here. Install the launchd job.") + machineText };
+      ? "The last tick was " + minutes(last) + " minutes ago. Check the " + job + "."
+      : "The launcher has never run here. Install the " + job + ".") + machineText };
   }
   if (status.stopped) {
     return { state: "stopped", label: "Stopped",

@@ -347,11 +347,6 @@ def _deploy_lines(status: dict, sentence) -> list:
     return [f"deploy: {said}"] + ([f"  {deploy['url']}"] if deploy.get("url") else [])
 
 
-def factory_words_not_here() -> str:
-    import factory_store
-    return f"{factory_store.NOT_HERE} {factory_store.NOT_HERE_DETAIL}"
-
-
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
     jobs, the probe, the account's windows, this week's spend, Telegram,
@@ -390,8 +385,9 @@ def _factory_lines(status: dict, path=None) -> list:
     else:
         head = "idle"
     lines = [f"factory: {head}"]
-    if not status.get("runsHere", True):
-        lines.append("  " + factory_words_not_here())
+    if not status.get("buildsHere", True) and cfg["stages"]["build"]["mode"] != "off":
+        import factory_store
+        lines.append("  " + factory_store.NO_BUILDS_HERE)
     for text in (sentence("stopped"), sentence("stopped-everywhere")):
         if text and text != head:       # each stop the head does not name, the project's first
             lines.append(f"stop: {text}")
@@ -953,19 +949,12 @@ def _no_duplicate_keys(pairs) -> dict:
     return out
 
 
-# What starts a program for the factory or installs its job: refused on a
-# computer that cannot run it (factory_store.need_runs_here).
-NOT_ON_WINDOWS = ("tick", "launchd", "doctor", "telegram", "clear-door")
-
-
 def _factory(args, path: Path) -> int:
     """The `factory` command group. Raises BacklogError for main() to report."""
     import factory
     import factory_events
     import factory_store
     action = args.action
-    if action in NOT_ON_WINDOWS or (action == "pr" and args.open):
-        factory_store.need_runs_here()
 
     if action == "tick":
         # SIGTERM (launchd unloading the job, say) ends the run and records it
@@ -1028,8 +1017,6 @@ def _factory(args, path: Path) -> int:
         factory_store.save_config(path, cfg)
         factory_events.append(path, "config-changed", by="cli", enabled=cfg["enabled"])
         print("the factory is switched " + ("on" if cfg["enabled"] else "off"))
-        if not factory_store.runs_here():
-            print(factory_words_not_here())
         return 0
 
     if action == "config":
@@ -1327,7 +1314,8 @@ def _telegram(op: str, path: Path) -> int:
         import factory
         import factory_telegram
         try:                            # the tick's limits for launchd's log
-            factory._trim(factory_install.reader_log_path())
+            if not compat.WINDOWS:      # there the launcher did, before it opened the log
+                factory._trim(factory_install.reader_log_path())
         except OSError as e:
             print(f"factory telegram: the log could not be trimmed "
                   f"({e.strerror or type(e).__name__})", file=sys.stderr)

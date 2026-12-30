@@ -27,9 +27,10 @@ from pathlib import Path
 
 try:
     import termios
-except ImportError:           # Windows: set-up is refused there (factory_store.need_runs_here)
+except ImportError:           # Windows: _typed
     termios = None
 
+import compat
 import core
 import factory_store as store
 import factory_telegram as telegram
@@ -59,6 +60,41 @@ class NoAnswer(Exception):
     """The operator did not answer a question of set-up in time."""
 
 
+def _typed(shown: bool) -> str:
+    """One line from the keyboard on Windows, shown as it is typed or not at
+    all, waited for as the two functions below say. Its terminal tells of keys,
+    not of lines (msvcrt), and Ctrl-C arrives as a key too."""
+    import msvcrt
+    text, until = "", time.monotonic() + ASK_SECONDS
+    try:
+        while True:
+            if not msvcrt.kbhit():
+                if time.monotonic() >= until:
+                    raise NoAnswer(NO_ANSWER)
+                time.sleep(0.05)
+                continue
+            key = msvcrt.getwch()
+            if key in "\r\n":
+                return text
+            if key == "\x03":
+                raise KeyboardInterrupt
+            if key in "\x04\x1a" and not text:
+                raise EOFError
+            if key in "\x00\xe0":          # an arrow or a function key: two calls
+                msvcrt.getwch()
+            elif key == "\b":
+                if text and shown:
+                    sys.stdout.write("\b \b")
+                text = text[:-1]
+            elif key >= " ":
+                text += key
+                sys.stdout.write(key if shown else "")
+            sys.stdout.flush()
+    finally:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+
+
 def terminal_ask(prompt: str) -> str:
     """input() with a time limit: the prompt, then one line from standard
     input, waited for at most ASK_SECONDS (select on the descriptor, in the
@@ -67,6 +103,8 @@ def terminal_ask(prompt: str) -> str:
     NoAnswer on time-out and EOFError at the end of input."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
+    if compat.WINDOWS:
+        return _typed(shown=True)
     ready, _, _ = select.select([sys.stdin], [], [], ASK_SECONDS)
     if not ready:
         sys.stdout.write("\n")
@@ -86,6 +124,8 @@ def terminal_secret(prompt: str) -> str:
     time-out and EOFError at the end of input."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
+    if compat.WINDOWS:
+        return _typed(shown=False)
     try:
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
@@ -167,7 +207,9 @@ def setup(backlog_path, ask=None, secret_in=None, out=print, now=None,
     path = Path(backlog_path)
     if not (isatty or sys.stdin.isatty)():
         raise core.BacklogError("set-up reads the bot's token from the keyboard: run it in your "
-                                "own terminal, not through a pipe or another program")
+                                "own terminal, not through a pipe or another program"
+                                + (". On Windows that is PowerShell or Windows Terminal: Git "
+                                   "Bash's own window cannot be asked" if compat.WINDOWS else ""))
     if not path.is_file():
         raise core.BacklogError(f"no backlog at {path}")
     saved: list = []                    # what was written, for an interruption
@@ -765,9 +807,9 @@ def _secret_lines() -> list:
     except OSError as e:
         return [f"secret: {path} cannot be read ({e.strerror})"]
     mode = stat.S_IMODE(info.st_mode)
-    if mode != 0o600:
+    if mode != 0o600 and not compat.WINDOWS:
         return [f"secret: {path}, mode {mode:o} (it must be 600: run chmod 600 on it)"]
     problem = telegram.secret_problem()
     if problem is not None:
         return [f"secret: {problem}"]
-    return [f"secret: {path}, mode 600"]
+    return [f"secret: {path}" + ("" if compat.WINDOWS else ", mode 600")]

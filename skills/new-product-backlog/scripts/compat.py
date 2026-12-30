@@ -15,7 +15,8 @@ imports no other module of ours, so core.py can load it first.
                try again for RETRY_SECONDS.
   text         write_text never lets Windows turn "\\n" into "\\r\\n".
   programs     TEXT and QUIET are what every call of another program gets: its
-               answers read as UTF-8, and no window of its own.
+               answers read as UTF-8, and no window of its own. start and end
+               are for one that must be ended with all it started.
   account      account_home and uid: Windows has no password database.
   output       utf8_streams: Python writes a pipe in the computer's own
                encoding on Windows, and a name in Japanese then ends the command.
@@ -27,7 +28,9 @@ import errno
 import hashlib
 import os
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import time
 import zoneinfo
@@ -208,6 +211,30 @@ def open_plain(folder, *names) -> int:
     return fd
 
 
+def place_file(root, parts, data: bytes) -> None:
+    """Write a new file at `root`/`parts`, in place of whatever has that name,
+    making the folders on the way. No folder on the way may be a link. For
+    Windows, as open_plain: looked at step by step, written after."""
+    folder = Path(root)
+    for part in (None, *parts[:-1]):
+        folder = folder if part is None else folder / part
+        try:
+            linked = is_link(folder)
+        except FileNotFoundError:
+            os.mkdir(folder)
+            continue
+        if linked:
+            raise OSError(errno.ELOOP, "a link is not followed", str(folder))
+    target = folder / parts[-1]
+    try:
+        os.unlink(target)               # a link is removed, not followed
+    except FileNotFoundError:
+        pass
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
 def write_text(path, text: str) -> None:
     """`text` as UTF-8 with its line endings as they are. (Path.write_text
     writes "\\r\\n" on Windows, and its `newline` is not in Python 3.9.)"""
@@ -221,6 +248,41 @@ def write_text(path, text: str) -> None:
 # is none of it, and a program started by a job without a window would open one.
 QUIET = {"creationflags": 0x08000000} if WINDOWS else {}           # CREATE_NO_WINDOW
 TEXT = ({"encoding": "utf-8", "errors": "replace", **QUIET} if WINDOWS else {"text": True})
+
+
+KILL = getattr(signal, "SIGKILL", None)        # None on Windows, where `end` needs no signal
+
+
+def start(argv, name=None, **popen):
+    """Start a program that can be ended with everything it starts: the leader
+    of a process group on a Mac, in a job of its own on Windows (win_process;
+    `name` is what another process can find the job by). Give it to `release`
+    when it is over."""
+    if not WINDOWS:
+        return subprocess.Popen(argv, start_new_session=True, **popen)
+    import win_process
+    held = win_process.Held(argv, name, **popen)
+    held.proc.held = held
+    return held.proc
+
+
+def end(proc, sig=signal.SIGTERM) -> None:
+    """Send `sig` to the group of a program `start` started; on Windows,
+    where there is no signal a program could answer, end it at once."""
+    if hasattr(proc, "held"):
+        proc.held.end()
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def release(proc) -> None:
+    """Give up the job of a program that is over, on Windows; whatever it
+    left running there ends with it."""
+    if hasattr(proc, "held"):
+        proc.held.close()
 
 
 def git_bash():
@@ -251,6 +313,27 @@ def git_bash():
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def account_path() -> str:
+    """The PATH a program of this account gets when nothing has added to it:
+    on Windows what the settings hold, which is what Task Scheduler gives a
+    job; a terminal's own can be older or longer."""
+    if not WINDOWS:
+        return os.environ.get("PATH", "")
+    import winreg
+    parts = []
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE,
+                       r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, key) as opened:
+                value = winreg.QueryValueEx(opened, "Path")[0]
+        except OSError:
+            continue
+        if isinstance(value, str) and value:
+            parts.append(winreg.ExpandEnvironmentStrings(value).strip(";"))
+    return ";".join(parts) or os.environ.get("PATH", "")
 
 
 def uid() -> int:

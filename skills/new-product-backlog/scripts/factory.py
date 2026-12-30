@@ -75,6 +75,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import compat
 import core
 import factory_asks as asks
 import factory_decisions as decisions
@@ -1426,11 +1427,14 @@ def _write_input_copy(source: Path, target: Path, root):
     new file made in its place (O_EXCL). The target was resolved inside
     `root` (_input_copy_target), but a link made after that would otherwise
     be followed at the write."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | compat.O_DIRECTORY | compat.O_NOFOLLOW
     fds = []
     try:
         parts = Path(target).relative_to(Path(root)).parts
         data = Path(source).read_bytes()
+        if compat.WINDOWS:              # no folder can be opened there
+            compat.place_file(root, parts, data)
+            return None
         fds.append(os.open(os.fspath(root), flags))
         for part in parts[:-1]:
             try:
@@ -1442,7 +1446,7 @@ def _write_input_copy(source: Path, target: Path, root):
             os.unlink(parts[-1], dir_fd=fds[-1])
         except FileNotFoundError:
             pass
-        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o644,
                      dir_fd=fds[-1])
         with os.fdopen(fd, "wb") as out:
             out.write(data)
@@ -2631,8 +2635,9 @@ def _is_the_run(pid, session_id) -> bool:
         return False
     if not isinstance(session_id, str) or not session_id:
         return False
-    if not store.runs_here():
-        return False                    # no run can be going on here
+    if compat.WINDOWS:                  # the run's job is there while it is, by its name
+        import win_process
+        return win_process.alive(session_id)
     try:
         if os.getpgid(pid) != pid:
             return False
@@ -2652,6 +2657,9 @@ def _kill_run(run, now: datetime) -> bool:
     pid, session_id = run.get("pid"), run.get("sessionId")
     if not _is_the_run(pid, session_id):
         return False
+    if compat.WINDOWS:
+        import win_process
+        return win_process.end(session_id)
     try:
         os.killpg(pid, signal.SIGTERM)
     except OSError:
@@ -2758,7 +2766,8 @@ def _upkeep(path, cfg, state, now) -> None:
     except OSError as e:
         events.append(path, "upkeep-failed", now=now, error=str(e))
     try:
-        _trim(store.launchd_log_path(path))
+        if not compat.WINDOWS:          # there the launcher does, while nothing writes
+            _trim(store.launchd_log_path(path))
     except OSError as e:
         events.append(path, "upkeep-failed", now=now, error=str(e))
     if state.get("heldItems"):
@@ -3117,7 +3126,8 @@ def _repeat_target(item: dict, data: dict):
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
-    `runsHere` is false on a computer that cannot run the factory (Windows).
+    `buildsHere` is false on a computer that may not build (Windows), and
+    `jobName` is what this computer calls the job that ticks.
     A board entry at decide, questions, screen, wireframe or build carries
     `stale`: the reason its groom may be out of date (intake.stale), or None.
     The git this needs is at most one HEAD read for the whole board, under one
@@ -3255,7 +3265,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         shown_state["run"] = {k: v for k, v in state["run"].items() if k != "cwd"}
     out = {
         "now": store.iso(now),
-        "runsHere": store.runs_here(),
+        "buildsHere": store.builds_here(cfg),
+        "jobName": "scheduled task" if compat.WINDOWS else "launchd job",
         "config": cfg,
         "budget": figures,
         "state": shown_state,
@@ -3297,8 +3308,6 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                    "inFlightLimit": (cfg["stages"]["select"]["inFlight"]
                                      if intake.two_limits(cfg) else None)},
     }
-    if not out["runsHere"]:             # the push starts git and gh: not on this computer
-        out["prs"] = [dict(pull, canPush=False) for pull in out["prs"]]
     if shown_error is not None:
         out["precedentsError"] = shown_error
     for key in SHOWN_WITHOUT_PATHS:

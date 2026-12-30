@@ -39,7 +39,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 import threading
@@ -47,6 +46,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import compat
 import factory_store as store
 
 GH_ENV = "BACKLOG_FACTORY_GH_BINARY"
@@ -147,9 +147,23 @@ _SLUG = (
 )
 
 
+# The same on Windows: a drive letter or a server's name first, either slash.
+# The account's own home is named apart, because a folder of a person's name
+# can hold a space, at which a path otherwise ends.
+_WIN_SEGMENT = r"[^\s\\/'\"`<>(),;:|?*]+"
+_WIN_PATH = rf"(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\{_WIN_SEGMENT})(?:[\\/]+{_WIN_SEGMENT})+[\\/]*"
+
+
+def _win_paths():
+    home = re.escape(_own_home()).replace(r"\\", r"[\\/]+") if compat.WINDOWS else ""
+    return re.compile((rf"{home}(?![\w-])(?:[\\/]+{_WIN_SEGMENT})*[\\/]*|" if home else "")
+                      + _WIN_PATH, re.I)
+
+
 def _short(match) -> str:
-    parts = match.group(0).strip("/").split("/")
-    if len(parts) == 2 and parts[0] in _HOMES:
+    parts = [part for part in re.split(r"[\\/]+", match.group(0)) if part]
+    named = parts[1:] if parts[0].endswith(":") else parts
+    if len(named) == 2 and named[0] in _HOMES:
         return ELLIPSIS                       # a home folder alone: no account name
     return ELLIPSIS + "/" + parts[-1]
 
@@ -157,14 +171,14 @@ def _short(match) -> str:
 def cut_paths(text: str) -> str:
     """`text` with every real absolute path cut to an ellipsis and its last
     segment (a home folder alone to the ellipsis), and nothing else changed."""
-    return _PATH.sub(_short, text)
+    return _win_paths().sub(_short, _PATH.sub(_short, text))
 
 
 def _own_home() -> str:
     """This account's home folder without a slash at its end, or "" when it
     has none that could be told from the root of the disk."""
     try:
-        return str(Path.home()).rstrip("/")
+        return str(Path.home()).rstrip("/\\")
     except RuntimeError:
         return ""
 
@@ -187,7 +201,8 @@ def cut_local_paths(text: str, root=None) -> str:
         alone = re.fullmatch(homes, match.group(0).rstrip("/"))
         return ELLIPSIS if alone else _short(match)
 
-    return re.sub(rf"(?<![\w.~-])(?<!:/)(?:{folders})(?:/{_SEGMENT})*/?", short, text)
+    text = re.sub(rf"(?<![\w.~-])(?<!:/)(?:{folders})(?:/{_SEGMENT})*/?", short, text)
+    return _win_paths().sub(_short, text)     # a drive letter is never a product's address
 
 
 def clean(text, limit: int = TEXT_MAX) -> str:
@@ -270,7 +285,7 @@ def _kind(text: str) -> str:
 # the upload-pack of a local fetch, so a grafts file in the main repository
 # still widens what a fetch sends: factory_workspace refuses to copy from
 # such a repository.
-NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull}
+NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null"}
 
 
 # A path the launcher gives git is one git printed: a name from a tree, as
@@ -322,10 +337,7 @@ def _git_env(extra=None) -> dict:
 
 def _end_group(proc) -> None:
     """SIGKILL to `proc`'s whole process group, then reap the leader."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
+    compat.end(proc, compat.KILL)
     proc.wait()
 
 
@@ -335,11 +347,13 @@ def _run_group(argv, timeout, env, input=None, cwd=None,
     (subprocess.TimeoutExpired, re-raised) or any other exception the whole
     group is ended first. OSError when it cannot be started. With `binary`
     the input and the output are bytes."""
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None
-                            else subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=not binary,
-                            errors=None if binary else "replace", env=env,
-                            cwd=cwd, start_new_session=True)
+    # No newline is translated on its way in (Windows would write "\\r\\n"), so
+    # the text is made bytes and back here, as `text` would do on a Mac.
+    if isinstance(input, str):
+        input = input.encode("utf-8", "replace")
+    proc = compat.start(argv, stdin=subprocess.PIPE if input is not None
+                        else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, env=env, cwd=cwd)
     try:
         out, err = proc.communicate(input=input, timeout=timeout)
     except BaseException:
@@ -348,6 +362,11 @@ def _run_group(argv, timeout, env, input=None, cwd=None,
             if stream is not None:
                 stream.close()
         raise
+    finally:
+        compat.release(proc)
+    if not binary:
+        out, err = (text.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                    for text in (out, err))
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
@@ -613,19 +632,15 @@ def _stream(root, args, timeout, take):
     argv = ["git", "-C", str(root), *by_path(args)]
     with tempfile.TemporaryFile() as err:
         try:
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err,
-                                    stdin=subprocess.DEVNULL, env=_git_env(),
-                                    start_new_session=True)
+            proc = compat.start(argv, stdout=subprocess.PIPE, stderr=err,
+                                stdin=subprocess.DEVNULL, env=_git_env())
         except OSError as e:
             raise GitError("missing", f"git could not be started: {e}") from None
         fired = []
 
         def expire():
             fired.append(True)
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            compat.end(proc, compat.KILL)
 
         timer = threading.Timer(timeout, expire)
         timer.start()
@@ -635,12 +650,10 @@ def _stream(root, args, timeout, take):
         finally:
             timer.cancel()
             if proc.poll() is None or early:
-                try:                          # stopped early, or an exception
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                compat.end(proc, compat.KILL)     # stopped early, or an exception
             proc.stdout.close()
             proc.wait()
+            compat.release(proc)
         if fired and not early:
             raise GitError("timeout", f"git {_subcommand(args)} took longer than {timeout:g} "
                                       "seconds")
@@ -1356,7 +1369,9 @@ def gh(args, timeout=30, input=None) -> str:
             raise GhError("missing", "gh is not installed (not on the PATH)")
     env = _env({"GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"})
     try:
-        done = _run_group([binary, *args], timeout, env, input, cwd="/")
+        # In the root of a disk: gh must not run git in the operator's checkout.
+        done = _run_group([binary, *args], timeout, env, input,
+                          cwd=os.path.abspath(os.sep))
     except subprocess.TimeoutExpired:
         raise GhError("timeout", f"gh took longer than {timeout:g} seconds") from None
     except OSError as e:

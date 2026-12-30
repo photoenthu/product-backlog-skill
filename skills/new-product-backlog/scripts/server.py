@@ -977,7 +977,6 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 args = pr_args(self._read_body())       # before any lock
                 item_id, since, now = args["item_id"], args["since"], factory_store.now_utc()
                 if args["action"] == "open":
-                    factory_store.need_runs_here()
                     cfg = factory_store.load_config(path)
                     # The push and gh: the network, before writing().
                     facts = factory_merge.open_pr(path, item_id, cfg, since=since)
@@ -1083,7 +1082,6 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
         def _post_factory_clear_door(self):
             try:
                 item_id, since = _id_and_since(self._read_body(), ("id", "since"))
-                factory_store.need_runs_here()
                 cfg = factory_store.load_config(path)
                 # What the build changed, from git: before writing(), which runs
                 # none, and only after the cheap refusals (a stale since is 409).

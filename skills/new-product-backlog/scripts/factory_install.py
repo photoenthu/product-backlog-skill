@@ -1,6 +1,7 @@
 # skills/new-product-backlog/scripts/factory_install.py
-"""Install the factory's launchd job for one project, and check the project
-is ready for it. Pure stdlib; macOS only (launchd).
+"""Install the factory's job for one project, and check the project is ready
+for it. Pure stdlib. The job is launchd's on a Mac and Task Scheduler's on
+Windows (win_tasks); "launchd job" below means either.
 
 The job runs a small launcher file (`tick-v<LAUNCHER_VERSION>.py` in the
 machine folder) every `tickMinutes`; the launcher finds the right copy of `backlog.py` and runs
@@ -13,6 +14,11 @@ ended by the project's next tick.
 The Telegram reader has one job per computer (READER_LABEL), kept alive by
 launchd. Its launcher (`telegram-v<LAUNCHER_VERSION>.py`) carries the same
 choose_copy text as the tick's and runs `factory telegram <backlog> poll`.
+
+On Windows the same dict that is a Mac's plist is written to JOBS_DIR as our
+own record of what was installed, and Task Scheduler gets a task made of it.
+A task can set no environment, start nothing without a window and keep no log,
+so the launcher there (_windows_launcher) does these three things itself.
 """
 from __future__ import annotations
 
@@ -47,6 +53,8 @@ import prioritize
 LABEL_PREFIX = "com.product-backlog.factory."
 _SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                 "/usr/sbin", "/sbin")
+SCHEDULER = "Task Scheduler" if compat.WINDOWS else "launchctl"
+JOB_CHECK = "task" if compat.WINDOWS else "launchd"        # the name of doctor's line
 TICK_PROCESS_TYPE = "Standard"      # the tick job's; doctor reports a job with any other
 
 
@@ -158,6 +166,142 @@ if __name__ == "__main__":
 '''
 
 
+JOBS_DIR = (".claude", "product-backlog-factory", "jobs")      # under the home folder, on Windows
+READER_MINUTES = 1                 # how often Windows starts a reader that has ended
+JOB_KEEP = ("PATH", "LANG") + factory_runner.WINDOWS_KEEP      # the job's environment there
+
+
+def _windows_launcher(what: str, command: str, first: str) -> str:
+    """The launcher of a job on Windows. pythonw.exe runs it (no window), it
+    keeps the job's log, and it stays until the tick or the reader has ended,
+    so that Task Scheduler starts no second one meanwhile."""
+    return f'''\
+"""{what} on Windows. Run by Task Scheduler as:
+<this file> <backlog> <installed_from> <log>. Finds the right backlog.py (it
+moves when the plugin upgrades) and runs it. Written by `factory launchd ...
+install` and `factory telegram ... install`."""
+import subprocess
+''' + CHOOSE_COPY_SOURCE + f'''
+LOG_MAX = {factory.LAUNCHD_LOG_MAX}
+LOG_KEEP = {factory.LAUNCHD_LOG_KEEP}
+KEEP = {JOB_KEEP!r}
+NO_WINDOW = 0x08000000
+
+
+def trim_log(log):
+    """Keep the tail of the log, while nothing writes to it."""
+    try:
+        if os.path.getsize(log) > LOG_MAX:
+            with open(log, "rb") as handle:
+                handle.seek(-LOG_KEEP, 2)
+                tail = handle.read()
+            with open(log, "wb") as handle:
+                handle.write(tail)
+    except OSError:
+        pass
+
+
+def main():
+    backlog, installed_from, log = sys.argv[1:4]
+    trim_log(log)
+    env = dict((k, v) for k, v in os.environ.items() if k.upper() in KEEP)
+    python = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    python = python if os.path.exists(python) else sys.executable
+    with open(log, "ab", buffering=0) as out:
+        def say(text):
+            out.write((text + "\\n").encode("utf-8", "replace"))
+        chosen = choose_copy(installed_from, Path.home())
+        if chosen is None:
+            say("factory launcher: no copy of backlog.py was found; install the job again")
+            return 1
+{first}
+        try:
+            return subprocess.call([python, chosen, "factory", {command}], env=env,
+                                   stdin=subprocess.DEVNULL, stdout=out,
+                                   stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+        except OSError as e:
+            say("factory launcher: " + python + " could not be started: " + str(e))
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+WINDOWS_LAUNCHER_SOURCE = _windows_launcher("The factory's tick", '"tick", backlog', '''\
+        note = Path(__file__).resolve().parent / (
+            "chosen-" + hashlib.sha1(backlog.encode("utf-8")).hexdigest()[:8] + ".txt")
+        try:
+            if not note.exists() or note.read_text(encoding="utf-8") != chosen:
+                say("factory launcher: running " + chosen)
+                note.write_text(chosen, encoding="utf-8")
+        except OSError:
+            pass''')
+WINDOWS_READER_SOURCE = _windows_launcher("The Telegram reader", '"telegram", backlog, "poll"', '''\
+        say("factory telegram launcher: running " + chosen)''')
+
+
+def tick_launcher() -> str:
+    return WINDOWS_LAUNCHER_SOURCE if compat.WINDOWS else LAUNCHER_SOURCE
+
+
+def reader_launcher() -> str:
+    return WINDOWS_READER_SOURCE if compat.WINDOWS else READER_LAUNCHER_SOURCE
+
+
+def _jobs_dir(home=None) -> Path:
+    base = Path(home) if home is not None else Path.home()
+    return base.joinpath(*JOBS_DIR) if compat.WINDOWS else base / "Library" / "LaunchAgents"
+
+
+def _start_job(run, target, made) -> str | None:
+    """Hand the job `made` (written at `target`) to the computer, in place of
+    an earlier one of its label. None, or why it was refused."""
+    if compat.WINDOWS:
+        import win_tasks
+        minutes = made.get("StartInterval", READER_MINUTES * 60) // 60
+        why = win_tasks.load(run, made["Label"], win_tasks.xml(
+            made["ProgramArguments"], minutes, made["WorkingDirectory"],
+            "The backlog factory. Installed by backlog.py; remove it with the same command."))
+        if why is None and made.get("RunAtLoad"):
+            win_tasks.start(run, made["Label"])
+        return why
+    domain = f"gui/{compat.uid()}"
+    # Unload an earlier copy first; failing because none was loaded is fine.
+    run(["launchctl", "bootout", f"{domain}/{made['Label']}"], capture_output=True, text=True)
+    loaded = run(["launchctl", "bootstrap", domain, str(target)],
+                 capture_output=True, text=True)
+    if loaded.returncode:
+        return (loaded.stderr or loaded.stdout or "").strip() or f"exit {loaded.returncode}"
+    return None
+
+
+def _stop_job(run, name) -> None:
+    if compat.WINDOWS:
+        import win_tasks
+        win_tasks.unload(run, name)
+        return
+    run(["launchctl", "bootout", f"gui/{compat.uid()}/{name}"], capture_output=True, text=True)
+
+
+TASK_GONE = "installed, but Task Scheduler does not know it"
+TASK_OFF = "switched off in Task Scheduler: switch it on there"
+
+
+def _task_problem(seen) -> str | None:
+    """What is wrong with a task, from win_tasks.state's answer: None when
+    nothing is. A last result with its top bit set is Windows' own error: it
+    could not start the program."""
+    if seen is None:
+        return TASK_GONE
+    if not seen["enabled"]:
+        return TASK_OFF
+    if (seen["result"] or 0) & 0x80000000:
+        return f"Windows could not start it at its last time (0x{seen['result']:08X})"
+    return None
+
+
 def launcher_path() -> Path:
     return machine.machine_dir() / LAUNCHER_NAME
 
@@ -194,7 +338,7 @@ def _write_launcher(target=None, source=LAUNCHER_SOURCE) -> Path:
     prefix = "." + target.name.split("-")[0] + "-"
     fd, temp = tempfile.mkstemp(dir=str(target.parent), prefix=prefix, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(source)
         os.chmod(temp, 0o644)
         compat.replace(temp, target)
@@ -209,7 +353,11 @@ def _write_launcher(target=None, source=LAUNCHER_SOURCE) -> Path:
 
 def _python() -> str:
     """`python3` on PATH when it is the interpreter running now (that path
-    survives a minor-version upgrade), else the running interpreter."""
+    survives a minor-version upgrade), else the running interpreter. On
+    Windows the pythonw.exe beside it, which opens no window."""
+    if compat.WINDOWS:
+        quiet = Path(sys.executable).with_name("pythonw.exe")
+        return str(quiet) if quiet.exists() else sys.executable
     found = shutil.which("python3")
     if found and os.path.realpath(found) == os.path.realpath(sys.executable):
         return found
@@ -228,13 +376,17 @@ def label(backlog_path) -> str:
 
 
 def plist_path(backlog_path, home=None) -> Path:
-    base = Path(home) if home is not None else Path.home()
-    return base / "Library" / "LaunchAgents" / (label(backlog_path) + ".plist")
+    return _jobs_dir(home) / (label(backlog_path) + ".plist")
 
 
 def job_env(claude=None) -> dict:
-    """The job's environment: PATH and HOME only. No API key, no login token
+    """The job's environment: PATH and HOME only, and on Windows what a
+    program there cannot do without (JOB_KEEP). No API key, no login token
     and no project secret reaches a tick."""
+    if compat.WINDOWS:
+        env = {k: v for k, v in os.environ.items() if k.upper() in JOB_KEEP}
+        dirs = ([str(Path(claude).parent)] if claude else []) + [compat.account_path()]
+        return {**{k: v for k, v in env.items() if k.upper() != "PATH"}, "PATH": ";".join(dirs)}
     dirs = ([str(Path(claude).parent)] if claude else []) + list(_SYSTEM_PATH)
     return {"PATH": ":".join(dict.fromkeys(dirs)), "HOME": str(Path.home())}
 
@@ -247,10 +399,11 @@ def plist(backlog_path, tick_minutes: int = 10, script=None, python=None, claude
     return {
         "Label": label(path),
         "ProgramArguments": [python or _python(), str(launcher_path()),
-                             str(path), str(script)],
+                             str(path), str(script), *([log] if compat.WINDOWS else [])],
         "StartInterval": int(tick_minutes) * 60,
         "WorkingDirectory": str(path.parent),
-        "EnvironmentVariables": job_env(claude),
+        # A task can set none: the launcher keeps to JOB_KEEP itself.
+        "EnvironmentVariables": {} if compat.WINDOWS else job_env(claude),
         "StandardOutPath": log,
         "StandardErrorPath": log,
         # Standard, not Background: Background throttles a build and its tests.
@@ -308,18 +461,14 @@ def install(backlog_path, run=subprocess.run, home=None) -> Path:
     _no_real_launchctl(run, "install the tick job", home)
     path = Path(backlog_path).resolve()
     store.ensure_dir(path)                      # the job's log goes there
-    _write_launcher()
+    _write_launcher(source=tick_launcher())
     target = plist_path(path, home)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(plistlib.dumps(job(path)))
-    domain = f"gui/{compat.uid()}"
-    # Unload an earlier copy first; failing because none was loaded is fine.
-    run(["launchctl", "bootout", f"{domain}/{label(path)}"], capture_output=True, text=True)
-    loaded = run(["launchctl", "bootstrap", domain, str(target)],
-                 capture_output=True, text=True)
-    if loaded.returncode:
-        why = (loaded.stderr or loaded.stdout or "").strip() or f"exit {loaded.returncode}"
-        raise core.BacklogError(f"launchctl could not load the job: {why}")
+    made = job(path)
+    target.write_bytes(plistlib.dumps(made))
+    why = _start_job(run, target, made)
+    if why is not None:
+        raise core.BacklogError(f"{SCHEDULER} could not load the job: {why}")
     return target
 
 
@@ -327,8 +476,7 @@ def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
     """Unload the job and remove its plist. True if there was one."""
     _no_real_launchctl(run, "remove the tick job", home)
     path = Path(backlog_path).resolve()
-    run(["launchctl", "bootout", f"gui/{compat.uid()}/{label(path)}"],
-        capture_output=True, text=True)
+    _stop_job(run, label(path))
     try:
         plist_path(path, home).unlink()
         return True
@@ -339,8 +487,7 @@ def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
 # ------------------------------------------------- the Telegram reader's job ----
 
 def reader_plist_path(home=None) -> Path:
-    base = Path(home) if home is not None else Path.home()
-    return base / "Library" / "LaunchAgents" / (READER_LABEL + ".plist")
+    return _jobs_dir(home) / (READER_LABEL + ".plist")
 
 
 def reader_log_path() -> Path:
@@ -349,7 +496,9 @@ def reader_log_path() -> Path:
 
 def reader_plist(backlog_path, script=None, python=None) -> dict:
     """The reader's launchd job as a dict: one per computer, kept alive,
-    started again no sooner than READER_THROTTLE_SECONDS after it ends.
+    started again no sooner than READER_THROTTLE_SECONDS after it ends (on
+    Windows within READER_MINUTES: the task is asked for that often and
+    starts nothing while the reader runs).
     `backlog_path` is only the path its command line carries (the reader
     serves every registered project); it need not exist."""
     script = script or str(Path(__file__).resolve().parent / "backlog.py")
@@ -357,14 +506,16 @@ def reader_plist(backlog_path, script=None, python=None) -> dict:
     return {
         "Label": READER_LABEL,
         "ProgramArguments": [python or _python(), str(reader_launcher_path()),
-                             str(Path(backlog_path).resolve()), str(script)],
+                             str(Path(backlog_path).resolve()), str(script),
+                             *([log] if compat.WINDOWS else [])],
+        **({"WorkingDirectory": str(machine.machine_dir())} if compat.WINDOWS else {}),
         "KeepAlive": True,
         "ThrottleInterval": READER_THROTTLE_SECONDS,
         "RunAtLoad": True,
         "ProcessType": "Background",
         "StandardOutPath": log,
         "StandardErrorPath": log,
-        "EnvironmentVariables": job_env(),
+        "EnvironmentVariables": {} if compat.WINDOWS else job_env(),
     }
 
 
@@ -377,18 +528,14 @@ def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
         raise core.BacklogError(f"no Telegram bot is set up: run `factory telegram "
                                 f"{backlog_path} setup` first")
     _no_real_launchctl(run, "install the reader job", home)   # before any file or launchctl
-    _write_launcher(reader_launcher_path(), READER_LAUNCHER_SOURCE)
+    _write_launcher(reader_launcher_path(), reader_launcher())
     target = reader_plist_path(home)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(plistlib.dumps(reader_plist(backlog_path)))
-    domain = f"gui/{compat.uid()}"
-    # Unload an earlier copy first; failing because none was loaded is fine.
-    run(["launchctl", "bootout", f"{domain}/{READER_LABEL}"], capture_output=True, text=True)
-    loaded = run(["launchctl", "bootstrap", domain, str(target)],
-                 capture_output=True, text=True)
-    if loaded.returncode:
-        why = (loaded.stderr or loaded.stdout or "").strip() or f"exit {loaded.returncode}"
-        raise core.BacklogError(f"launchctl could not load the reader job: {why}")
+    made = reader_plist(backlog_path)
+    target.write_bytes(plistlib.dumps(made))
+    why = _start_job(run, target, made)
+    if why is not None:
+        raise core.BacklogError(f"{SCHEDULER} could not load the reader job: {why}")
     return target
 
 
@@ -397,8 +544,7 @@ def uninstall_reader(run=subprocess.run, home=None) -> bool:
     The launcher file and the secret stay. The reader's standing read error
     is forgotten: with no job, nothing would ever clear it."""
     _no_real_launchctl(run, "remove the reader job", home)
-    run(["launchctl", "bootout", f"gui/{compat.uid()}/{READER_LABEL}"],
-        capture_output=True, text=True)
+    _stop_job(run, READER_LABEL)
     if telegram.load_reader_state().get("readerError") is not None:
         try:
             telegram.update_reader_state(lambda state: state.update(readerError=None))
@@ -490,12 +636,22 @@ def reader_check(run=subprocess.run, home=None) -> tuple:
         text = Path(args[1]).read_text(encoding="utf-8")
     except OSError:
         text = None
-    if text != READER_LAUNCHER_SOURCE:
+    if text != reader_launcher():
         return "problem", "installed, but its launcher file is missing or out of date"
     if choose_copy(args[3], Path(home) if home is not None else Path.home()) is None:
         return "problem", "installed, but no copy of backlog.py can be found"
     if not (os.path.isfile(args[0]) and os.access(args[0], os.X_OK)):
         return "problem", f"installed, but its Python ({args[0]}) no longer exists or cannot be run"
+    if compat.WINDOWS:
+        import win_tasks
+        seen = win_tasks.state(run, READER_LABEL)
+        problem = _task_problem(seen)
+        if problem is not None:
+            return "problem", problem
+        if seen["result"]:              # it ends with 0, and is started again within a minute
+            return "problem", (f"keeps ending (last exit code {seen['result']}); "
+                               f"see {reader_log_path()}")
+        return "ok", READER_LOADED
     try:
         shown = run(["launchctl", "print", f"gui/{compat.uid()}/{READER_LABEL}"],
                     capture_output=True, text=True, timeout=10)
@@ -671,9 +827,17 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
     home = Path(home) if home is not None else Path.home()
     problem, installed = _plist_problem(target, cfg, home)
     if problem:
-        add("launchd", False, problem)
+        add(JOB_CHECK, False, problem)
         return
     label_ = installed.get("Label") or label(path)
+    if compat.WINDOWS:
+        import win_tasks
+        problem = _task_problem(win_tasks.state(run, label_))
+        copy = choose_copy(installed["ProgramArguments"][3], home)
+        again = "" if problem == TASK_OFF else "; install it again"
+        add(JOB_CHECK, problem is None, f"loaded; runs {copy}" if problem is None
+            else problem + again)
+        return
     try:
         shown = run(["launchctl", "print", f"gui/{compat.uid()}/{label_}"],
                     capture_output=True, text=True, timeout=10)
@@ -818,7 +982,7 @@ def _stage_checks(add, path, cfg, binary) -> None:
         job_path = job_env(binary)["PATH"]
         if shutil.which("git", path=job_path) is None:
             add("git", False,
-                f"git is not on the launchd job's PATH ({job_path}); the stages read the "
+                f"git is not on the {'scheduled' if compat.WINDOWS else 'launchd'} job's PATH ({job_path}); the stages read the "
                 "history with it and the launcher commits with it")
 
 
@@ -884,15 +1048,15 @@ def _listed(names) -> str:
 def _short_path(value: str) -> str:
     """A PATH for a doctor line: each entry in the home folder (as $HOME and
     as the password database name it) written ~/..."""
-    homes = {str(Path.home()).rstrip("/")}
+    homes = {str(Path.home()).rstrip(os.sep)}
     try:
-        homes.add(compat.account_home().rstrip("/"))
+        homes.add(compat.account_home().rstrip(os.sep))
     except KeyError:
         pass
     out = []
     for entry in value.split(os.pathsep):
         for home in homes:
-            if home and (entry == home or entry.startswith(home + "/")):
+            if home and (entry == home or entry.startswith(home + os.sep)):
                 entry = "~" + entry[len(home):]
                 break
         out.append(entry)
@@ -1580,10 +1744,10 @@ def doctor(backlog_path, probe: bool = False, runner=None, home=None,
 
     target = plist_path(path, home)
     if not target.exists():
-        add("launchd", False,
+        add(JOB_CHECK, False,
             f"no job is installed; run: backlog.py factory launchd {path} install")
     else:
-        _guarded(add, "launchd", _check_job, run, path, cfg, target, home_dir)
+        _guarded(add, JOB_CHECK, _check_job, run, path, cfg, target, home_dir)
 
     if probe:
         spec = factory.probe_spec(path, cfg)

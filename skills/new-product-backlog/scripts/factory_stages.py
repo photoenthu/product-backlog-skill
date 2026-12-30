@@ -25,6 +25,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import compat
 import core
 import factory_asks as asks
 import factory_steps
@@ -653,8 +654,8 @@ def _git_run(root, *args, timeout=GIT_TIMEOUT) -> tuple:
     """(exit code, stdout, stderr), or (None, why, why) when git could not be
     run or took longer than `timeout` seconds. An argument list, never a shell."""
     try:
-        done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
-                              errors="replace", timeout=timeout)
+        done = subprocess.run(["git", *args], cwd=root, capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, **compat.QUIET)
     except subprocess.TimeoutExpired:
         why = f"git took longer than {timeout:g} seconds"
         return None, why, why

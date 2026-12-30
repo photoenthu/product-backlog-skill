@@ -113,13 +113,25 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 
+import compat
 import factory_store as store
 
 ENV_KEEP = ("HOME", "PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
             "TMPDIR", "TERM", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
+# What a program on Windows cannot do without, and where Claude Code finds its
+# login and Git's Bash there. No name here holds a secret.
+WINDOWS_KEEP = ("USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "USERDOMAIN", "COMPUTERNAME",
+                "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE",
+                "COMSPEC", "PATHEXT", "PSMODULEPATH", "PROGRAMDATA", "ALLUSERSPROFILE", "PUBLIC",
+                "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+                "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "OS", "NUMBER_OF_PROCESSORS",
+                "PROCESSOR_ARCHITECTURE", "CLAUDE_CODE_GIT_BASH_PATH")
+if compat.WINDOWS:
+    ENV_KEEP += WINDOWS_KEEP
 # Names a build run in its process's environment, which its Bash commands
 # inherit: the engine ends this user's processes that started with it once
 # the run is over (factory._end_run_left_behind, factory_exec.end_left_behind).
@@ -371,9 +383,30 @@ def subagent_stats(result):
             "max_depth": count(raw.get("max_depth")), "by_type": by_type}
 
 
+def _windows_binary():
+    """claude.exe, or None. Never a claude.cmd (what npm puts on the PATH):
+    Windows runs one through its command prompt, which reads characters of an
+    argument as commands. The program npm's file starts is looked for instead."""
+    found = shutil.which("claude.exe")
+    if found:
+        return found
+    places = [Path.home() / ".local" / "bin" / "claude.exe"]
+    if os.environ.get("LOCALAPPDATA"):
+        places.append(Path(os.environ["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links"
+                      / "claude.exe")
+    shims = [shutil.which("claude.cmd")]
+    if os.environ.get("APPDATA"):
+        shims.append(str(Path(os.environ["APPDATA"]) / "npm" / "claude.cmd"))
+    places += [Path(shim).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin"
+               / "claude.exe" for shim in shims if shim]
+    return next((str(place) for place in places if place.is_file()), None)
+
+
 def find_binary():
     """The claude executable, or None. launchd's PATH is short, so the usual
     install locations are checked too."""
+    if compat.WINDOWS:
+        return _windows_binary()
     found = shutil.which("claude")
     if found:
         return found
@@ -390,8 +423,11 @@ def new_session_id() -> str:
 
 
 def build_argv(spec: dict) -> list:
+    """The command line. On Windows it holds at most 32,767 characters, which a
+    prompt and a schema can pass, so there the prompt is the run's standard
+    input (`run`)."""
     argv = [spec.get("binary") or find_binary() or "claude",
-            "-p", spec["prompt"],
+            "-p", *([] if compat.WINDOWS else [spec["prompt"]]),
             "--output-format", "stream-json", "--verbose",
             "--model", spec["model"],
             "--max-turns", str(spec["maxTurns"]),
@@ -452,10 +488,9 @@ class StreamReader:
         Complete lines only; a partial last line waits for the next call.
         True when the end of the file was reached."""
         budget = FEED_BUDGET_BYTES if budget is None else budget
-        fd = f.fileno()
         read = 0
         while read < budget:
-            chunk = os.pread(fd, min(READ_CHUNK, budget - read), self._offset)
+            chunk = _read_at(f, min(READ_CHUNK, budget - read), self._offset)
             if not chunk:
                 return True
             self._offset += len(chunk)
@@ -663,7 +698,48 @@ def _plain_decimal(value) -> str:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
+def _read_at(f, size: int, offset: int) -> bytes:
+    """`size` bytes of `f` from `offset`, leaving a writer's place alone: on
+    Windows `f` is a handle of the reader's own (_outputs)."""
+    if hasattr(os, "pread"):
+        return os.pread(f.fileno(), size, offset)
+    f.seek(offset)
+    return f.read(size)
+
+
+@contextmanager
+def _outputs(prompt: str):
+    """(stdin, stdout, stderr) for the run and (stdout, stderr) to read them
+    by. Files, not pipes: the run is over when the process is, whatever a
+    descendant that kept an inherited descriptor does afterwards. On a Mac the
+    reader reads the same file by its own offset (pread). Windows has no such
+    call, and a file handed to a program shares its place with it, so there
+    each file is opened twice, and the prompt is the input (build_argv)."""
+    if not compat.WINDOWS:
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            yield (subprocess.DEVNULL, out_f, err_f), (out_f, err_f)
+        return
+    folder = Path(tempfile.mkdtemp(prefix="factory-run-"))
+    opened = []
+
+    def handle(name, mode):
+        opened.append(open(folder / name, mode, buffering=0))
+        return opened[-1]
+
+    try:
+        (folder / "in").write_bytes(prompt.encode("utf-8"))
+        written = handle("in", "rb"), handle("out", "wb"), handle("err", "wb")
+        yield written, (handle("out", "rb"), handle("err", "rb"))
+    finally:
+        for f in opened:
+            f.close()
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def _killpg(proc, sig):
+    if hasattr(proc, "held"):
+        compat.end(proc)
+        return
     try:
         os.killpg(proc.pid, sig)
     except (ProcessLookupError, PermissionError):
@@ -671,7 +747,11 @@ def _killpg(proc, sig):
 
 
 def _kill(proc):
-    """End the run's whole process group and reap the leader."""
+    """End the run's whole process group and reap the leader. On Windows
+    there is no signal a program could answer: its job ends at once."""
+    if hasattr(proc, "held"):
+        compat.end(proc)
+        return
     _killpg(proc, signal.SIGTERM)
     try:
         proc.wait(timeout=KILL_GRACE)
@@ -751,19 +831,14 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
     env = scrubbed_env(spec.get("env"))
     env.update(spec.get("extraEnv") or {})
     too_big = "the run's output passed 200 MB"
-    # Files, not pipes: the run is over when the process is, whatever a
-    # descendant that kept an inherited descriptor does afterwards. The reader
-    # reads the same file by its own offset (pread), so the child's is untouched.
-    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+    with _outputs(spec["prompt"]) as (files, (out_f, err_f)):
         proc = None
         # Popen is inside the try that ends the run: a SIGTERM (Terminated)
         # raised on the line after it would otherwise leave the run going.
         try:
             try:
-                proc = subprocess.Popen(
-                    argv, cwd=str(spec["cwd"]), env=env,
-                    stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f,
-                    start_new_session=True)   # its own group, so it can be ended whole
+                proc = compat.start(argv, spec["sessionId"], cwd=str(spec["cwd"]), env=env,
+                                    stdin=files[0], stdout=files[1], stderr=files[2])
             except OSError as e:
                 return done(None, False, None, f"could not start claude: {e}", "",
                             start_error=_start_error(argv, env))
@@ -816,6 +891,8 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
             if proc is not None:
                 _kill(proc)
             raise
+        finally:
+            compat.release(proc)
 
     if not at_end:
         return done(proc.returncode, False, reader.result, too_big, err,

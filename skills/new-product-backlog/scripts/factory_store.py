@@ -98,6 +98,7 @@ INSTRUCTION_LINES_MAX = 200
 INPUT_COPY = (".factory", "input.json")
 # The stages with no mode of their own, and the stage whose mode they follow.
 FOLLOWS = {"screen": "questions", "verify": "build", "review": "build"}
+NEED_BUILDS = ("build", "verify", "review", "merge")        # off where builds_here says no
 _REMOTE = re.compile(r"[A-Za-z0-9._-]{1,60}")      # fullmatch, as every pattern below
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 _COMMAND_NAME = re.compile(r"[a-z0-9-]{1,40}")
@@ -370,22 +371,14 @@ def work_escaped() -> bool:
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(WORK_ENV)
 
 
-# What a Windows PC says for everything only a computer that runs the factory
-# can do (runs_here): releases 2 and 3 of the Windows design bring it there.
-NOT_HERE = "The factory does not run on Windows yet."
-NOT_HERE_DETAIL = "What you see and change here is for the computer that runs it."
+NO_BUILDS_HERE = ("The factory does not build on Windows yet: building, reviewing and merging stay "
+                  "off on this computer.")
 
 
-def runs_here() -> bool:
-    """Whether the factory can run on this computer."""
+def builds_here(cfg) -> bool:
+    """Whether the factory may build on this computer. A build runs what a
+    model wrote, and Windows has no sandbox to hold it."""
     return not compat.WINDOWS
-
-
-def need_runs_here() -> None:
-    """Raise the sentence for an action that starts a program for the factory
-    or installs its job, on a computer that cannot run it."""
-    if not runs_here():
-        raise core.BacklogError(f"{NOT_HERE} {NOT_HERE_DETAIL}")
 
 
 def tmp_root() -> Path:
@@ -749,7 +742,10 @@ def _validate_notify(notify) -> list[str]:
 def stage_mode(cfg: dict, name: str) -> str:
     """The mode of stage or job `name`: its own; for screen, the mode of
     questions; for verify and review, the mode of build (FOLLOWS); "on" for a
-    name the config has no entry for."""
+    name the config has no entry for. On a computer that may not build
+    (builds_here), "off" for the build, what follows it and the merge."""
+    if name in NEED_BUILDS and not builds_here(cfg):
+        return "off"
     stages = cfg.get("stages") if isinstance(cfg, dict) else None
     stages = stages if isinstance(stages, dict) else {}
     entry = stages.get(FOLLOWS.get(name, name))

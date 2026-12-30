@@ -170,7 +170,8 @@ def save_secret(secret: dict) -> None:
     fd = os.open(str(tmp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         try:
-            os.fchmod(fd, 0o600)          # the umask may have taken bits away
+            if hasattr(os, "fchmod"):     # the umask may have taken bits away
+                os.fchmod(fd, 0o600)      # (Windows has none: the folder is the account's own)
             view = memoryview(data)
             while view:
                 view = view[os.write(fd, view):]
@@ -201,7 +202,7 @@ def secret_problem():
     if not stat.S_ISREG(info.st_mode):
         return f"the Telegram secret at {path} is not a file"
     mode = stat.S_IMODE(info.st_mode)
-    if mode != 0o600:
+    if mode != 0o600 and not compat.WINDOWS:
         return (f"the Telegram secret at {path} has mode {mode:o}, not 600: "
                 f"run chmod 600 on it")
     if load_secret() is None:
@@ -368,11 +369,10 @@ def reader_lock():
     fd = os.open(str(directory / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
     held = True
     try:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                held = False            # any other error propagates, after the close below
+        try:
+            compat.try_lock(fd)
+        except BlockingIOError:
+            held = False                # any other error propagates, after the close below
         yield held
     finally:
         os.close(fd)                    # closing is what frees the lock

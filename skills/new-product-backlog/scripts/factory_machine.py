@@ -44,12 +44,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import compat
 import factory_store as store
-
-try:
-    import fcntl
-except ImportError:              # no flock on this platform: every turn is granted
-    fcntl = None
 
 # The folder is defined in factory_store, which the stop check needs; these
 # are the very same objects, so a test that sets or reads either sees both.
@@ -101,7 +97,7 @@ def _locked(directory: Path, name: str = "queue.lock"):
     try:
         for attempt in range(QUEUE_LOCK_TRIES):
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                compat.try_lock(fd)
                 break
             except BlockingIOError:
                 if attempt == QUEUE_LOCK_TRIES - 1:
@@ -196,7 +192,7 @@ def _lock_held(directory: Path, number) -> bool:
     """True when someone holds slot-N.lock. Only "would block" means held."""
     fd = os.open(str(directory / f"slot-{number}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.try_lock(fd)
     except BlockingIOError:
         return True
     finally:
@@ -240,7 +236,7 @@ def _try_slot(directory: Path, limit: int, taken):
             continue
         fd = os.open(str(directory / f"slot-{number}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            compat.try_lock(fd)
         except BlockingIOError:
             os.close(fd)
             continue
@@ -261,9 +257,6 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int, alive=None):
     alive: the model runs in its own session, so a tick killed mid-run frees
     the lock while the run carries on. `alive(pid, session_id)` says whether
     that run is still there; with None no note is ever taken for an orphan."""
-    if fcntl is None:
-        yield {"held": True, "detail": None}
-        return
     directory = machine_dir()
     key = str(Path(backlog_path).resolve())
     stamp = store.iso(now)
@@ -322,8 +315,6 @@ def turn(backlog_path, name: str, now: datetime, tick_minutes: int, alive=None):
 def note_run(backlog_path, pid: int, session_id: str) -> None:
     """Record the run's pid and session id on this factory's running note, so
     that the slot stays taken if the tick dies and the run does not."""
-    if fcntl is None:
-        return
     key = str(Path(backlog_path).resolve())
     try:
         with _queue(machine_dir()) as queue:
@@ -337,8 +328,6 @@ def note_run(backlog_path, pid: int, session_id: str) -> None:
 
 def withdraw(backlog_path) -> None:
     """Take a factory off the waiting list: it is no longer asking."""
-    if fcntl is None:
-        return
     key = str(Path(backlog_path).resolve())
     try:
         with _queue(machine_dir()) as queue:

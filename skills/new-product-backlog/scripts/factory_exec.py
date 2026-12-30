@@ -1481,7 +1481,7 @@ def end_left_behind(marks, folders=(), roots=(), procs=None) -> dict:
 def _end_left_behind(marks, folders, roots, procs) -> dict:
     started = time.monotonic()
     marks, folders = list(marks), [os.fspath(f) for f in folders]
-    if not marks and not folders:
+    if compat.WINDOWS or (not marks and not folders):   # there a job ends all of it
         return {"ended": 0, "problem": None}
     refused = left_problem(marks, folders, roots)
     if refused is not None:

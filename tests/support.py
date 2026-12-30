@@ -10,14 +10,17 @@ there, and run everywhere else."""
 from __future__ import annotations
 
 import functools
+import io
 import json
 import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 TRY_SECONDS = 10
@@ -121,6 +124,31 @@ def not_on_windows(reason: str) -> None:
     of these files is held by new_product_backlog_on_windows_test.py."""
     if os.name == "nt":
         raise unittest.SkipTest(reason)
+
+
+def program(path, source: str) -> str:
+    """An executable at `path` whose text is the Python program `source`.
+    Returns the path to start it by. Windows runs no file for its first line,
+    and a .cmd would read characters of an argument as commands, so there it is
+    a real .exe: the starter pip puts in front of every command it installs,
+    then the interpreter's path, then the program in a zip."""
+    lines = source.split("\n")
+    body = "\n".join(lines[1:] if lines[0].startswith("#!") else lines)
+    if os.name != "nt":
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"#!{sys.executable}\n{body}")
+        os.chmod(path, 0o755)
+        return str(path)
+    from pip._vendor import distlib
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as z:
+        z.writestr("__main__.py", body.encode("utf-8"))
+    with open(os.path.join(os.path.dirname(distlib.__file__), "t64.exe"), "rb") as f:
+        starter = f.read()
+    path = f"{path}.exe"
+    with open(path, "wb") as f:
+        f.write(starter + f'#!"{sys.executable}"\r\n'.encode() + packed.getvalue())
+    return path
 
 
 SHORT_TMP_MAX = 40
@@ -278,9 +306,12 @@ def fake_gh(test: unittest.TestCase, script: str) -> str:
     folder = tempfile.TemporaryDirectory()
     test.addCleanup(folder.cleanup)
     path = os.path.join(os.path.realpath(folder.name), "gh")
-    with open(path, "w") as f:
-        f.write(script if script.startswith("#!") else "#!/bin/sh\n" + script)
-    os.chmod(path, 0o755)
+    if script.startswith("#!" + sys.executable):
+        path = program(path, script)
+    else:
+        with open(path, "w") as f:
+            f.write(script if script.startswith("#!") else "#!/bin/sh\n" + script)
+        os.chmod(path, 0o755)
     _set_env(test, GH_ENV, path)
     return path
 
@@ -292,8 +323,8 @@ def planned_gh(test: unittest.TestCase, plan: dict, lock_dir) -> str:
     "<gh's first two arguments>" to one answer ({"out", "err", "code"}) or
     to a list of answers for the first, second, ... call. Returns the log's
     path; gh_calls reads it."""
-    import json
-    import sys
+    scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "skills", "new-product-backlog", "scripts")
     folder = tempfile.TemporaryDirectory()
     test.addCleanup(folder.cleanup)
     base = os.path.realpath(folder.name)
@@ -301,15 +332,22 @@ def planned_gh(test: unittest.TestCase, plan: dict, lock_dir) -> str:
     with open(plan_path, "w") as f:
         json.dump(plan, f)
     fake_gh(test, f"""#!{sys.executable}
-import fcntl, json, os, sys
+import json, os, sys
+sys.path.insert(0, {scripts!r})
+import compat
 PLAN, LOG, LOCKDIR = {plan_path!r}, {log_path!r}, {str(lock_dir)!r}
 args = sys.argv[1:]
 data = sys.stdin.read() if "--body-file" in args else ""
 free = True
-fd = os.open(LOCKDIR, os.O_RDONLY)
+if compat.WINDOWS:
+    path = compat.folder_lock_path(LOCKDIR)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+else:
+    fd = os.open(LOCKDIR, os.O_RDONLY)
 try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    fcntl.flock(fd, fcntl.LOCK_UN)
+    compat.try_lock(fd)
+    compat.unlock(fd)
 except BlockingIOError:
     free = False
 os.close(fd)
