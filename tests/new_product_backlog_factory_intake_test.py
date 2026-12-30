@@ -4,8 +4,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: the factory's selection")
 
 import copy
 import itertools
@@ -36,7 +34,7 @@ import factory_triage as triage  # noqa: E402
 import factory_merge as merge  # noqa: E402
 import factory_doors as doors  # noqa: E402
 import new_product_backlog_factory_merge_test as merge_fixtures  # noqa: E402  (records only)
-from support import (fixture_git, git_project, plumbed_commit,  # noqa: E402
+from support import (folder_locked, fixture_git, git_project, plumbed_commit,  # noqa: E402
                      temporary_work_dir)
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
@@ -49,21 +47,6 @@ TRIAGE = {"at": "2026-12-10T11:00:00Z", "run": "r-triage", "route": "hands-off"}
 def a_job():
     """Enough of a job for day_settled: its name and a place in the registry."""
     return {"due": None, "spec": None, "validate": None, "finish": None}
-
-
-def fcntl_held(directory) -> bool:
-    """Whether another holder has the backlog's write lock on `directory`."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 class Backlog(unittest.TestCase):
@@ -501,7 +484,7 @@ class SelectTest(Backlog):
         saves, real = [], core.save
 
         def save(path, data):
-            saves.append(fcntl_held(Path(path).parent))
+            saves.append(folder_locked(Path(path).parent))
             real(path, data)
 
         with mock.patch.object(intake.core, "save", save):
@@ -730,7 +713,7 @@ class CloseFinishedTest(Backlog):
         saves, real = [], core.save
 
         def save(path, data):
-            saves.append(fcntl_held(Path(path).parent))
+            saves.append(folder_locked(Path(path).parent))
             real(path, data)
 
         with mock.patch.object(intake.core, "save", save):
@@ -1295,7 +1278,7 @@ class AcceptTest(Review):
         saves, real = [], core.save
 
         def save(path, data):
-            saves.append(fcntl_held(Path(path).parent))
+            saves.append(folder_locked(Path(path).parent))
             real(path, data)
 
         with core.write_lock(self.path), \
@@ -1649,7 +1632,7 @@ class OneClickTest(Review):
         saves, real = [], core.save
 
         def save(path, data):
-            saves.append(fcntl_held(Path(path).parent))
+            saves.append(folder_locked(Path(path).parent))
             real(path, data)
 
         with core.write_lock(self.path), \
@@ -2531,7 +2514,6 @@ class ClearBuildDoorTest(ClearDoorTest):
         self.assertIn("door", merge.gates(self.item(a), cfg))
 
     def test_no_git_process_is_started_while_the_write_lock_is_held(self):
-        import fcntl
         import subprocess
         a = self.waiting(stage="build", triage=triage_record(scores=dict(ALL_TWOS)))
         self.set_records(a, build=self.built({"docs/guide.md": "# Guide\n"},
@@ -2539,15 +2521,7 @@ class ClearBuildDoorTest(ClearDoorTest):
         started, real = [], subprocess.Popen
 
         def held():
-            fd = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                return False
-            except BlockingIOError:
-                return True
-            finally:
-                os.close(fd)
+            return folder_locked(self.path.parent)
 
         def popen(args, *rest, **kw):
             if os.path.basename(str(args[0])) == "git":

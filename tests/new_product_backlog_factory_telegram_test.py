@@ -5,8 +5,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: Telegram")
 
 import json
 import os
@@ -38,6 +36,7 @@ sys.path.insert(0, str(TESTS))
 # factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
+import compat  # noqa: E402
 import core  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
 import factory_events as events  # noqa: E402
@@ -46,7 +45,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_telegram_setup as tsetup  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import temporary_work_dir  # noqa: E402
+from support import folder_locked, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
 # A JSON text nested too deeply to decode: json.loads raises RecursionError.
@@ -557,10 +556,9 @@ class ReaderStateTest(Machine):
 
     def test_a_busy_lock_raises_what_the_meter_raises(self):
         self.dir.mkdir()
-        import fcntl
         fd = os.open(str(self.dir / "telegram-state.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            compat.try_lock(fd)
             with mock.patch.object(machine, "QUEUE_LOCK_PAUSE", 0):
                 with self.assertRaises(machine.QueueBusy):
                     telegram.update_reader_state(lambda state: None)
@@ -929,32 +927,17 @@ class PressTest(Reader):
         directory = self.path.parent
 
         def answering(*args, **kw):
-            held["answer"] = locked(directory)
+            held["answer"] = folder_locked(directory)
             return real_answer(*args, **kw)
 
         def committing(*args, **kw):
-            held["commit"] = locked(directory)
+            held["commit"] = folder_locked(directory)
             return real_commit(*args, **kw)
 
         with mock.patch.object(decisions, "answer", side_effect=answering), \
                 mock.patch.object(telegram, "_commit", side_effect=committing):
             self.read()
         self.assertEqual(held, {"answer": True, "commit": False})
-
-
-def locked(directory) -> bool:
-    """Whether the backlog's write lock on `directory` is held."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 class CommitTest(Reader):

@@ -5,8 +5,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: the tick")
 
 import contextlib
 import copy
@@ -44,7 +42,7 @@ import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
-from support import group_gone, requires_ps, temporary_work_dir  # noqa: E402
+from support import folder_locked, group_gone, requires_ps, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -5112,21 +5110,6 @@ class DaySettledTest(unittest.TestCase):
             self.cfg["stages"], prioritize={"mode": "on"})), {"daily": None}, self.jobs))
 
 
-def fcntl_held(directory) -> bool:
-    """Whether another holder has the backlog's write lock on `directory`."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
-
-
 class JobCommitTest(Engine):
     def setUp(self):
         super().setUp()
@@ -5143,7 +5126,7 @@ class JobCommitTest(Engine):
         held = []
 
         def finish(path, cfg, result, now, run_id):
-            held.append(fcntl_held(Path(path).parent))
+            held.append(folder_locked(Path(path).parent))
             data = core.load(path)
             core.edit_item(data, self.a, priority="high")
             core.save(path, data)
@@ -5153,7 +5136,7 @@ class JobCommitTest(Engine):
 
         self.tick(self.writes(), jobs={"prioritize": a_job(finish=finish)})
         self.assertEqual(held, [True])
-        self.assertFalse(fcntl_held(self.path.parent))
+        self.assertFalse(folder_locked(self.path.parent))
         self.assertEqual(git(self.root, "log", "-1", "--format=%s").strip(),
                          "chore(backlog): factory: prioritised 1 item(s)")
         self.assertEqual(git(self.root, "show", "--name-only", "--format=", "HEAD").split(),

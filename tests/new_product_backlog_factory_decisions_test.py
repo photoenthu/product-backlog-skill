@@ -8,8 +8,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: the factory's decisions")
 
 import copy
 import os
@@ -39,7 +37,7 @@ import factory_notify  # noqa: E402
 import factory_precedents as precedents  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import temporary_work_dir  # noqa: E402
+from support import folder_locked, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 15, 0, 0, tzinfo=timezone.utc)
 RAISED = store.iso(NOW)
@@ -849,21 +847,6 @@ def waiting_decision(n=1, reversible=True, deadline=DEADLINE, n_options=2, **ove
          "deadline": deadline if reversible else None}
     d.update(over)
     return d
-
-
-def fcntl_held(directory) -> bool:
-    """Whether another holder has the backlog's write lock on `directory`."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 def block(*lines, day=DAY):
@@ -1918,7 +1901,7 @@ class TickStepTest(Disk):
             return real_lock(path)
 
         def saving(path, data):
-            held.append(fcntl_held(self.path.parent))
+            held.append(folder_locked(self.path.parent))
             return real_save(path, data)
 
         with mock.patch.object(core, "write_lock", side_effect=counting), \

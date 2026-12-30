@@ -7,7 +7,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 
 import errno
-import fcntl
 import json
 import os
 import subprocess
@@ -22,6 +21,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "new-product-backlog" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import compat  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -157,7 +157,7 @@ class MeterTest(Machine):
         self.dir.mkdir(parents=True)
         fd = os.open(str(self.dir / "queue.lock"), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            compat.try_lock(fd)
             with mock.patch.object(machine, "QUEUE_LOCK_TRIES", 2), \
                     mock.patch.object(machine, "QUEUE_LOCK_PAUSE", 0):
                 with self.assertRaises(machine.QueueBusy):
@@ -306,7 +306,7 @@ class OrphanTest(Machine):
 
     def hold(self, name):
         fd = os.open(str(self.dir / name), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.try_lock(fd)
         self.addCleanup(os.close, fd)
         return fd
 
@@ -384,20 +384,20 @@ class OrphanTest(Machine):
         self.assertFalse(self.ask(self.b, "beta")["held"])
 
     def _flock_fails_on_slot_one(self):
-        """Patch flock so the slot-1 file (recognised by inode) fails with
-        ENOTSUP; every other file gets the real flock."""
+        """Patch the lock so the slot-1 file (recognised by inode) fails with
+        ENOTSUP; every other file gets the real one."""
         self.dir.mkdir(parents=True, exist_ok=True)
         slot = self.dir / "slot-1.lock"
         slot.touch()
         inode = os.stat(slot).st_ino
-        real = fcntl.flock
+        real = compat.try_lock
 
-        def flock(fd, op):
+        def take(fd):
             if os.fstat(fd).st_ino == inode:
                 raise OSError(errno.ENOTSUP, "not supported")
-            return real(fd, op)
+            return real(fd)
 
-        return mock.patch.object(machine.fcntl, "flock", flock)
+        return mock.patch.object(compat, "try_lock", take)
 
     def _assert_enotsup(self):
         with self.assertRaises(OSError) as caught:

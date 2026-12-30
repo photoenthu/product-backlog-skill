@@ -38,29 +38,11 @@ WAIT = 60
 # added here on purpose or not at all.
 LEFT_OUT = {
     "new_product_backlog_factory_build_test.py": "release 3",
-    "new_product_backlog_factory_cli_test.py": "release 2",
-    "new_product_backlog_factory_decisions_test.py": "release 2",
     "new_product_backlog_factory_exec_test.py": "release 3",
-    "new_product_backlog_factory_git_test.py": "release 2",
-    "new_product_backlog_factory_install_test.py": "release 2",
-    "new_product_backlog_factory_intake_test.py": "release 2",
     "new_product_backlog_factory_isolation_test.py": "release 3",
-    "new_product_backlog_factory_machine_test.py": "release 2",
     "new_product_backlog_factory_merge_test.py": "release 3",
-    "new_product_backlog_factory_note_test.py": "release 2",
-    "new_product_backlog_factory_notify_test.py": "release 2",
-    "new_product_backlog_factory_ops_test.py": "release 2",
-    "new_product_backlog_factory_questions_test.py": "release 2",
     "new_product_backlog_factory_review_test.py": "release 3",
-    "new_product_backlog_factory_runner_test.py": "release 2",
-    "new_product_backlog_factory_stages_test.py": "release 2",
-    "new_product_backlog_factory_steps_test.py": "release 2",
-    "new_product_backlog_factory_store_test.py": "release 2",
-    "new_product_backlog_factory_telegram_test.py": "release 2",
-    "new_product_backlog_factory_tick_test.py": "release 2",
-    "new_product_backlog_factory_triage_test.py": "release 2",
     "new_product_backlog_factory_verify_test.py": "release 3",
-    "new_product_backlog_factory_wireframe_test.py": "release 2",
     "new_product_backlog_factory_workspace_test.py": "release 3",
 }
 
@@ -379,7 +361,8 @@ class FactoryShownTest(Project):
         status, _ = self.ask(address, "/api/factory/mock?id=BL-002")
         self.assertEqual(status, 404)
         board = self.ask(address, "/api/factory")[1]
-        self.assertEqual(board["runsHere"], not WINDOWS)
+        self.assertEqual(board["buildsHere"], not WINDOWS)
+        self.assertEqual(board["jobName"], "scheduled task" if WINDOWS else "launchd job")
         self.assertEqual({entry["id"] for entries in board["board"].values() for entry in entries},
                          {f"BL-{n:03d}" for n in range(1, 7)})
 

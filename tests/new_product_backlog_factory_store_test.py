@@ -3,8 +3,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: the factory's files")
 
 import copy
 import errno
@@ -26,6 +24,7 @@ sys.path.insert(0, str(SCRIPTS))
 # factory_store.machine_stopped.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
+import compat  # noqa: E402
 import core  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
@@ -1867,7 +1866,7 @@ class BudgetIsFiniteTest(_Project):
 
 class TickLockTest(_Project):
     def test_an_unexpected_flock_error_is_not_read_as_another_tick(self):
-        with mock.patch.object(store.fcntl, "flock",
+        with mock.patch.object(compat, "try_lock",
                                side_effect=OSError(errno.ENOTSUP, "no locks here")):
             with self.assertRaises(OSError):
                 with store.tick_lock(self.path):

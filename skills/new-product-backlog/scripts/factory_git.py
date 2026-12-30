@@ -1224,7 +1224,7 @@ def _in_progress(root):
             return f"{what} is in progress here"
     for name, path in zip(MESSAGE_FILES, found[len(IN_PROGRESS):]):
         if os.path.lexists(path):
-            shown = os.path.relpath(path, str(root))
+            shown = Path(os.path.relpath(path, str(root))).as_posix()
             return (f"a commit message is waiting in {shown} (an uncommitted squash merge, "
                     "cherry-pick -n or revert -n): commit, or remove that file")
     return None

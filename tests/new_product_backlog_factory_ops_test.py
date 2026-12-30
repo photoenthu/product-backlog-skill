@@ -3,8 +3,6 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
-from support import not_on_windows  # noqa: E402
-not_on_windows("release 2: the factory's status")
 
 import copy
 import json
@@ -668,11 +666,12 @@ class StageTest(Project):
 class StatusTest(Project):
     def test_a_fresh_project(self):
         status = factory.status(self.path, NOW)
-        self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "config", "counts",
-                                          "daily", "days", "decisions", "deploy", "drawings",
+        self.assertEqual(sorted(status), ["alerts", "blackout", "board", "budget", "buildsHere",
+                                          "config", "counts",
+                                          "daily", "days", "decisions", "deploy", "drawings", "jobName",
                                           "main", "mergeError",
                                           "notNow", "note", "noticed", "now", "precedents", "prs", "recent",
-                                          "review", "runsHere", "state", "steps", "stopped", "stoppedEverywhere",
+                                          "review", "state", "steps", "stopped", "stoppedEverywhere",
                                           "telegram"])
         self.assertIsNone(status["stoppedEverywhere"])
         self.assertEqual(status["alerts"], [{

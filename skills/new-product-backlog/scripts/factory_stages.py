@@ -1000,11 +1000,13 @@ _LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
 
 def clean_path(path):
     """A model's path as it is checked and stored: surrounding spaces and a
-    trailing line number (":12" or ":3-9") taken off. Anything that is not
-    text is returned as it is, for the check to refuse."""
+    trailing line number (":12" or ":3-9") taken off, and on Windows with "/"
+    between its names, as git and the door patterns have it. Anything that is
+    not text is returned as it is, for the check to refuse."""
     if not isinstance(path, str):
         return path
-    return _LINE_SUFFIX_RE.sub("", path.strip())
+    path = _LINE_SUFFIX_RE.sub("", path.strip())
+    return path.replace("\\", "/") if compat.WINDOWS else path
 
 
 def _clean_paths(result) -> dict:
@@ -1042,7 +1044,7 @@ def _path_problem(root, path, label: str, must_exist: bool, must_be_file: bool =
         return f"{label}: must not hold a NUL"
     if "\n" in path or "\r" in path:
         return f"{label}: must not hold a line break"
-    if Path(path).is_absolute():
+    if path.startswith("/") or Path(path).is_absolute():    # Windows calls "/etc" relative
         return f"{label}: {path!r} is absolute; give it relative to the repository"
     base = Path(root).resolve()
     try:                # the existence checks too: a name too long for the disk can raise
