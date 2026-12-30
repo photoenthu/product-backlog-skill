@@ -32,7 +32,7 @@ import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import fixture_git, git_project, requires_ps, temporary_work_dir  # noqa: E402
+from support import fixture_git, git_project, group_gone, requires_ps, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -447,8 +447,7 @@ class SigtermTest(Project):
         _, err = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 143, err)
         self.assertIn("factory: ended by SIGTERM", err)
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(leader, 0)                    # nothing of the fake's group is left
+        self.assertTrue(group_gone(leader))                    # nothing of the fake's group is left
         deadline = time.time() + 5
         while not _gone(child) and time.time() < deadline:
             time.sleep(0.05)

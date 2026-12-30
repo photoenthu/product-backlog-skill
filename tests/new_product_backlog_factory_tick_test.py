@@ -44,7 +44,7 @@ import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
-from support import requires_ps, temporary_work_dir  # noqa: E402
+from support import group_gone, requires_ps, temporary_work_dir  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -6972,8 +6972,7 @@ class InterruptTest(Clocked):
             with mock.patch.object(factory, "KILL_GRACE_SECONDS", 0.5):
                 result = self.clocked_tick(runner, stages={"groom": with_spec(binary=str(fake))})
         self.assertEqual((result["outcome"], result["result"]), ("ran", "interrupted"))
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(pids[0], 0)                   # nothing of its group is left
+        self.assertTrue(group_gone(pids[0]))                   # nothing of its group is left
         self.assertEqual(self.factory_of(self.a), {
             "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
         finished = self.finished()[-1]
@@ -7702,8 +7701,7 @@ class SigtermSafePointTest(Clocked):
         with self.assertRaises(factory.Terminated):
             self.tick(self.writes(), stages={"groom": preparing(prepare)})
         self.assertLess(took[0], 10)
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(pids[0], 0)           # nothing of the command's group is left
+        self.assertTrue(group_gone(pids[0]))           # nothing of the command's group is left
         self.assertIsNone(self.state()["run"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
 

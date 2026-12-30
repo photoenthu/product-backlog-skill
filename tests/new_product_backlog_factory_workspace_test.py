@@ -33,7 +33,7 @@ import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (fixture_git, git_project, plumbed_commit, requires_ps,  # noqa: E402
+from support import (group_gone, fixture_git, git_project, plumbed_commit, requires_ps,  # noqa: E402
                      requires_sandbox, temporary_work_dir)
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
@@ -1747,8 +1747,7 @@ class SetupTest(Project):
         with self.assertRaises(Interrupt):
             self.call(cfg, on_start=pids.append, on_heartbeat=beat, heartbeat_seconds=0.2)
         self.assertEqual(len(pids), 1)
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(pids[0], 0)
+        self.assertTrue(group_gone(pids[0]))
 
     def test_a_command_that_cannot_start_is_a_failure(self):
         cfg = self.with_setup([{"name": "one", "run": "true", "timeoutSeconds": 30}],

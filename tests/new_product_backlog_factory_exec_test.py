@@ -36,7 +36,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import factory_exec as fexec  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import requires_ps, requires_sandbox  # noqa: E402
+from support import group_gone, requires_ps, requires_sandbox  # noqa: E402
 
 # A process that says it is running (a file it makes) and ends itself.
 SLEEPER = "import sys, time; open(sys.argv[2], 'w').close(); time.sleep(float(sys.argv[1]))"
@@ -454,21 +454,6 @@ def made(folder: Path) -> Path:
     return folder
 
 
-def gone(pid) -> bool:
-    """True once no process of the group `pid` is left. A killed member is
-    briefly a zombie, for which macOS answers EPERM: that is still waiting."""
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            pass
-        time.sleep(0.05)
-    return False
-
-
 class RunTest(Folder):
     def run_line(self, line, **kw):
         kw.setdefault("timeout", 30)
@@ -527,13 +512,13 @@ class RunTest(Folder):
         done = self.run_line("sleep 60 & sleep 60", timeout=1, on_start=pids.append)
         self.assertLess(time.monotonic() - start, 15)
         self.assertEqual((done["exit"], done["timedOut"], done["tooLarge"]), (None, True, False))
-        self.assertTrue(gone(pids[0]))
+        self.assertTrue(group_gone(pids[0]))
 
     def test_a_background_child_does_not_outlive_the_command(self):
         pids = []
         done = self.run_line("sleep 60 & echo started", on_start=pids.append)
         self.assertEqual((done["exit"], done["tail"]), (0, "started\n"))
-        self.assertTrue(gone(pids[0]))
+        self.assertTrue(group_gone(pids[0]))
 
     def test_a_callback_that_raises_ends_the_group_and_propagates(self):
         pids = []
@@ -544,7 +529,7 @@ class RunTest(Folder):
         with self.assertRaises(RuntimeError):
             self.run_line("sleep 60", on_start=pids.append, on_heartbeat=beat,
                           heartbeat_seconds=0.1)
-        self.assertTrue(gone(pids[0]))
+        self.assertTrue(group_gone(pids[0]))
 
         def start(pid):
             pids.append(pid)
@@ -552,7 +537,7 @@ class RunTest(Folder):
 
         with self.assertRaises(ValueError):
             self.run_line("sleep 60", on_start=start)
-        self.assertTrue(gone(pids[-1]))
+        self.assertTrue(group_gone(pids[-1]))
 
     def test_a_raise_during_the_grace_still_kills_the_group(self):
         # A group that ignores SIGTERM, and a wait that is interrupted (as a
@@ -575,7 +560,7 @@ class RunTest(Folder):
 
         with self.assertRaises(Interrupted):
             fexec._end(Proc())
-        self.assertTrue(gone(proc.pid))
+        self.assertTrue(group_gone(proc.pid))
 
     def test_the_heartbeat_is_called(self):
         beats = []
@@ -872,7 +857,7 @@ class SandboxTest(Folder):
         done = self.run_line("sleep 60 & sleep 60", timeout=1, on_start=pids.append)
         self.assertLess(time.monotonic() - start, 15)
         self.assertEqual((done["exit"], done["timedOut"]), (None, True))
-        self.assertTrue(gone(pids[0]))
+        self.assertTrue(group_gone(pids[0]))
 
     def listener(self, host, family):
         """A listener outside the sandbox on an ephemeral port of `host`,

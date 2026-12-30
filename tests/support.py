@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -66,6 +67,22 @@ def remove_tree(folder) -> None:
         act(path)
 
     shutil.rmtree(folder, onerror=writable)
+
+
+def group_gone(pid) -> bool:
+    """Whether nothing is left of the process group `pid`, waiting up to 5
+    seconds: a member that was just ended is briefly a zombie, for which macOS
+    answers EPERM."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        time.sleep(0.02)
+    return False
 
 
 def folder_locked(folder) -> bool:
