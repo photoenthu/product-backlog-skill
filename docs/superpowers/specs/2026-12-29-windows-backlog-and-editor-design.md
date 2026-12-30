@@ -180,16 +180,38 @@ review's checkout. All others must pass, among them `core`, `schema`, `server`, 
 - A test on GitHub's machine is not your PC: its virus scanner, a OneDrive folder and the Store's Python
   are seen first on yours.
 
-## Not checked yet
+## Asked of a real Windows machine
 
-Facts from documentation or memory. The plan's first task puts them to a real Windows machine through the
-workflow, before the code that relies on them:
+Before the code, these were facts from documentation or memory. `tests/windows/facts.py` put them to GitHub's
+`windows-latest` on 2026-12-29 and 2026-12-30 (Python 3.9 and 3.14), through `.github/workflows/windows-facts.yml`:
 
-- that two servers can share a port, and that asking for it exclusively stops this;
-- that closing the window arrives as `SIGBREAK` and leaves time for a commit (Ctrl-Break can be tested on
-  GitHub, closing a window only on a PC);
-- how git for Windows takes paths, and what a commit makes of `\r\n`;
-- what `python3` answers on a PC without it;
-- that Python 3.9 can still be had for GitHub's Windows machines.
+| Asked | Answer |
+|---|---|
+| Can two servers share a port? | Yes, silently. With `SO_EXCLUSIVEADDRUSE` the second is refused (error 10048 or 13). |
+| Does Ctrl-Break arrive, with time for a commit? | Yes, as `SIGBREAK`. Closing a window can be tried on a PC only. |
+| What does git make of paths and line endings? | It prints `/`. `core.autocrlf` is `true` for the whole system, a commit turns `\r\n` into `\n`, and git **warns about line endings ahead of whatever else it says**. |
+| What answers to `python3`? | On GitHub's machine a real one. A PC without it can be tried on a PC only. |
+| Is Python 3.9 there? | Yes. |
+| What does a lock do? | `msvcrt` refuses at once, also to a second handle of the same process; the locked byte cannot be read by others; it is free when the process dies. |
+| What is missing from Python's `os`? | `pread`, `fwalk`, `killpg`, `getuid`, `fchmod`, `O_NOFOLLOW`, `O_DIRECTORY` and every `dir_fd`. A folder cannot be opened. |
 
-If one of them is otherwise, this file is changed before the code is.
+## Settled while building
+
+These override the text above.
+
+1. **The time zones are carried as the `tzdata` package's own wheel** (`scripts/vendor/`, 340 KiB, its licence
+   inside), put on Python's path only when the computer has no zones. One file whose checksum can be compared
+   with the published one, in place of 600.
+2. **The lock files are in `~/.product-backlog/locks`**, not in `AppData`. A Python from the Microsoft Store gets a
+   private copy of `AppData`, and two programs would hold two locks for one backlog. (From Microsoft's
+   documentation, not tried.)
+3. **The lock is one byte far beyond the end of the file**, because a locked byte cannot be read by anyone else.
+4. **`/file` refuses every path with a backslash or a colon on Windows**, and a part that ends in a dot or a space:
+   Windows reads `file.txt.` as `file.txt`. The page never makes such a path.
+5. **`gitsync` passes `-c core.safecrlf=false`.** Git's warning about line endings came before a hook's own words,
+   and the editor then showed the warning as the reason a commit was refused.
+6. **`inspect` has `gitBash` under `prerequisites`** on every computer; it is null where nothing asks for it.
+7. **`clear-door` is refused by the command and the page**, because it reads the finished change with git in a way
+   that came later (release 2).
+8. **The tests run in three parts on each platform**, each test class in a process of its own
+   (`tests/run_all.py`), because one part took over ten minutes.

@@ -140,6 +140,25 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
   a temporary `HOME`, `BACKLOG_FACTORY_MACHINE_DIR` and stand-ins for `claude` and `launchctl`
   first on `PATH`, or a trial installs a real job on this computer.
 
+## Windows: one module for what differs
+
+The backlog, the editor and `/backlog-setup` run on native Windows (0.31.0; spec:
+`docs/superpowers/specs/2026-12-29-windows-backlog-and-editor-design.md`, whose "Settled while
+building" section overrides its earlier text). No WSL and no installs: the user's rule.
+
+- **`compat.py` is the one place that knows the difference** and imports no module of ours. Use its
+  `replace`, `read_bytes`, `write_text`, `try_lock`, `TEXT` and `QUIET`; never `fcntl`, `pwd`,
+  `os.replace`, `Path.write_text` or `text=True` in new code. `text=True` reads UTF-8 as cp1252 there.
+- **`os.kill(pid, 0)` interrupts a program on Windows** (0 is Ctrl-C). Never ask that way.
+- **Git warns about line endings before it says anything else**, so `gitsync` passes
+  `-c core.safecrlf=false`. A new git call that shows git's words needs it too.
+- **A test file that cannot run there says so** with `support.not_on_windows("release N: ...")` and stands in
+  `LEFT_OUT` in `tests/new_product_backlog_on_windows_test.py`, which fails otherwise.
+- **GitHub runs the suites on Windows after each push** (`tests.yml`; it blocks nothing). Read it before a
+  release. A question about Windows goes into `tests/windows/facts.py`, one about Claude Code there into
+  `tests/windows/claude_facts.py` (real CLI, a stand-in for the API, no login).
+- `python3 tests/run_all.py --jobs 8` is the Python suite, each class in its own process.
+
 ## `backlog.py` CLI signature
 
 Every subcommand takes the backlog **path as a positional argument**, first:
