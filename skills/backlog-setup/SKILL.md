@@ -96,7 +96,7 @@ that applies:
   Step 9.
 
 That is the whole run, unless the operator asked for the factory itself ("install the factory",
-"set up the factory", "I changed my mind"). Then go on to Step 8.
+"set up the factory", "I changed my mind"). Then skip the report here, and do Steps 8 and 9.
 
 ## Step 2: prerequisites
 
@@ -323,7 +323,7 @@ The backlog factory works through the backlog on a schedule, also when no sessio
 This step offers it and, on a yes, sets it up. Run it after Step 7, so that only commands
 that ran are proposed. `<store>` is `store.path` of `inspect`; `<cli>` is the profile's
 `cli_path` (keep `$HOME`; the double quotes let the shell expand it) or, when that is empty,
-`cli.path`. Run `inspect` again first: Steps 3 to 7 changed what it says.
+`cli.path`. In a command you print for the operator, write both as full paths. Run `inspect` again first: Steps 3 to 7 changed what it says.
 
 ### Part 1: whether to go on
 
@@ -336,7 +336,7 @@ this step. Otherwise go by `factory.action`:
 | `elsewhere` | The settings say this project's factory is on, and this computer has no job for it, so it may be running on another computer. Say so, then ask the question below. On a yes, parts 2 to 4 |
 | `reinstall` | Run `factory doctor` without `--probe` and read its `launchd` line, which says why the job here is out of date. Tell the operator, and ask whether to install it again. On a yes, install it (part 3, number 2), run `factory doctor` without `--probe` once more and report any `FAIL` line. Change no setting, whatever it says |
 | `fix` | Show `factory.error`. Change nothing: the file is the operator's to repair |
-| `none` | The factory is installed here, or was declined. Go to Step 9 |
+| `none` | The factory is installed here, or was declined. When the operator asked for it and `declined` is true, see "asked for the factory" below. Otherwise go to Step 9 |
 
 The question, in these words or close to them. Ask it on its own and wait for the answer:
 
@@ -351,8 +351,9 @@ Add what is true of this project:
   merging stay off." Otherwise name them: "This project's settings already let it build" (or
   "merge", or both), "and it starts doing that as soon as it is on."
 - **Another computer**, whenever `configExists` is true: "Does this project's factory run on
-  another computer? Two computers on one project can build the same item twice, and switching
-  it on here switches it on there too." The switch is in a committed file.
+  another computer? Two computers on one project can build the same item twice." When `enabled`
+  is false, add: "and switching it on here switches it on there too", because the switch is in a
+  committed file.
 
 What the answers mean:
 
@@ -419,7 +420,7 @@ python3 "<cli>" factory disable "<store>"
    every one as it is.
 4. **Show it all once**, the build settings and the modes, as a short table (setting, now,
    proposed), and ask whether to write them (all, none, or which). Leave out a row that
-   changes nothing.
+   changes nothing, and don't ask when no row is left.
    Keep a build setting the operator already set unless they ask to change it; show it beside
    your proposal instead.
 5. **On a yes, write only the approved keys:** take the whole config from 1, change those
@@ -478,10 +479,14 @@ Every check passed and the job is installed. Where the action was `elsewhere`, t
 python3 "<cli>" factory enable "<store>"
 ```
 
-**When something failed**, the factory is not on this computer. Report each `FAIL` line, what
-fixes it, and "then run `/backlog-setup` again". Don't fix a login, a key or an account setting
-yourself. If the operator asks you to switch it on anyway, say what would go wrong and leave it to
-them: with that `FAIL` an unattended run cannot work, or may cost money. Never run `factory
+**When something failed**, the factory does not run on this computer. Report each `FAIL` line, what
+fixes it, and "then run `/backlog-setup` again". Doctor may say that the factory tries again by
+itself: without a job it does not, so leave that out. When the line is about building (`gh`,
+`remote`, `main` and the like), the other way out is to switch building and merging off in the
+editor's Factory settings tab. Don't fix a login, a key, a remote or an account setting yourself.
+The settings written in part 2 stay, and are committed with the rest. If the operator asks you to
+switch it on anyway, say what would go wrong and leave it to them: with that `FAIL` an unattended
+run cannot work, or may cost money. Never run `factory
 disable` to undo anything: that setting is committed and reaches other computers.
 
 ### What this step never does
