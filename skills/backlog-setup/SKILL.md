@@ -385,6 +385,9 @@ What the answers mean:
   (`factory launchd "<store>" uninstall`, typed there), then you go on here.
 - **Not sure, or no answer:** install nothing and record nothing.
 - **A yes to set-up as a whole** is not a yes to this question.
+- **They also ask for building, when `factory.builds` is false:** go on with the factory, and say
+  before you install it that you leave building to them, what it means on Windows, and what it
+  still needs (Step 9 has all three). "Switch it all on" or "whatever it needs" is no yes to that.
 - **The operator asked for the factory in their own words:** that brings the question back even
   after a no. When `declined` is true, run `python3 "$SETUP" factory "$ROOT" --undecline`, then
   `inspect`. Still ask the question once and wait: it tells them what to switch off first.
@@ -551,8 +554,14 @@ Then report, briefly:
     (`factory launchd "<store>" uninstall`, which is about this computer alone);
   - that a project's factory belongs on one computer;
   - that building and merging are switched on in the editor's Factory settings tab, when they
-    are off (when `factory.builds` is false, also that this computer builds only after the switch
-    "Build on Windows, with nothing sealed off" there, and what that means);
+    are off;
+  - when `factory.builds` is false, how this computer comes to build: the operator sets "Build on
+    Windows, with nothing sealed off" there, after which a build can read every file of the
+    account, use its logins and reach the internet, so first on a project they can afford to lose
+    and with merging off. Every computer of the project needs plugin 0.33.0 or later before
+    that. Name what is still missing: a git remote called what `git.remote` in the factory's
+    settings says, test commands in those settings, and a command there that Step 7 found does
+    not run on this PC (often `python3`). Then `factory doctor` checks the rest;
   - that Telegram is optional and is set up in their own terminal (on Windows, PowerShell or
     Windows Terminal, not Git Bash): `factory telegram "<store>"
     setup`, then `test`, then `install`, with a new bot for each computer.

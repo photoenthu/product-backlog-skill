@@ -86,7 +86,7 @@ started, a tree removed with a junction in it.
   does not see what a program did while it ran.
 - Nobody has seen a real build on a Windows PC: neither its cost, nor how often the CLI's rules refuse a command it needs,
   nor `gh` from Task Scheduler. Try it first on a project you can afford to lose, with merging off.
-- Every copy of the plugin that works on a project has to be at 0.33.0 once its settings hold the new key. An older one
+- Every copy of the plugin that works on a project has to be at 0.33.0 before the switch is set to `true`. An older one
   refuses the settings file.
 - A virus scanner, a folder kept in step by OneDrive, and a program that holds a file open can make a step fail; the item
   is tried again.
@@ -108,3 +108,10 @@ These override the text above.
 6. **On Python 3.9 a TOML manifest is read by its lines**, on a Mac as on Windows, so a new dependency that says `version`
    counts as a version change there and the build is refused with that reason. That was so before this release. On a PC,
    Python 3.11 or later avoids it.
+7. **The key is in the settings file only while it is `true`.** Every save wrote all settings out, so a Mac at 0.33.0 that
+   saved anything would have put `unsandboxed: false` into the file git shares, and a computer with an older plugin would
+   have refused the whole file. `load_config` fills the default in, so nothing is lost. A trial of the set-up found it.
+8. **Three trials of `/backlog-setup`** posed as a PC (an empty project, a half-installed one, one whose settings let a Mac
+   build), and in two the operator asked for building ("whatever it needs"). No session set the switch. The skill now
+   answers that request where it comes up and names what a build still needs: the remote, and test commands that run on
+   the PC.

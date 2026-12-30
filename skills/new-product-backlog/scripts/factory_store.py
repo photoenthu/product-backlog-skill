@@ -1110,12 +1110,24 @@ def load_config(backlog_path) -> dict:
     return cfg
 
 
+def _as_kept(cfg: dict) -> dict:
+    """`cfg` as the file holds it: without stages.build.unsandboxed while that
+    is false. The file is shared by git, and a copy of the plugin older than
+    0.33.0 refuses a config with a key it does not know: one that nobody
+    switched on must not stop the factory on another computer."""
+    build = cfg["stages"]["build"]
+    if build.get("unsandboxed") is not False:
+        return cfg
+    build = {key: value for key, value in build.items() if key != "unsandboxed"}
+    return dict(cfg, stages=dict(cfg["stages"], build=build))
+
+
 def save_config(backlog_path, cfg: dict) -> dict:
     problems = validate_config(cfg)
     if problems:
         raise core.BacklogError("cannot save the factory config:\n  - " + "\n  - ".join(problems))
     ensure_dir(backlog_path)
-    write_json(config_path(backlog_path), cfg)
+    write_json(config_path(backlog_path), _as_kept(cfg))
     return cfg
 
 

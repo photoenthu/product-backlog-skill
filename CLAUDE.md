@@ -163,6 +163,7 @@ while building" sections override their earlier text. No WSL, no sandbox and no 
 - **`store.builds_here(cfg)` is the one question about building there.** `stage_mode` answers `off` for
   `NEED_BUILDS` where it says no. Ask `stage_mode`, never `cfg["stages"]["build"]["mode"]`. On Windows it is
   the operator's own word, `stages.build.unsandboxed`: never set by set-up, by the hands-free list or by a run.
+  The shared file names it only while it is `true` (`_as_kept`), because an older plugin refuses a key it does not know.
 - **`store.sandboxed(cfg)` is the one question about the sandbox**, never `stages.verify.sandbox` alone. Nothing holds
   a build there but the CLI's rules, the hook and the checks on the finished branch, so never write that it is held.
 - **A command there runs through `factory_exec._run_held`** in Git's Bash, in one job object. Its limits and its result

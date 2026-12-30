@@ -142,7 +142,7 @@ The backlog, its editor and `/backlog-setup` work on Windows itself; WSL is not 
 - **The editor** is started by hand (`serve`), or by asking Claude. End it with Ctrl-C. Closing its window ends it too, with one last commit if Windows leaves it the time; every change is already saved in the file.
 - **The factory's job** is a task in Windows' Task Scheduler, made by the same command (`factory launchd <path> install`) and named `com.product-backlog.factory...` there. It needs no administrator, runs only while you are signed in, and `factory doctor` checks it (the line `task`). Its log is still `launchd.log`.
 - **Building needs your word there.** On a Mac a build runs in a sealed-off area. Windows has none, so a build there, and the commands that check it, can read every file of your account, use its logins and reach the internet. Until you switch on **Build on Windows, with nothing sealed off** in the Factory settings ("Build it"), building, testing, reviewing and merging stay off on the PC, whatever else the settings say; a Mac that shares the project goes on building. Try it first on a project you can afford to lose, with merging off.
-- **Upgrade every computer of the project first.** A copy of the plugin older than 0.33.0 refuses a settings file that holds the new switch.
+- **Upgrade every computer of the project before you switch it on.** A copy of the plugin older than 0.33.0 refuses a settings file that holds the switch. While it is off the file does not name it.
 - **Telegram's set-up** asks for the bot's token unseen, which Git Bash's own window cannot do: run that one command in PowerShell or Windows Terminal.
 - Two Windows accounts on one PC do not wait for each other when both write to one backlog.
 

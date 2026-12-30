@@ -372,6 +372,19 @@ class SwitchTest(unittest.TestCase):
             del old["stages"]["build"]["unsandboxed"]           # as an older release wrote it
             self.assertFalse(store.builds_here(old))
 
+    def test_the_shared_file_names_it_only_once_it_is_switched_on(self):
+        # A plugin older than 0.33.0 refuses a config with a key it does not know,
+        # and the file reaches every computer of the project.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "docs" / "backlog" / "product-backlog.json"
+            for word in (True, False):
+                cfg = config(mode="on", unsandboxed=word)
+                store.save_config(path, cfg)
+                kept = json.loads(store.config_path(path).read_text(encoding="utf-8"))
+                self.assertEqual("unsandboxed" in kept["stages"]["build"], word)
+                self.assertIs(cfg["stages"]["build"]["unsandboxed"], word)
+                self.assertEqual(store.load_config(path), cfg)
+
     def test_the_sandbox_is_a_macs(self):
         cfg = config()
         for windows, setting, expected in ((False, "on", True), (False, "off", False),
