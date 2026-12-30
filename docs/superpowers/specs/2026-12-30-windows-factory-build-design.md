@@ -90,3 +90,21 @@ started, a tree removed with a junction in it.
   refuses the settings file.
 - A virus scanner, a folder kept in step by OneDrive, and a program that holds a file open can make a step fail; the item
   is tried again.
+
+## Settled while building
+
+These override the text above.
+
+1. **A command's last lines are kept without Windows' line ends.** The first run of the tests on Windows showed every
+   line a set-up or verification command printed ending in a `?` where a person reads it.
+2. **`store.builds_here` takes a config with no `stages`.** The weekly note's signs are asked with one, and stopped there.
+3. **`factory doctor`'s `sandbox` line says nothing of the measured Claude Code release on Windows.** That release is the
+   one the Mac's sandbox was measured on, and the kit it asks to run again is the Mac's. There the line looks for the
+   Bash of Git for Windows and says what a build can reach.
+4. **There is no `editors` line there.** It lists the editors' ports that the sandbox closes to a command, and on Windows
+   nothing closes them.
+5. **A path in a sentence about git's own folder is spelled with `/`**, as git spells it, and the review is told where its
+   diff is in one spelling.
+6. **On Python 3.9 a TOML manifest is read by its lines**, on a Mac as on Windows, so a new dependency that says `version`
+   counts as a version change there and the build is refused with that reason. That was so before this release. On a PC,
+   Python 3.11 or later avoids it.
