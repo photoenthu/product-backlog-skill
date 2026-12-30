@@ -34,6 +34,7 @@ import factory_triage as triage  # noqa: E402
 import factory_merge as merge  # noqa: E402
 import factory_doors as doors  # noqa: E402
 import new_product_backlog_factory_merge_test as merge_fixtures  # noqa: E402  (records only)
+import support  # noqa: E402
 from support import (folder_locked, fixture_git, git_project, plumbed_commit,  # noqa: E402
                      temporary_work_dir)
 
@@ -47,6 +48,8 @@ TRIAGE = {"at": "2026-12-10T11:00:00Z", "run": "r-triage", "route": "hands-off"}
 def a_job():
     """Enough of a job for day_settled: its name and a place in the registry."""
     return {"due": None, "spec": None, "validate": None, "finish": None}
+
+setUpModule, tearDownModule = support.allow_builds()
 
 
 class Backlog(unittest.TestCase):

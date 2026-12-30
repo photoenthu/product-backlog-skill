@@ -1612,6 +1612,8 @@ def _tail(log, offset: int) -> tuple:
         start = max(offset, size - (TAIL_CHARS * 4 + 4))
         f.seek(start)
         whole = f.read(size - start).decode("utf-8", "replace")
+    if compat.WINDOWS:                  # where a program ends its lines with two characters
+        whole = whole.replace("\r\n", "\n")
     text = whole[-TAIL_CHARS:]
     cut = start > offset or len(whole) > TAIL_CHARS
     return ("".join(c if c in "\n\t" or unicodedata.category(c) != "Cc" else "?" for c in text),

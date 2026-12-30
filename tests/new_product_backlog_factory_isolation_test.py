@@ -238,7 +238,8 @@ data = sys.stdin.read() if "--body-file" in args else ""
 with open(STATE) as f:
     state = json.load(f)
 def git(*a):
-    return subprocess.run(["git", "--git-dir", REMOTE, *a], capture_output=True, text=True,
+    return subprocess.run(["git", "-c", "user.name=GitHub", "-c", "user.email=g@example.invalid",
+                           "--git-dir", REMOTE, *a], capture_output=True, text=True,
                           check=True).stdout.strip()
 def after(name):
     return args[args.index(name) + 1]
@@ -804,7 +805,9 @@ class FullDayIsolationTest(unittest.TestCase):
         main with the branch's tree, made inside the remote (no push, so the
         hook sees nothing)."""
         def bare(*args):
-            return subprocess.run(["git", "--git-dir", str(self.remote), *args],
+            return subprocess.run(["git", "-c", "user.name=GitHub",
+                                   "-c", "user.email=g@example.invalid",
+                                   "--git-dir", str(self.remote), *args],
                                   capture_output=True, text=True, check=True,
                                   timeout=30).stdout.strip()
         squash = bare("commit-tree", f"{head}^{{tree}}", "-p", base,
@@ -1025,7 +1028,9 @@ class FullDayIsolationTest(unittest.TestCase):
                 ticks.now += timedelta(minutes=10)
                 if reached():
                     return
-            self.fail(f"never reached: {what}")
+            state = store.load_state(self.path)
+            self.fail(f"never reached: {what}; {state.get('mergeError')}, {state.get('notNow')}, "
+                      f"{events.recent(self.path, 6)}")
         ticks.now = DAY
         return ticks
 
@@ -1190,7 +1195,9 @@ class FullDayIsolationTest(unittest.TestCase):
                 now += timedelta(minutes=10)
                 if reached():
                     return
-            self.fail(f"never reached: {what}")
+            state = store.load_state(self.path)
+            self.fail(f"never reached: {what}; {state.get('mergeError')}, {state.get('notNow')}, "
+                      f"{events.recent(self.path, 6)}")
 
         def item(name):
             return next(i for i in core.load(self.path)["items"] if i["name"] == name)
@@ -1273,7 +1280,9 @@ class FullDayIsolationTest(unittest.TestCase):
                 now += timedelta(minutes=10)
                 if reached():
                     return
-            self.fail(f"never reached: {what}")
+            state = store.load_state(self.path)
+            self.fail(f"never reached: {what}; {state.get('mergeError')}, {state.get('notNow')}, "
+                      f"{events.recent(self.path, 6)}")
 
         def item():
             return core.get_item(core.load(self.path), "BL-002")

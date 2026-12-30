@@ -26,6 +26,7 @@ import factory_exec as fexec  # noqa: E402
 import factory_git as fgit  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
+import support  # noqa: E402
 from support import (allow_builds, fixture_git, git_project, group_gone,  # noqa: E402
                      plumbed_commit, requires_ps, requires_sandbox, requires_unix,
                      temporary_work_dir, unix_lines)
@@ -171,7 +172,8 @@ class PathsTest(Project):
                 self.assertNotIn(str(self.root), problem)
 
     def test_refused_when_escaped(self):
-        real_root = Path(f"/private/tmp/pbf-{os.getuid()}")
+        real_root = (Path.home() / ".product-backlog-factory" / "tmp" if os.name == "nt"
+                     else Path(f"/private/tmp/pbf-{os.getuid()}"))
         there = real_root.exists()
         for name in (store.WORK_ENV, store.TMP_ENV):
             with self.subTest(unset=name), mock.patch.dict(os.environ):
@@ -191,8 +193,8 @@ class TmpFolderTest(Project):
         first = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         tmp = first["tmp"]
         self.assertTrue(tmp.is_dir())
-        self.assertEqual(os.stat(tmp).st_mode & 0o777, 0o700)
-        self.assertEqual(os.stat(tmp.parent).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(tmp).st_mode & 0o777, support.PRIVATE)
+        self.assertEqual(os.stat(tmp.parent).st_mode & 0o777, support.PRIVATE)
         self.assertEqual(tmp.parent.parent, Path(os.environ[store.TMP_ENV]))
         (tmp / "x").write_text("x")
         second = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
@@ -236,7 +238,7 @@ class TmpFolderTest(Project):
             self.assertEqual(ws.ready_tmp_root(self.backlog), root)
             made = ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         self.assertEqual(made["tmp"].parent.parent, root)
-        self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(root).st_mode & 0o777, support.PRIVATE)
 
     def outside(self):
         """A folder outside every root, with a file and a read-only folder,
@@ -409,10 +411,10 @@ class TmpFolderTest(Project):
                                                               ws.new_token())
                 finally:
                     os.umask(previous)
-                self.assertEqual(os.stat(root).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(root).st_mode & 0o777, support.PRIVATE)
                 for made in (tmp, tmp.parent, folder, home, builds, builds.parent,
                              builds.parent.parent):
-                    self.assertEqual(os.stat(made).st_mode & 0o777, 0o700, made)
+                    self.assertEqual(os.stat(made).st_mode & 0o777, support.PRIVATE, made)
                 ws.remove(self.backlog, "BL-001")
 
     @requires_unix("a folder named by the account's number")
@@ -448,7 +450,7 @@ class MakeTest(Project):
         self.assertEqual(sorted(x.name for x in a["dir"].iterdir()), ["cctmp", "home", "repo"])
         self.assertEqual(list(a["home"].iterdir()), [])
         self.assertEqual(list(a["cctmp"].iterdir()), [])
-        self.assertEqual(os.lstat(a["cctmp"]).st_mode & 0o7777, 0o700)
+        self.assertEqual(os.lstat(a["cctmp"]).st_mode & 0o7777, support.PRIVATE)
         repo = got["repo"]
         self.assertEqual(fgit.current_branch(repo), "factory/BL-001-add-the-thing")
         self.assertEqual(fgit.head_of(repo, "HEAD"), self.base)
@@ -1001,10 +1003,10 @@ with open(out, "w") as f:
         mine = store.item_tmp_dir(self.backlog, "BL-001")
         self.assertEqual(first["tmp"], mine.with_name(f"{mine.name}.{first['token']}")
                          / ws.PASS_TMP)
-        self.assertEqual(os.lstat(first["tmp"].parent).st_mode & 0o777, 0o700)
+        self.assertEqual(os.lstat(first["tmp"].parent).st_mode & 0o777, support.PRIVATE)
         self.assertEqual(first["leftovers"], [])
         for folder in (first["dir"], first["checkout"], first["home"], first["tmp"]):
-            self.assertEqual(os.lstat(folder).st_mode & 0o777, 0o700)
+            self.assertEqual(os.lstat(folder).st_mode & 0o777, support.PRIVATE)
         self.assertEqual(list(first["home"].iterdir()), [])
         self.assertEqual(list(first["tmp"].iterdir()), [])
         self.assertIsNone(ws.pass_problem(first))
@@ -1080,7 +1082,7 @@ class NewPassTest(Project):
         self.addCleanup(self.clear_flags)
 
     def clear_flags(self):
-        for root in (self.work, store.tmp_root()):
+        for root in () if os.name == "nt" else (self.work, store.tmp_root()):
             subprocess.run(["/usr/bin/chflags", "-R", "0", str(root)], capture_output=True,
                            timeout=60)
 
@@ -1254,9 +1256,10 @@ class NewPassTest(Project):
                                     "run": 'echo "$(pwd -P)|$HOME|$TMPDIR" > here.txt'}])
         self.assertIsNone(ws.setup(self.backlog, "BL-001", cfg, folders["checkout"], log,
                                    "mark-1", time.monotonic() + 60, folders=folders))
-        self.assertEqual((folders["checkout"] / "here.txt").read_text().strip(),
-                         f"{os.path.realpath(folders['checkout'])}|{folders['home']}|"
-                         f"{folders['tmp']}")
+        self.assertEqual([support.from_bash(path) for path in
+                          (folders["checkout"] / "here.txt").read_text().strip().split("|")],
+                         [os.path.realpath(folders["checkout"]), str(folders["home"]),
+                          str(folders["tmp"])])
         with self.assertRaises(ValueError):             # only their checkout
             ws.setup(self.backlog, "BL-001", cfg, self.p["dir"], log, "mark-1",
                      time.monotonic() + 60, folders=folders)
@@ -1297,6 +1300,7 @@ class NewPassTest(Project):
                      time.monotonic() + 60, folders=folders)
         self.untouched()
 
+    @requires_unix("ln -s copies in Git's Bash")
     def test_a_command_that_replaces_a_write_folder_ends_the_set(self):
         folders = ws.new_pass(self.backlog, item(), self.head)
         cfg, log = self.setup_cfg([
@@ -1323,7 +1327,7 @@ class CopyConfigTest(Project):
         base = self.commit(self.root, {".gitattributes": "*.txt filter=probe\n",
                                        "data.txt": "old\n"})
         with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as f:
-            f.write(f'[filter "probe"]\n\tsmudge = {smudge}\n\tclean = cat\n'
+            f.write(f'[filter "probe"]\n\tsmudge = {smudge.as_posix()}\n\tclean = cat\n'
                     "\trequired = true\n")
         fixture_git(self.root, "checkout", "-q", "-b", self.BRANCH)
         head = self.commit(self.root, {"data.txt": "new\n"})
@@ -1822,6 +1826,7 @@ class LeftBehindTest(Project):
         ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         self.assertEqual(self.ended(), [])
 
+    @requires_unix("a list of processes")
     def test_a_process_table_that_cannot_be_read_is_an_event_never_a_failure(self):
         ws.make(self.backlog, item(), self.base, self.cfg, ws.new_token())
         with mock.patch.object(fexec._Procs, "pids", side_effect=OSError("no")):

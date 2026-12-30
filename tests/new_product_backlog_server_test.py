@@ -1000,6 +1000,14 @@ class RequestOriginTest(_Served):
     """Only requests addressed to localhost, and no cross-site write."""
 
     def raw(self, method, route, body=None, headers=None):
+        for _ in range(4 if os.name == "nt" else 0):
+            try:
+                return self.raw_once(method, route, body, headers)
+            except ConnectionError:     # a refusal reads no body, and Windows may then
+                pass                    # drop the connection with its answer still in it
+        return self.raw_once(method, route, body, headers)
+
+    def raw_once(self, method, route, body, headers):
         conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
         try:
             data = json.dumps(body).encode() if body is not None else None

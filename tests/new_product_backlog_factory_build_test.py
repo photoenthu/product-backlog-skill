@@ -47,6 +47,7 @@ import factory_runner  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
+import support  # noqa: E402
 from support import (allow_builds, fixture_git, git_project, plumbed_commit,  # noqa: E402
                      requires_ps, requires_sandbox, requires_unix, temporary_work_dir, unix_lines)
 
@@ -2038,6 +2039,7 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(tuple(build.ROLES), core.BUILD_ROLES)
         self.assertEqual(tuple(load_hook().ROLES), tuple(build.ROLES))
 
+    @support.same_prompts
     def test_the_roles_file(self):
         made = build.roles("opus")
         self.assertEqual(list(made), list(core.BUILD_ROLES))
@@ -2107,6 +2109,7 @@ class FullSpecTest(Project):
                                 store.runs_dir(self.backlog) / "run-1" / "result.json",
                                 self.ctx())
 
+    @support.same_prompts
     def test_a_full_build_gets_the_tool_the_roles_the_switches_and_its_prompt(self):
         self.cfg["stages"]["groom"]["yourSteps"] = "off"        # the kept copy is from before
         for complexity, model in (("moderate", "opus"), ("complex", "fable")):
@@ -2132,6 +2135,7 @@ class FullSpecTest(Project):
                 self.assertIsNone(factory._bad_spec_key(spec))
                 self.assertIsNone(factory_runner.env_problem(spec))
 
+    @support.same_prompts
     def test_a_direct_build_gets_none_of_it(self):
         self.cfg["stages"]["groom"]["yourSteps"] = "off"        # the kept copy is from before
         for complexity, cfg in (("simple", full(copy.deepcopy(self.cfg), "moderate", "complex")),
@@ -2193,8 +2197,9 @@ class FullSpecTest(Project):
                     kept = {k: v for k, v in spec.items()
                             if k not in ("prompt", "agentsJson", "cwd", "inputCopy",
                                          "settingsJson", "extraEnv")}
+                    attempt = os.path.dirname(spec["cwd"])
                     kept["settings"] = json.dumps(spec["settingsJson"], sort_keys=True).replace(
-                        os.path.dirname(spec["cwd"]), "<attempt>")
+                        build.rule_path(attempt), "/<attempt>").replace(attempt, "<attempt>")
                     kept["env"] = sorted(spec["extraEnv"])
                     return kept
 
@@ -2454,7 +2459,7 @@ class PrepareTest(Project):
         cctmp = self.copy().parent / "cctmp"
         st = os.lstat(cctmp)
         self.assertTrue(stat.S_ISDIR(st.st_mode))
-        self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(st.st_mode), support.PRIVATE)
 
     def test_a_project_below_the_repositorys_top_level_refuses_before_the_fetch(self):
         # Final review B, I-2: the protected patterns and verify's hidden folder
@@ -2518,8 +2523,9 @@ class PrepareTest(Project):
         self.assertIsNone(self.prepare())
 
     def test_a_sandbox_that_cannot_be_applied_refuses(self):
-        with mock.patch.object(build.fexec, "sandbox_problem", return_value="sandbox-exec exited 1"):
-            self.assertEqual(self.refusal(), ("sandbox", "sandbox-exec exited 1"))
+        name = "shell" if os.name == "nt" else "sandbox"
+        with mock.patch.object(build.fexec, name + "_problem", return_value="it exited 1"):
+            self.assertEqual(self.refusal(), (name, "it exited 1"))
 
     def test_a_fetch_that_fails_refuses(self):
         fixture_git(self.root, "remote", "set-url", "origin", str(self.scratch / "gone.git"))
@@ -2633,6 +2639,7 @@ class PrepareTest(Project):
         make.assert_called_once()
         self.assertEqual(ws.read_meta(self.backlog, "BL-001")["setupFailed"]["base"], new)
 
+    @requires_unix("the sandbox's switch")
     def test_a_changed_setup_or_sandbox_tries_again_at_once(self):
         class Made(Exception):
             pass
@@ -3565,6 +3572,7 @@ class ReplayTest(Project):
             self.assertIsNone(self.shortcut())                   # no strerror: the kind alone
         self.assertEqual(self.events_of("replay-failed")[0]["why"], "PermissionError")
 
+    @requires_unix("names Windows cannot hold")
     def test_many_conflicting_files_and_odd_names_are_bounded_and_plain(self):
         names = [f"src/f{n:02}.py" for n in range(fgit.CONFLICT_PATHS_MAX + 5)]
         odd = "src/0\x1b[2J\u202eodd.py"         # sorts first: inside every cut
@@ -3954,7 +3962,8 @@ class Validated(Project):
         if again:
             shutil.copytree(kept, attempt, symlinks=True)
         elif os.path.isdir(attempt) and not os.path.islink(attempt):
-            shutil.rmtree(kept, ignore_errors=True)
+            if os.path.lexists(kept):
+                support.remove_tree(kept)
             shutil.copytree(attempt, kept, symlinks=True)
         return build.build_validate(result or built(), copy.deepcopy(self.item),
                                     self.ctx(denials=list(denials), **ctx))
@@ -6124,6 +6133,7 @@ class RolePromptTest(unittest.TestCase):
                           "Only committed work counts"):
                 self.assertIn(words, text)
 
+    @support.same_prompts
     def test_in_notes_each_text_is_release_0_18_1(self):
         for role in ("implementer", "reviewer"):
             self.assertEqual(self.raw(role), prompt_0_18_1(f"build_agents/{role}"), role)
@@ -6801,8 +6811,7 @@ class TickTest(Project):
         the real binary; the runner ends it."""
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
-        fake = folder / "claude"
-        fake.write_text("\n".join([
+        return support.program(folder / "claude", "\n".join([
             "#!" + sys.executable, "import json, time",
             "def emit(obj):", "    print(json.dumps(obj), flush=True)",
             'emit({"type": "system", "subtype": "init", "apiKeySource": "none",',
@@ -6812,8 +6821,6 @@ class TickTest(Project):
                 '"remote_agent",',
                 '      "subagent_type": "architect", "is_backgrounded": False, "spawn_depth": 1})',
                 "time.sleep(60)")), ""]))
-        fake.chmod(0o755)
-        return fake
 
     def test_a_full_build_whose_totals_name_a_type_no_line_showed_is_a_hold(self):
         # Wave 2, B1: totals the lines do not bear out are the CLI's doing.
@@ -7257,6 +7264,7 @@ def load_kit():
     return module
 
 
+@requires_unix("the kit measures the Mac's sandbox")
 class MeasurementKitTest(unittest.TestCase):
     """The kit that measures a build's sandbox again by hand. prepare runs
     here in a temporary folder, with every program it starts checked to be

@@ -3421,6 +3421,7 @@ class InstructionTextsTest(unittest.TestCase):
         self.assertEqual(held(PROMPTS_NOTES), sorted(MOVED))
         self.assertEqual(held(PROMPTS_0_18_1), sorted(set(FILLED) - set(MOVED)))
 
+    @support.same_prompts
     def test_the_two_modes_differ_exactly_at_the_parts(self):
         # What the 0.18.1 copy of the review prompt was for: in `notes` a
         # prompt holds nothing of the instruction edit. Each filling is the

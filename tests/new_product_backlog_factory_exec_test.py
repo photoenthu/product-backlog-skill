@@ -488,7 +488,7 @@ class RunTest(Folder):
         self.assertEqual((done["exit"], done["tail"]), (3, "broken\n"))
 
     def test_the_environment_is_only_what_was_given(self):
-        done = self.run_line("env")
+        done = self.run_line("env | cut -c1-40")     # PATH alone can fill the tail
         names = sorted(line.split("=", 1)[0] for line in done["tail"].splitlines()
                        if "=" in line)
         for name in ("HOME", "LANG", "PATH", "TMPDIR"):

@@ -432,6 +432,7 @@ class HookTest(unittest.TestCase):
                 done = self.call(command)
                 self.assertEqual((done.returncode, done.stderr), (0, b""))
 
+    @unittest.skipIf(os.name == "nt", "a Mac's answer")
     def test_a_mac_has_no_such_tasks(self):
         self.assertEqual(self.call("schtasks /Query", there=False).returncode, 0)
 

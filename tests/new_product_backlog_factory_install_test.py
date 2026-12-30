@@ -2056,6 +2056,7 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual([n for n in names if n in BUILD_LINES], ["workspace"])
         self.assertEqual(names[-1], "workspace")
 
+    @requires_unix("what a sandbox would refuse")
     def test_while_build_is_off_a_set_command_shows_the_preflight_as_a_note(self):
         # Set-up reads this line to propose workspace.read before build is on.
         self.configure(build="off")
@@ -2383,14 +2384,15 @@ class BuildDoctorTest(unittest.TestCase):
         check = self.line("verify")
         self.assertPass(check)
         path = install._short_path(install.job_env(str(self.claude))["PATH"])
-        self.assertEqual(check["detail"], f"1 command: tests; the commands get the launchd "
-                                          f"job's PATH ({path})")
+        self.assertEqual(check["detail"], f"1 command: tests; the commands get "
+                                          f"{install.JOBS_PATH} ({path})")
 
     def test_the_path_is_shortened_under_the_home_folder(self):
         home = str(Path.home())
         self.assertEqual(install._short_path(f"{home}/.local/bin:/usr/bin:{home}"),
                          "~/.local/bin:/usr/bin:~")
 
+    @requires_unix("the sandbox's switch")
     def test_verify_unconfined_is_a_note(self):
         self.configure(sandbox="off")
         check = self.line("verify")

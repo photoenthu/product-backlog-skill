@@ -19,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS))
 import core  # noqa: E402
 import factory  # noqa: E402
 import factory_decisions as decisions  # noqa: E402
+import support  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_intake as intake  # noqa: E402
 import factory_note as note  # noqa: E402
@@ -38,6 +39,8 @@ def hands_free(cfg, settled_by="factory", **modes):
     cfg["stages"]["wireframe"]["mode"] = "off"
     cfg["decisions"]["settledBy"] = settled_by
     return cfg
+
+setUpModule, tearDownModule = support.allow_builds()
 
 
 class QuestionTest(unittest.TestCase):

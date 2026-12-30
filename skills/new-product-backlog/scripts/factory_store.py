@@ -381,8 +381,13 @@ NO_BUILDS_HERE = ("Windows has no sealed-off area for a build, so building, revi
 def builds_here(cfg) -> bool:
     """Whether the factory may build on this computer. A build runs what a
     model wrote, and Windows has no sandbox to hold it, so there it takes the
-    operator's own word (stages.build.unsandboxed)."""
-    return not compat.WINDOWS or cfg["stages"]["build"].get("unsandboxed") is True
+    operator's own word (stages.build.unsandboxed). A config with no such
+    block, as stage_mode may be given, has none."""
+    if not compat.WINDOWS:
+        return True
+    stages = cfg.get("stages") if isinstance(cfg, dict) else None
+    build = stages.get("build") if isinstance(stages, dict) else None
+    return isinstance(build, dict) and build.get("unsandboxed") is True
 
 
 def sandboxed(cfg) -> bool:

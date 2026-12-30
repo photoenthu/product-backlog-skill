@@ -79,6 +79,13 @@ def allow_builds() -> tuple:
     return allowed.start, allowed.stop
 
 
+# What a folder of mode 0700 shows: Windows has no such mode.
+PRIVATE = 0o777 if os.name == "nt" else 0o700
+# A test that compares a prompt with its file: on Windows three of them have a
+# part of their own (factory_stages.WINDOWS_PROMPTS).
+same_prompts = mock.patch("factory_stages.WINDOWS_PROMPTS", ())
+
+
 # A test about a step that only runs where the factory may build: on Windows the
 # operator has to allow that first (factory_store.builds_here).
 builds_here = mock.patch("factory_store.builds_here", lambda cfg: True)
@@ -106,7 +113,9 @@ def remove_tree(folder) -> None:
 def group_gone(pid) -> bool:
     """Whether nothing is left of the process group `pid`, waiting up to 5
     seconds: a member that was just ended is briefly a zombie, for which macOS
-    answers EPERM."""
+    answers EPERM. Windows has no such group: there it is the process."""
+    if os.name == "nt":
+        return pid_gone(pid)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         try:
@@ -154,6 +163,14 @@ def hangs(pidfile) -> str:
     return (f"#!{sys.executable}\nimport subprocess, sys, time\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
             f"open({str(pidfile)!r}, 'w').write(str(child.pid))\ntime.sleep(300)\n")
+
+
+def from_bash(path: str) -> str:
+    """A path as Git's Bash prints it on Windows (/c/Users/x), as this computer
+    writes it."""
+    if os.name == "nt" and path[:1] == "/" and path[2:3] == "/":
+        return f"{path[1].upper()}:{path[2:]}".replace("/", "\\")
+    return path
 
 
 def home_env(folder) -> dict:
@@ -285,6 +302,7 @@ GIT_TIMEOUT = 60
 # No upkeep either: git starts it in the background, where it writes into a folder
 # the test is copying or removing.
 GLOBAL_CONFIG = ("[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n"
+                 + ("\tlongpaths = true\n" if os.name == "nt" else "") +
                  "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 
@@ -326,6 +344,7 @@ def plumbed_commit(root, parent, files=None, remove=(), links=None, message="plu
         def git(*args, data=None):
             done = subprocess.run(["git", "-C", str(root), "-c", "core.precomposeunicode=false",
                                    "-c", "core.protectNTFS=false",
+                                   "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                    *args], capture_output=True, env=env, input=data,
                                   timeout=GIT_TIMEOUT)
             if done.returncode != 0:

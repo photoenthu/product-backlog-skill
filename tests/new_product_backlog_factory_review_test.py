@@ -36,7 +36,8 @@ import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
-from support import (allow_builds, fixture_git, git_project, plumbed_commit,  # noqa: E402
+import support  # noqa: E402
+from support import (requires_unix, allow_builds, fixture_git, git_project, plumbed_commit,  # noqa: E402
                      temporary_work_dir, unix_lines)
 
 setUpModule, tearDownModule = allow_builds()
@@ -1853,6 +1854,7 @@ class WithheldTest(Project):
         self.assertEqual(self.shown(payload), {"src/thing.py": "omitted"})
         self.assert_escalated(answer, "no diff")
 
+    @requires_unix("Windows hands git a name as text")
     def test_a_rename_to_a_name_git_cannot_be_given_back_is_withheld(self):
         # Minor 1, the re-review's case: the new name is not valid UTF-8, so
         # the diff matches only the old name and shows its deletion.

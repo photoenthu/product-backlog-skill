@@ -43,6 +43,7 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_verify as verify  # noqa: E402
 import factory_workspace as ws  # noqa: E402
+import support  # noqa: E402
 from support import (allow_builds, fixture_git, git_project, requires_ps,  # noqa: E402
                      requires_sandbox, requires_unix, temporary_work_dir, unix_lines)
 
@@ -585,7 +586,7 @@ class BaseTestsTest(Project):
 
     def branch(self, base_check, new_check, new_src):
         self.configure(commands=[command("check", "sh tests/check.sh")],
-                       setup=[command("seen", f"cat tests/check.sh >> {self.out}")])
+                       setup=[command("seen", f"cat tests/check.sh >> {self.out.as_posix()}")])
         self.make_branch({"tests/check.sh": new_check, "src.txt": new_src},
                          base_files={"tests/check.sh": base_check, "src.txt": "old\n"},
                          tests_changed=["tests/check.sh"])
@@ -624,8 +625,8 @@ class BaseTestsTest(Project):
         self.assertEqual(self.out.read_text(), "grep -q absent src.txt\n")
 
     def test_a_test_file_the_build_deleted_comes_back_in_the_second_pass(self):
-        probe = (f"if test -f tests/old.sh; then echo present >> {self.out}; "
-                 f"else echo absent >> {self.out}; fi")
+        probe = (f"if test -f tests/old.sh; then echo present >> {self.out.as_posix()}; "
+                 f"else echo absent >> {self.out.as_posix()}; fi")
         self.configure(commands=[command("probe", probe)])
         self.make_branch({"src.txt": "new\n"}, base_files={"tests/old.sh": "true\n"},
                          tests_changed=["tests/old.sh"], remove=["tests/old.sh"])
@@ -840,7 +841,7 @@ class FreshFoldersTest(Project):
              "else echo fresh >> {out}; fi; touch \"$HOME/mark\" \"$TMPDIR/mark\"")
 
     def test_nothing_in_home_or_tmpdir_reaches_the_next_pass_or_attempt(self):
-        self.configure(commands=[command("probe", self.PROBE.format(out=self.out))])
+        self.configure(commands=[command("probe", self.PROBE.format(out=self.out.as_posix()))])
         self.changed_test()
         self.tick()
         self.assertEqual(self.factory_obj()["verify"]["baseTests"], "pass")
@@ -855,7 +856,7 @@ class FreshFoldersTest(Project):
         self.assertFalse(first["tmp"].parent.exists())
 
     def test_each_pass_has_its_own_names_and_the_build_folders_are_left_alone(self):
-        self.configure(commands=[command("where", f"echo \"$HOME $TMPDIR $PWD\" >> {self.out}")])
+        self.configure(commands=[command("where", f"echo \"$HOME $TMPDIR $PWD\" >> {self.out.as_posix()}")])
         self.changed_test()
         p = self.paths()
         attempt = ws.attempt_paths(self.backlog, "BL-001", ws.new_token())
@@ -864,7 +865,7 @@ class FreshFoldersTest(Project):
         self.tick()
         lines = self.out.read_text().splitlines()
         self.assertEqual(len(lines), 2)
-        homes, tmps, cwds = zip(*(line.split(" ") for line in lines))
+        homes, tmps, cwds = zip(*(map(support.from_bash, line.split(" ")) for line in lines))
         self.assertEqual(len(set(homes)), 2)
         self.assertEqual(len(set(tmps)), 2)
         self.assertEqual(len(set(cwds)), 2)
@@ -908,6 +909,7 @@ class FreshFoldersTest(Project):
         self.assertFalse(self.paths()["dir"].exists())
         self.assertEqual(self.pass_tmps(), [])
 
+    @requires_unix("ln -s copies in Git's Bash")
     def test_a_replaced_home_ends_the_pass_as_the_builds_failure(self):
         outside = self.scratch / "outside"
         outside.mkdir()
@@ -1505,11 +1507,11 @@ class SandboxOffTest(Project):
         names = {line.split("=", 1)[0]: line.split("=", 1)[1]
                  for line in (folders["home"] / "env.txt").read_text().splitlines()
                  if "=" in line}
-        self.assertEqual(names["HOME"], str(folders["home"]))
-        self.assertEqual(names["TMPDIR"], str(folders["tmp"]))
+        self.assertEqual(support.from_bash(names["HOME"]), str(folders["home"]))
+        self.assertEqual(support.from_bash(names["TMPDIR"]), str(folders["tmp"]))
         self.assertNotIn("SECRET_TOKEN", names)
-        entries = names["PATH"].split(os.pathsep)
-        self.assertTrue(entries and all(os.path.isabs(e) for e in entries))
+        entries = names["PATH"].split(":")           # as the shell has it, on Windows too
+        self.assertTrue(entries and all(e.startswith("/") for e in entries))
 
 
 @requires_sandbox
@@ -1711,9 +1713,10 @@ class PrepareTest(Project):
     def test_a_refusal_is_no_attempt_and_sets_verify_aside(self):
         self.make_branch({"src/thing.py": "THING = 1\n"})
         self.configure(sandbox="on")
-        with mock.patch.object(verify.fexec, "sandbox_problem", return_value="no sandbox"):
+        name = "shell" if os.name == "nt" else "sandbox"
+        with mock.patch.object(verify.fexec, name + "_problem", return_value="not here"):
             result = self.tick()
-        self.assertEqual((result["outcome"], result["detail"]), ("sandbox", "no sandbox"))
+        self.assertEqual((result["outcome"], result["detail"]), (name, "not here"))
         self.assertEqual(self.factory_obj()["attempts"], {})
 
     def failure(self, item):

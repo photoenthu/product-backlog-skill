@@ -1200,6 +1200,7 @@ class TmpFolderTest(_Project):
                     with self.assertRaises(ValueError):
                         store.item_tmp_dir(self.path, bad)
 
+    @support.requires_unix("a unix socket's path")
     def test_the_production_path_is_short(self):
         with self.environ(), mock.patch.object(store, "project_key", return_value="f" * 64):
             self.assertLessEqual(len(str(store.item_tmp_dir(self.path, "BL-9999"))), 40)
