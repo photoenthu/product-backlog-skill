@@ -38,4 +38,4 @@
 ### Task 6: tests
 
 - [x] The seven files on Windows; the new classes in `new_product_backlog_factory_on_windows_test.py`.
-- [ ] Read what the machines say and mend it until every file passes.
+- [x] Read what the machines say and mend it until every file passes.

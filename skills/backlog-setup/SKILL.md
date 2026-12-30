@@ -561,7 +561,9 @@ Then report, briefly:
     and with merging off. Every computer of the project needs plugin 0.33.0 or later before
     that. Name what is still missing: a git remote called what `git.remote` in the factory's
     settings says, test commands in those settings, and a command there that Step 7 found does
-    not run on this PC (often `python3`). Then `factory doctor` checks the rest;
+    not run on this PC (often `python3`; the settings are shared, so the Mac has to have the new
+    name too). The switch comes last: where the settings have `build` on already, it starts
+    building. Then `factory doctor` checks the rest;
   - that Telegram is optional and is set up in their own terminal (on Windows, PowerShell or
     Windows Terminal, not Git Bash): `factory telegram "<store>"
     setup`, then `test`, then `install`, with a new bot for each computer.
