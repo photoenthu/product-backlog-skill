@@ -23,6 +23,7 @@ import core  # noqa: E402
 import factory_deploy as deploy  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_store as store  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
 SHA, OTHER = "a" * 40, "b" * 40
@@ -259,6 +260,7 @@ class AfterTest(unittest.TestCase):
             self.assertEqual(deploy.after(state, [], config(), "o/r", NOW), [])
 
 
+@support.builds_here
 class GoOnTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

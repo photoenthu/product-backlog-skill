@@ -34,6 +34,7 @@ import factory_merge  # noqa: E402
 import factory_store as store  # noqa: E402
 import server  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 29, 9, 0, tzinfo=timezone.utc)
 AT = store.iso(NOW)
@@ -256,6 +257,7 @@ class FactoryTest(Rows):
         intake.review(self.path, "BL-001", "remove", NOW, "s")
         self.assertNotIn("factory", self.item())
 
+    @support.builds_here
     def test_a_build_being_prepared_does_not_start(self):
         self.add("build")
         runs, _ = self.tick(lambda *a: self.run_("edit", self.path, "BL-001", "--manual"))

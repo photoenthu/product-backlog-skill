@@ -154,10 +154,12 @@ _WIN_SEGMENT = r"[^\s\\/'\"`<>(),;:|?*]+"
 _WIN_PATH = rf"(?<![A-Za-z0-9])(?:[A-Za-z]:|\\\\{_WIN_SEGMENT})(?:[\\/]+{_WIN_SEGMENT})+[\\/]*"
 
 
-def _win_paths():
-    home = re.escape(_own_home()).replace(r"\\", r"[\\/]+") if compat.WINDOWS else ""
-    return re.compile((rf"{home}(?![\w-])(?:[\\/]+{_WIN_SEGMENT})*[\\/]*|" if home else "")
-                      + _WIN_PATH, re.I)
+def _win_paths(root=None):
+    named = [str(root).rstrip("/\\") if root is not None else "", _own_home()]
+    named = [re.escape(place).replace(r"\\", r"[\\/]+") for place in named
+             if place and compat.WINDOWS]
+    return re.compile("".join(rf"{place}(?![\w-])(?:[\\/]+{_WIN_SEGMENT})*[\\/]*|"
+                              for place in named) + _WIN_PATH, re.I)
 
 
 def _short(match) -> str:
@@ -190,6 +192,8 @@ def cut_local_paths(text: str, root=None) -> str:
     repository's own). A home folder alone leaves the ellipsis and no account
     name. For a drawing, where "/settings/account" is an address of the
     product and part of what the operator approves."""
+    if compat.WINDOWS:                  # whole, before a part of one looks like another path
+        text = _win_paths(root).sub(_short, text)
     folders, homes, home = _LOCAL_FOLDERS, _USERS, _own_home()
     if root is not None and str(root).strip("/"):
         folders = re.escape(str(root).rstrip("/")) + r"(?![\w-])|" + folders

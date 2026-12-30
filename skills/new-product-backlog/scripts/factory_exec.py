@@ -746,7 +746,7 @@ def hide_problem(entry) -> str | None:
     The reason never names the entry."""
     if not isinstance(entry, str):
         return "must be a string"
-    if not (entry == "~" or entry.startswith("~/") or os.path.isabs(entry)):
+    if not (entry == "~" or entry.startswith(("~/", "/")) or os.path.isabs(entry)):
         return "must be ~/..., or absolute"
     if any(c in '"\\' or unicodedata.category(c) == "Cc" for c in entry):
         return "must not hold a double quote, a backslash or a control character"

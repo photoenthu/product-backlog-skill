@@ -43,6 +43,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
 from support import folder_locked, group_gone, requires_ps, temporary_work_dir, requires_unix  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -385,6 +386,10 @@ class RecoverTest(Project):
         self.assertEqual(self.types(), ["run-abandoned"])
 
 
+# On Windows the job's launcher trims its log, while nothing writes in it.
+LOG_LEFT = factory.LAUNCHD_LOG_MAX + 1 if os.name == "nt" else factory.LAUNCHD_LOG_KEEP
+
+
 class UpkeepTest(Project):
     def old_event(self):
         events.append(self.path, "run-finished", stage="probe", outcome="ok",
@@ -407,7 +412,7 @@ class UpkeepTest(Project):
         self.assertTrue((store.factory_dir(self.path) / "events-2026-08.jsonl.gz").exists())
         self.assertFalse(old.exists())
         self.assertTrue(new.exists())
-        self.assertEqual(log.stat().st_size, factory.LAUNCHD_LOG_KEEP)
+        self.assertEqual(log.stat().st_size, LOG_LEFT)
         self.assertIn("log-compressed", self.types())
         self.assertEqual(self.state()["lastUpkeepDay"], "2026-12-14")
 
@@ -428,7 +433,7 @@ class UpkeepTest(Project):
         self.assertEqual(self.tick()["outcome"], "idle")
         self.assertIn("upkeep-failed", self.types())
         self.assertFalse(old.exists())
-        self.assertEqual(log.stat().st_size, factory.LAUNCHD_LOG_KEEP)
+        self.assertEqual(log.stat().st_size, LOG_LEFT)
         self.assertEqual(self.state()["lastUpkeepDay"], "2026-12-14")
 
 
@@ -436,6 +441,7 @@ class UpkeepFailureTest(Project):
     def failures(self):
         return [e for e in events.recent(self.path, 50) if e["type"] == "upkeep-failed"]
 
+    @support.requires_unix("the job's launcher trims its log on Windows")
     def test_a_failed_log_trim_is_reported(self):
         log = store.launchd_log_path(self.path)
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -979,6 +985,7 @@ class CommitTest(Project):
                          sorted([" M src/a.py", "M  src/b.py", "?? notes.txt"]))
 
 
+@support.builds_here
 class CommitFailedTest(Project):
     """A launcher commit that git refuses (a pre-commit hook that exits 1)
     is visible: one commit-failed event when the reason changes, the last
@@ -1733,6 +1740,7 @@ class RecordTest(Project):
     def item(self, item_id):
         return core.get_item(core.load(self.path), item_id)
 
+    @support.builds_here
     def test_a_record_set_at_groom_survives_two_transitions_and_a_failure(self):
         stages = {"groom": answering({"stage": "triage", "factory": {"groom": GROOM}}),
                   "triage": handler("build"), "build": handler("verify")}
@@ -7785,6 +7793,7 @@ class CodeStageEndTest(Clocked):
         self.assertLess(took[0], 10)
         self.assertEqual(self.of_type("run-finished")[-1]["outcome"], "stopped")
 
+    @support.requires_unix("release 3: a command on Windows")
     def test_a_stop_the_handler_swallows_is_still_stopped(self):
         def run(item, cfg, ctx):
             store.set_stop(self.path, "test", NOW)
@@ -7800,6 +7809,7 @@ class CodeStageEndTest(Clocked):
         self.assertEqual(self.factory_of(self.a), {
             "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
 
+    @support.requires_unix("release 3: a command on Windows")
     def test_an_interruption_ends_the_command_and_no_further_command_runs(self):
         marker = self.work / "second-ran"
         took = []
@@ -7843,6 +7853,7 @@ class CodeStageEndTest(Clocked):
             return {"passed": True}
         return run, ran
 
+    @support.requires_unix("release 3: a command on Windows")
     def test_the_wall_clock_past_the_limit_ends_it_between_short_commands(self):
         marker = self.work / "third-ran"
         with self.moving_clock() as current:
@@ -7887,6 +7898,7 @@ class CodeStageEndTest(Clocked):
         self.assertNotIn("stage-failed", self.types())
 
 
+    @support.requires_unix("release 3: a command on Windows")
     def test_an_interruption_found_at_a_command_start_is_saved_before_the_kill(self):
         on_disk = []
         real_kill = factory._kill_run

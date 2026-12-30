@@ -20,6 +20,7 @@ import factory_merge as merge  # noqa: E402
 import factory_risk as risk  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
+import support  # noqa: E402
 
 HEAD = "2" * 40
 DOOR = {"name": "auth", "matched": "word login"}
@@ -201,6 +202,7 @@ class RaisedTest(unittest.TestCase):
                 asks.risk_point(bad, config())
 
 
+@support.builds_here
 class GatesTest(unittest.TestCase):
     """merge.upTo at a level."""
 

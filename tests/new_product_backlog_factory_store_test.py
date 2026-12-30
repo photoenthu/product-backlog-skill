@@ -1644,6 +1644,7 @@ class EditorRegistryTest(_Machine):
         self.assertFalse((self.machine / "editors").exists())
         self.assertEqual(store.editor_ports(), [8765])
 
+    @requires_unix("no sandbox reads the editors' notes on Windows")
     def test_register_and_unregister(self):
         self.assertTrue(store.register_editor(9100))
         self.assertEqual((self.machine / "editors" / "9100").read_text(), f"{os.getpid()}\n")
@@ -1713,6 +1714,7 @@ class EditorRegistryTest(_Machine):
         child.wait()                                # reaped: the pid is certainly free
         return child.pid
 
+    @requires_unix("no sandbox reads the editors' notes on Windows")
     def test_register_prunes_the_notes_of_editors_that_are_gone(self):
         folder = self.machine / "editors"
         folder.mkdir(parents=True)
@@ -1778,6 +1780,7 @@ class EditorRegistryTest(_Machine):
             self.assertTrue(store.register_editor(9100))
         self.assertEqual(sorted(os.listdir(folder)), ["9001", "9100"])
 
+    @requires_unix("no sandbox reads the editors' notes on Windows")
     def test_a_prune_that_fails_does_not_stop_the_note(self):
         with mock.patch.object(store, "_prune_editors", side_effect=RuntimeError("odd")):
             self.assertTrue(store.register_editor(9100))

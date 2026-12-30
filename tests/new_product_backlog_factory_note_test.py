@@ -1359,7 +1359,7 @@ class LookTest(Project):
         self.trouble()
         self.assert_no_run_is_paid_for()
 
-    @unittest.skipIf(os.geteuid() == 0, "root opens any file")
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root opens any file")
     def test_a_file_without_permissions_costs_no_run(self):
         self.store_record()
         self.trouble()

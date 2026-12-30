@@ -39,6 +39,7 @@ import factory_steps as steps  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
 from support import run_tab, temporary_work_dir  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 27, 9, 0, tzinfo=timezone.utc)
 AT = store.iso(NOW)
@@ -388,6 +389,7 @@ class ActTest(Rows):
             self.refused("cannot be read", self.close)
 
 
+@support.builds_here
 class WaitTest(Rows):
     """No build starts past a step, whatever way the item came to build."""
 

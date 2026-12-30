@@ -34,6 +34,7 @@ import factory_review as review  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 from support import git_project, run_tab, temporary_work_dir  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 27, 9, 0, tzinfo=timezone.utc)
 AT = store.iso(NOW)
@@ -537,6 +538,7 @@ class OriginTest(Rows):
         order = sorted(self.data()["items"], key=intake._order)
         self.assertEqual([i["id"] for i in order], [c, b, a])
 
+    @support.builds_here
     def test_the_operator_merges_it_whatever_the_settings(self):
         # A change that passes every other gate.
         head = "a" * 40

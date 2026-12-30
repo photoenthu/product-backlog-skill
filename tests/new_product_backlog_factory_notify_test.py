@@ -42,6 +42,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
 from support import requires_node, run_tab, temporary_work_dir  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 15, 0, 0, tzinfo=timezone.utc)   # 10:00 in New York
 RAISED = store.iso(NOW - timedelta(hours=1))
@@ -2334,6 +2335,7 @@ class PullRequestAlertTest(unittest.TestCase):
                          "proj: BL-001 Add the guide is built. 1 thing to look at before you "
                          "push it.")
 
+    @support.builds_here
     def test_none_while_the_tick_pushes_it_itself(self):
         # Build mode on and nothing holds it: the next tick pushes it, so it
         # is not yet the operator's to push, whoever merges it later.

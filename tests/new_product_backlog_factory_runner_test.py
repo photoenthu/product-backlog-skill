@@ -198,6 +198,16 @@ emit(out)
 """
 
 
+def env_problem(spec):
+    """runner.env_problem, with the absolute paths of these tests as this
+    computer writes them."""
+    extra = spec["extraEnv"]
+    if os.name == "nt" and isinstance(extra, dict):
+        spec = {"extraEnv": {key: "C:" + value if isinstance(value, str) and value[:1] == "/"
+                             else value for key, value in extra.items()}}
+    return runner.env_problem(spec)
+
+
 class NoRealRunsTest(unittest.TestCase):
     def test_a_spec_that_names_no_binary_is_refused_and_no_process_starts(self):
         spec = {"prompt": "hello", "model": "haiku", "maxTurns": 1, "maxBudgetUsd": 0.25,
@@ -452,12 +462,12 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(runner.env_problem({"extraEnv": {
             runner.RUN_ENV: "20261222T101010Z-build-BL-001"}}))
         self.assertIsNone(runner.env_problem({}))
-        self.assertIsNone(runner.env_problem({"extraEnv": {}}))
-        self.assertIsNone(runner.env_problem({"extraEnv": ok}))
-        self.assertIsNone(runner.env_problem({"extraEnv": {"GIT_AUTHOR_NAME": "x" * 200}}))
+        self.assertIsNone(env_problem({"extraEnv": {}}))
+        self.assertIsNone(env_problem({"extraEnv": ok}))
+        self.assertIsNone(env_problem({"extraEnv": {"GIT_AUTHOR_NAME": "x" * 200}}))
         # The attempt's own folder is a path, and may be longer than a name.
         self.assertEqual(runner.EXTRA_PATH_MAX, 1024)
-        self.assertIsNone(runner.env_problem({"extraEnv": {
+        self.assertIsNone(env_problem({"extraEnv": {
             runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1021}}))
         for bad in ({runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1022},
                     {runner.CLAUDE_TMP_ENV: "relative/cctmp"},
@@ -466,14 +476,14 @@ class RunnerTest(unittest.TestCase):
                     # failed to encode the environment.
                     {"GIT_AUTHOR_NAME": "a\ud800b"}, {runner.CLAUDE_TMP_ENV: "/w/\udcff"}):
             with self.subTest(bad=bad):
-                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+                self.assertIsInstance(env_problem({"extraEnv": bad}), str)
         # npm's cache in a build is a folder of the attempt too: held as the
         # attempt's own folder is, an absolute path of at most EXTRA_PATH_MAX.
         self.assertEqual(runner.NPM_CACHE_ENV, "npm_config_cache")
         tmp = {runner.CLAUDE_TMP_ENV: "/w/cctmp"}
-        self.assertIsNone(runner.env_problem({"extraEnv": dict(
+        self.assertIsNone(env_problem({"extraEnv": dict(
             tmp, **{runner.NPM_CACHE_ENV: "/w/cctmp/claude-501/npm-cache"})}))
-        self.assertIsNone(runner.env_problem({"extraEnv": {
+        self.assertIsNone(env_problem({"extraEnv": {
             runner.CLAUDE_TMP_ENV: "/w", runner.NPM_CACHE_ENV: "/w/" + "x" * 1021}}))
         for bad in ({runner.NPM_CACHE_ENV: "/w/cctmp/" + "x" * 1016},
                     {runner.NPM_CACHE_ENV: "cctmp/npm-cache"},
@@ -484,7 +494,7 @@ class RunnerTest(unittest.TestCase):
                     {"npm_config_registry": "https://registry.example.invalid/"},
                     {"NPM_CONFIG_CACHE": "/w/cctmp/cache"}):
             with self.subTest(bad=bad):
-                self.assertIsInstance(runner.env_problem({"extraEnv": dict(tmp, **bad)}), str)
+                self.assertIsInstance(env_problem({"extraEnv": dict(tmp, **bad)}), str)
         for bad in ({"HOME": "/h"}, {"GIT_DIR": "/x"}, dict(ok, PATH="/p"),
                     {"GIT_AUTHOR_NAME": "a\nb"}, {"GIT_AUTHOR_NAME": "a\rb"},
                     {"GIT_AUTHOR_NAME": "a\x00b"}, {"GIT_AUTHOR_NAME": "a\x7fb"},
@@ -492,10 +502,10 @@ class RunnerTest(unittest.TestCase):
                     {"GIT_AUTHOR_NAME": "x" * 201}, {"GIT_AUTHOR_NAME": 1},
                     {"GIT_AUTHOR_NAME": None}):
             with self.subTest(bad=bad):
-                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+                self.assertIsInstance(env_problem({"extraEnv": bad}), str)
         for bad in (None, [], "GIT_AUTHOR_NAME=x"):
             with self.subTest(bad=bad):
-                self.assertIsInstance(runner.env_problem({"extraEnv": bad}), str)
+                self.assertIsInstance(env_problem({"extraEnv": bad}), str)
 
     def test_npms_cache_is_held_to_the_runs_own_temporary_folder(self):
         # A spec is a handler's, and a handler is foreign code: the cache it
@@ -504,7 +514,7 @@ class RunnerTest(unittest.TestCase):
         cache, tmp = runner.NPM_CACHE_ENV, runner.CLAUDE_TMP_ENV
 
         def problem(**extra):
-            return runner.env_problem({"extraEnv": extra})
+            return env_problem({"extraEnv": extra})
 
         for good in ("/w/cctmp/claude-501/npm-cache", "/w/cctmp/c", "/w/cctmp/a/../b",
                      "/w/cctmp//c/", "/w/cctmp/./c"):
@@ -728,12 +738,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(runner.run(self.spec())["startError"])
         self.assertIsNone(runner.run(self.spec("sleep", timeoutSeconds=1))["startError"])
 
-    def alive(self, pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+    alive = staticmethod(support.running)
 
     def assert_gone(self, *pids):
         deadline = time.time() + 3

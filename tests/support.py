@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -60,6 +61,11 @@ requires_sandbox = unittest.skipUnless(
 # needs a right on Windows): the reason is what the report shows.
 def requires_unix(reason: str):
     return unittest.skipIf(os.name == "nt", reason)
+
+
+# A test about a step that only runs where the factory may build: on Windows the
+# operator has to allow that first (factory_store.builds_here).
+builds_here = mock.patch("factory_store.builds_here", lambda cfg: True)
 
 
 def remove_tree(folder) -> None:
@@ -110,6 +116,11 @@ def pid_gone(pid: int, seconds: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+def running(pid: int) -> bool:
+    """Whether process `pid` is there now."""
+    return not pid_gone(pid, 0 if os.name == "nt" else 0.01)
 
 
 def hangs(pidfile) -> str:

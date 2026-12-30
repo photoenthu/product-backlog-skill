@@ -45,6 +45,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_telegram_setup as tsetup  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
+import support  # noqa: E402
 from support import folder_locked, home_env, temporary_work_dir, requires_unix  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
@@ -1786,7 +1787,8 @@ class SetupTest(Operator):
         self.assertEqual(telegram.load_secret(), {
             "version": 1, "token": TOKEN, "senderId": 4242, "chatId": 5151,
             "botUsername": "factory_test_bot", "botId": 123456789, "api": self.fake.api})
-        self.assertEqual(stat.S_IMODE(telegram.secret_path().stat().st_mode), 0o600)
+        if os.name != "nt":             # Windows has no such mode
+            self.assertEqual(stat.S_IMODE(telegram.secret_path().stat().st_mode), 0o600)
         state = telegram.load_reader_state()
         self.assertEqual(state["offset"], self.pushed[0] + 1)
         store.parse_iso(state["offsetAt"])                      # written beside it
@@ -1841,6 +1843,7 @@ class SetupTest(Operator):
         self.assertEqual(self.prompts[-1], "Is this you? [y/N] ")
         self.assert_nothing_saved()
 
+    @support.requires_unix("a terminal's line; keys are read one by one on Windows")
     def test_the_default_question_waits_ten_minutes_at_most(self):
         self.assertEqual(tsetup.ASK_SECONDS, 600)
         read_end, write_end = os.pipe()
@@ -1880,6 +1883,7 @@ class SetupTest(Operator):
         self.assertEqual(str(ctx.exception), "no answer within 10 minutes; nothing was saved")
         self.assert_nothing_saved()
 
+    @support.requires_unix("a terminal's line; keys are read one by one on Windows")
     def test_the_default_token_reader_waits_ten_minutes_at_most(self):
         read_end, write_end = os.pipe()
         with os.fdopen(read_end) as stdin, os.fdopen(write_end, "w") as feed, \

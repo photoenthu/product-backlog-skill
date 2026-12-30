@@ -880,7 +880,7 @@ def run(spec: dict, on_start=None, on_heartbeat=None, heartbeat_seconds: float =
             # The leader is reaped, so its pid could in theory be reused before
             # this signal; the window is microseconds and a group id outlives
             # its leader while any member remains, so it is accepted.
-            _killpg(proc, signal.SIGKILL)
+            _killpg(proc, compat.KILL)
             # The rest of the output, but bounded: a descendant in a session of
             # its own may still hold the file and write.
             at_end = reader.feed(out_f)

@@ -31,6 +31,7 @@ import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 from support import fixture_git, git_project, group_gone, requires_ps, temporary_work_dir, requires_unix  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -1040,6 +1041,7 @@ class GitStatusTest(unittest.TestCase):
         fixture_git(self.root, "add", "--", path)
         fixture_git(self.root, "commit", "-q", "-m", f"change {path}")
 
+    @support.builds_here
     def test_commits_outside_the_backlog_folder_that_are_not_pushed(self):
         cfg = store.load_config(self.backlog)
         self.assertIsNone(factory.status(self.backlog, NOW)["main"]["unpushed"])   # build off

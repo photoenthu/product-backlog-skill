@@ -340,7 +340,8 @@ class ValidateTest(Backlog):
         self.assertIn("'bad\\u2028key\\x1b'", problems[1])
         self.assertIn("'x\\x1b[2J'", problems[2])
         found = stages._path_problem(self.root, "gone\u2028\x1b.py", "ref", True)
-        self.assertEqual(found, "ref: 'gone\\u2028\\x1b.py' does not exist")
+        self.assertIn(found, ["ref: 'gone\\u2028\\x1b.py' does not exist",
+                              "ref: 'gone\\u2028\\x1b.py' cannot be resolved"])   # on Windows
 
     def test_more_than_twelve_entries_are_refused(self):
         many = [open_entry(n) for n in range(1, 14)]

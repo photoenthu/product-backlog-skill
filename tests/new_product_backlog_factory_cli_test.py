@@ -42,6 +42,7 @@ import factory_stages  # noqa: E402
 import factory_events  # noqa: E402
 import factory_machine  # noqa: E402
 import factory_store  # noqa: E402
+import support  # noqa: E402
 
 
 def _run(*args, env=None):
@@ -545,6 +546,7 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
+    @support.requires_unix("release 3: a build on Windows")
     def test_go_on_passes_over_a_failed_deploy(self):
         self.assertIn("no failed or unfinished deploy", self.factory("go-on").stderr)
         cfg = json.loads(self.ok("config"))
@@ -659,6 +661,7 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("select", "--report").strip(),
                          "nothing to select: no open item is ready")
 
+    @support.requires_unix("release 3: a build on Windows")
     def test_select_report_names_a_stage_set_aside_that_holds_every_place(self):
         cfg = factory_store.load_config(self.path)
         cfg["stages"]["build"]["mode"] = "on"
@@ -3470,6 +3473,7 @@ class FactoryStatusPullRequestLinesTest(_Rows):
         for prefix in ("prs:", "main:", "merge:"):
             self.assertEqual(self.lines(prefix), [], prefix)
 
+    @support.requires_unix("release 3: a build on Windows")
     def test_the_prs_line_counts_who_merges_each(self):
         self.put("Add the guide", merge_object(pr=open_record()))
         self.put("Fix the audit", merge_object(pr=open_record(number=6, who="operator",

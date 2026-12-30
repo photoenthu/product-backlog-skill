@@ -33,6 +33,7 @@ import factory_install as install  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
+import support  # noqa: E402
 
 # The sha256 of the tick's launcher text as 0.15.0 and every release since
 # installed it. Installed jobs run that file: if its text changed,
@@ -232,14 +233,14 @@ class DoctorBase(Project):
 class DoctorTest(DoctorBase):
     def test_a_project_with_nothing_installed(self):
         checks = self.doctor()
-        self.assertEqual(list(checks), ["claude", "api-key", "config", "stages", "launchd",
+        self.assertEqual(list(checks), ["claude", "api-key", "config", "stages", install.JOB_CHECK,
                                         "login", "usage"])
         self.assertTrue(checks["claude"]["ok"])
         self.assertIn("2.1.327", checks["claude"]["detail"])
         self.assertTrue(checks["api-key"]["ok"])
         self.assertTrue(checks["config"]["ok"])
-        self.assertFalse(checks["launchd"]["ok"])
-        self.assertIn("no job is installed", checks["launchd"]["detail"])
+        self.assertFalse(checks[install.JOB_CHECK]["ok"])
+        self.assertIn("no job is installed", checks[install.JOB_CHECK]["detail"])
         self.assertFalse(checks["login"]["ok"])
         self.assertIn("--probe", checks["login"]["detail"])
 
@@ -276,7 +277,7 @@ class DoctorTest(DoctorBase):
 
     def test_installed_and_loaded(self):
         self.installed()
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertTrue(check["ok"], check)
 
     def test_installed_but_not_loaded(self):
@@ -290,7 +291,7 @@ class DoctorTest(DoctorBase):
         cfg = store.load_config(self.path)
         cfg["tickMinutes"] = 5
         store.save_config(self.path, cfg)
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertIn("tickMinutes", check["detail"])
 
@@ -299,7 +300,7 @@ class DoctorTest(DoctorBase):
         job = plistlib.loads(target.read_bytes())
         job["ProgramArguments"][3] = "/nope/backlog.py"
         target.write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertEqual(check["detail"],
                          "no copy of backlog.py can be found; install it again")
@@ -310,7 +311,7 @@ class DoctorTest(DoctorBase):
         job["ProgramArguments"] = [sys.executable, str(SCRIPTS / "backlog.py"),
                                    "factory", "tick", str(self.path)]
         target.write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertIn("older version", check["detail"])
 
@@ -321,7 +322,7 @@ class DoctorTest(DoctorBase):
         job = plistlib.loads(target.read_bytes())
         job["ProgramArguments"][1] = str(old)
         target.write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertIn("older version", check["detail"])
 
@@ -335,7 +336,7 @@ class DoctorTest(DoctorBase):
                 else:
                     job["ProcessType"] = value
                 target.write_bytes(plistlib.dumps(job))
-                check = self.doctor()["launchd"]
+                check = self.doctor()[install.JOB_CHECK]
                 self.assertFalse(check["ok"])
                 self.assertIn("older version", check["detail"])
                 self.assertTrue(check["detail"].endswith("install it again"), check["detail"])
@@ -348,14 +349,14 @@ class DoctorTest(DoctorBase):
         for step in ("outdated", "missing"):
             if step == "missing":
                 install.launcher_path().unlink()
-            check = self.doctor()["launchd"]
+            check = self.doctor()[install.JOB_CHECK]
             self.assertFalse(check["ok"])
             self.assertEqual(check["detail"],
                              "the launcher file is missing or out of date; install it again")
 
     def test_a_good_job_names_the_copy_it_runs(self):
         self.installed()
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertTrue(check["ok"], check)
         self.assertEqual(check["detail"], f"loaded; runs {SCRIPTS.resolve() / 'backlog.py'}")
 
@@ -364,7 +365,7 @@ class DoctorTest(DoctorBase):
         job = plistlib.loads(target.read_bytes())
         job["ProgramArguments"] = job["ProgramArguments"][:3]
         target.write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertIn("install it again", check["detail"])
 
@@ -379,7 +380,7 @@ class DoctorTest(DoctorBase):
     def test_a_plist_that_cannot_be_parsed(self):
         target = self.installed()
         target.write_bytes(b"this is not a plist")
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertEqual(check["detail"], "the plist could not be read; install it again")
 
@@ -394,7 +395,7 @@ class DoctorTest(DoctorBase):
                 else:
                     job["ProgramArguments"] = bad
                 target.write_bytes(plistlib.dumps(job))
-                check = self.doctor()["launchd"]
+                check = self.doctor()[install.JOB_CHECK]
                 self.assertFalse(check["ok"])
                 self.assertEqual(check["detail"],
                                  "the plist could not be read; install it again")
@@ -403,11 +404,12 @@ class DoctorTest(DoctorBase):
         job = plistlib.loads(self.installed().read_bytes())
         job["ProgramArguments"][0] = "/nope/python3"
         install.plist_path(self.path, self.home).write_bytes(plistlib.dumps(job))
-        check = self.doctor()["launchd"]
+        check = self.doctor()[install.JOB_CHECK]
         self.assertFalse(check["ok"])
         self.assertEqual(check["detail"],
                          "the job's Python (/nope/python3) no longer exists; install it again")
 
+    @support.requires_unix("launchctl")
     def test_launchctl_print_that_hangs_or_is_missing_is_a_failed_check(self):
         self.installed()
         for exc, word in ((subprocess.TimeoutExpired(["launchctl"], 10), "did not answer"),
@@ -420,6 +422,7 @@ class DoctorTest(DoctorBase):
             self.assertFalse(check["ok"])
             self.assertIn(word, check["detail"])
 
+    @support.requires_unix("launchctl")
     def test_launchctl_print_gets_a_timeout(self):
         self.installed()
         seen = []
@@ -1590,6 +1593,7 @@ class ProbeRecordingTest(DoctorBase):
                           finished[0]["outcome"]), ("probe", "doctor", "haiku", "ok"))
         self.assertEqual(finished[0]["usage"]["claude-haiku-5-5"]["costUSD"], 0.02)
 
+    @support.requires_unix("a task gets the account's environment on Windows")
     def test_the_probe_runs_with_the_jobs_environment(self):
         specs = []
 

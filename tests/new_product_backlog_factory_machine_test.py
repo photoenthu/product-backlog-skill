@@ -47,6 +47,7 @@ def later(minutes):
 class Machine(unittest.TestCase):
     def setUp(self):
         self._dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._dir.cleanup)      # last: a test may still hold a lock's file
         base = Path(self._dir.name).resolve()
         self.dir = base / "machine"
         self._before = os.environ.get(machine.ENV)
@@ -60,7 +61,6 @@ class Machine(unittest.TestCase):
             os.environ.pop(machine.ENV, None)
         else:
             os.environ[machine.ENV] = self._before
-        self._dir.cleanup()
 
     def ask(self, path, name, now=NOW, tick=10):
         """Ask for a turn and give it straight back. Returns what turn() said."""
