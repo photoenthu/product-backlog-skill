@@ -546,12 +546,12 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("resume").strip(), "was not stopped")
         self.assertEqual(self.ok("status").splitlines()[0], "factory: idle")
 
-    @support.requires_unix("release 3: a build on Windows")
     def test_go_on_passes_over_a_failed_deploy(self):
         self.assertIn("no failed or unfinished deploy", self.factory("go-on").stderr)
         cfg = json.loads(self.ok("config"))
         cfg["merge"]["upTo"] = "medium"
         cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
+        cfg["stages"]["build"]["unsandboxed"] = True         # Windows builds only with it
         factory_store.save_config(self.path, cfg)
         state = factory_store.load_state(self.path)
         state["deploy"] = {"state": "waiting", "runs": [7], "repo": "o/r"}
@@ -661,10 +661,9 @@ class FactoryCliTest(_Cli):
         self.assertEqual(self.ok("select", "--report").strip(),
                          "nothing to select: no open item is ready")
 
-    @support.requires_unix("release 3: a build on Windows")
     def test_select_report_names_a_stage_set_aside_that_holds_every_place(self):
         cfg = factory_store.load_config(self.path)
-        cfg["stages"]["build"]["mode"] = "on"
+        cfg["stages"]["build"].update(mode="on", unsandboxed=True)
         cfg["stages"]["select"].update(limit=50, inFlight=1)
         factory_store.save_config(self.path, cfg)
         data = core.load(self.path)
@@ -3475,7 +3474,6 @@ class FactoryStatusPullRequestLinesTest(_Rows):
         for prefix in ("prs:", "main:", "merge:"):
             self.assertEqual(self.lines(prefix), [], prefix)
 
-    @support.requires_unix("release 3: a build on Windows")
     def test_the_prs_line_counts_who_merges_each(self):
         self.put("Add the guide", merge_object(pr=open_record()))
         self.put("Fix the audit", merge_object(pr=open_record(number=6, who="operator",
@@ -3485,7 +3483,7 @@ class FactoryStatusPullRequestLinesTest(_Rows):
                                                      "why": []}))
         # The third is the factory's, but build is off: it waits for a push.
         self.assertEqual(self.lines("prs:"), ["prs: 2 waiting on you, 1 the factory will merge"])
-        self.set_config(lambda cfg: cfg["stages"]["build"].update(mode="on"))
+        self.set_config(lambda cfg: cfg["stages"]["build"].update(mode="on", unsandboxed=True))
         self.assertEqual(self.lines("prs:"), ["prs: 1 waiting on you, 2 the factory will merge"])
 
     def test_an_item_shipped_by_hand_is_not_counted(self):

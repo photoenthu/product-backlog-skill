@@ -48,9 +48,10 @@ import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import (allow_builds, fixture_git, git_project, plumbed_commit,  # noqa: E402
-                     requires_ps, requires_sandbox, requires_unix, temporary_work_dir)
+                     requires_ps, requires_sandbox, requires_unix, temporary_work_dir, unix_lines)
 
 setUpModule, tearDownModule = allow_builds()
+unix_lines()
 
 
 NOW = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)

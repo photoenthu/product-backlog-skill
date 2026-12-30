@@ -1947,7 +1947,7 @@ GH_TWO_ACCOUNTS = """github.com
 """
 
 
-@requires_unix("release 3: a build on Windows")
+@support.builds_here
 class BuildDoctorTest(unittest.TestCase):
     """The eight lines a build needs. Every program goes through the fake
     run (BuildRun); git runs for real only in the temporary project."""

@@ -1,6 +1,8 @@
 """What the factory does its own way on Windows: a program ended with all it
-started (win_process), its jobs in Task Scheduler (win_tasks, factory_install)
-and the launchers that run them. Skipped everywhere else.
+started (win_process), its jobs in Task Scheduler (win_tasks, factory_install),
+the launchers that run them, and a build with nothing around it: its switch, its
+settings, its hook, its commands and its folders. What needs Windows is skipped
+everywhere else.
 
 The tests that put a task into this computer's own Task Scheduler run only
 where BACKLOG_TEST_REAL_TASKS is set, as it is on the test machines: each makes
@@ -27,7 +29,9 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import compat  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
+import factory_exec as fexec  # noqa: E402
 import factory_install as install  # noqa: E402
+import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from support import git_project, pid_gone, temporary_work_dir  # noqa: E402
@@ -334,6 +338,236 @@ class TickTest(Installed):
                                    str(path)], capture_output=True, env=env, timeout=WAIT)
             self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
             self.assertIn(said, done.stdout.decode("utf-8"))
+
+
+# ------------------------------------------------- a build and its commands ----
+
+def config(**build_over):
+    cfg = json.loads(json.dumps(store.DEFAULT_CONFIG))
+    cfg["stages"]["build"].update(build_over)
+    return cfg
+
+
+class SwitchTest(unittest.TestCase):
+    """What the switch decides, on any computer."""
+
+    def test_a_pc_builds_only_with_the_operators_word(self):
+        for windows, word, expected in ((False, False, True), (False, True, True),
+                                        (True, False, False), (True, True, True)):
+            cfg = config(mode="on", unsandboxed=word)
+            with mock.patch.object(compat, "WINDOWS", windows):
+                self.assertIs(store.builds_here(cfg), expected, (windows, word))
+                self.assertEqual(store.stage_mode(cfg, "build"), "on" if expected else "off")
+                self.assertEqual(store.builds_note(cfg), None if expected else store.NO_BUILDS_HERE)
+
+    def test_only_true_is_that_word_and_the_config_takes_nothing_else(self):
+        for word in (1, "true", None, "on"):
+            cfg = config(mode="on", unsandboxed=word)
+            self.assertEqual(store.validate_config(cfg),
+                             ["config.stages.build.unsandboxed: must be true or false"])
+            with mock.patch.object(compat, "WINDOWS", True):
+                self.assertFalse(store.builds_here(cfg), word)
+        with mock.patch.object(compat, "WINDOWS", True):
+            old = config(mode="on")
+            del old["stages"]["build"]["unsandboxed"]           # as an older release wrote it
+            self.assertFalse(store.builds_here(old))
+
+    def test_the_sandbox_is_a_macs(self):
+        cfg = config()
+        for windows, setting, expected in ((False, "on", True), (False, "off", False),
+                                           (True, "on", False), (True, "off", False)):
+            cfg["stages"]["verify"]["sandbox"] = setting
+            with mock.patch.object(compat, "WINDOWS", windows):
+                self.assertIs(store.sandboxed(cfg), expected, (windows, setting))
+
+
+class PromptTest(unittest.TestCase):
+    """The runs that have Bash are told of this computer, and no other is."""
+
+    def test_only_a_run_with_bash_is_told_and_only_there(self):
+        told = stages.prompt("windows")
+        for name in ("build", "build_full", "build_agents/implementer", "build_agents/reviewer",
+                     "review"):
+            with mock.patch.object(compat, "WINDOWS", False):
+                usual = stages.filled(name, "notes")
+            with mock.patch.object(compat, "WINDOWS", True):
+                there = stages.filled(name, "notes")
+            self.assertNotIn("## On this computer", usual)
+            if name in stages.WINDOWS_PROMPTS:
+                self.assertEqual(there, usual.rstrip("\n") + "\n\n" + told, name)
+            else:
+                self.assertEqual(there, usual, name)
+
+    def test_every_prompt_of_a_run_with_bash_is_on_the_list(self):
+        import factory_build as build
+        with_bash = {f"build_agents/{name}" for name, role in build.roles("opus", "notes").items()
+                     if "Bash" in role["tools"]}
+        self.assertEqual(with_bash | {"build", "build_full"}, set(stages.WINDOWS_PROMPTS))
+
+
+class HookTest(unittest.TestCase):
+    """The hook as Windows runs it, tried on any computer."""
+
+    def call(self, command, there=True):
+        code = ("import runpy, sys\n" + ("sys.platform = 'win32'\n" if there else "")
+                + "runpy.run_path(sys.argv[1], run_name='__main__')\n")
+        given = {"tool_name": "Bash", "tool_input": {"command": command}}
+        return subprocess.run([sys.executable, "-I", "-c", code,
+                               str(SCRIPTS / "factory_hooks" / "no_push.py")],
+                              input=json.dumps(given, ensure_ascii=False).encode("utf-8"),
+                              capture_output=True, timeout=WAIT)
+
+    def test_a_program_named_as_windows_names_it_is_refused(self):
+        for command in ("git.exe push", "Git.EXE -C . push", "GH.exe pr list", "GH pr list",
+                        "C:/tools/gh.exe pr list", "'C:/Program Files/Git/cmd/git.exe' push",
+                        "schtasks /Query", "schtasks.exe //Create //TN x", "SCHTASKS //Run"):
+            with self.subTest(command=command):
+                self.assertEqual(self.call(command).returncode, 2)
+
+    def test_what_only_mentions_one_passes(self):
+        for command in ("echo hi", "git log --grep push", "git checkout gh-pages", "ls .github",
+                        "git commit -m 'about schtasks.md'", "git status", "npm test",
+                        "git commit -m 'caf\u00e9 \u691c\u7d22'"):
+            with self.subTest(command=command):
+                done = self.call(command)
+                self.assertEqual((done.returncode, done.stderr), (0, b""))
+
+    def test_a_mac_has_no_such_tasks(self):
+        self.assertEqual(self.call("schtasks /Query", there=False).returncode, 0)
+
+
+@on_windows
+class SettingsTest(unittest.TestCase):
+    """The settings a build runs with, where nothing seals it off."""
+
+    def setUp(self):
+        import factory_build as build
+        self.build = build
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.copy = Path(os.path.realpath(folder.name)) / "BL-001" / "build" / "0123" / "repo"
+        self.copy.mkdir(parents=True)
+
+    def test_the_block_is_the_measured_one(self):
+        # Claude Code 2.1.358 on Windows, 2026-12-29 (tests/windows/claude_facts.py):
+        # with a sandbox block it does not start.
+        made = self.build.settings(self.copy, config(network=["pypi.org"]),
+                                   self.build.hook_command())
+        self.assertEqual(sorted(made), ["hooks", "permissions"])
+        drive, rest = os.path.splitdrive(str(self.copy))
+        at = f"//{drive[0].lower()}" + rest.replace("\\", "/")
+        rules = made["permissions"]
+        self.assertEqual(rules["defaultMode"], "dontAsk")
+        self.assertTrue(rules["blockReadsOutsideWorkingDirectories"])
+        self.assertTrue(rules["blockWritesOutsideWorkingDirectories"])
+        self.assertEqual(rules["allow"], ["Bash", f"Edit({at}/**)", f"Read({at}/**)"])
+        for rule in ("Bash(git push *)", "Bash(gh *)", "WebFetch", "WebSearch",
+                     f"Edit({at}/.claude/**)", f"Edit({at}/.git/hooks/**)",
+                     f"Edit({at}/.git/config)", "Bash(schtasks *)"):
+            self.assertIn(rule, rules["deny"])
+        [group] = made["hooks"]["PreToolUse"]
+        self.assertEqual(group["hooks"], [{"type": "command", "command": sys.executable,
+                                           "args": ["-I", str(self.build.HOOK_PATH)]}])
+
+    def test_a_full_build_is_also_denied_every_built_in_agent(self):
+        direct, full = (self.build.settings(self.copy, config(), "h", method)["permissions"]["deny"]
+                        for method in ("direct", "full"))
+        self.assertEqual(full, direct + [f"Agent({k})" for k in self.build.BUILTIN_AGENT_TYPES])
+
+    def test_a_rules_path(self):
+        for path, said in (("C:\\Users\\Me\\x", "//c/Users/Me/x"), ("D:/a/b", "//d/a/b"),
+                           ("\\\\server\\share\\x", "//server/share/x")):
+            self.assertEqual(self.build.rule_path(path), said)
+
+    def test_the_hook_answers_the_way_it_is_started(self):
+        hook = self.build.hook_command()
+        for command, code in (("git.exe push", 2), ("git status", 0)):
+            given = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+            done = subprocess.run([hook["command"], *hook["args"]], input=given.encode(),
+                                  capture_output=True, timeout=WAIT)
+            self.assertEqual(done.returncode, code, done.stderr)
+
+
+@on_windows
+class CommandTest(unittest.TestCase):
+    """A set-up or verification command, in the Bash of Git for Windows."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(os.path.realpath(folder.name))
+        for name in ("home", "tmp", "work"):
+            (self.dir / name).mkdir()
+        self.env = fexec.command_env(self.dir / "work", tmp=self.dir / "tmp",
+                                     home=self.dir / "home")
+
+    def run_line(self, line, **kw):
+        return fexec.run(line, cwd=self.dir / "work", env=self.env, timeout=kw.pop("timeout", WAIT),
+                         log=self.dir / "log.txt", mark=uuid.uuid4().hex, **kw)
+
+    def test_it_gets_folders_of_its_own_and_nothing_of_the_launchers(self):
+        with mock.patch.dict(os.environ, {"SECRET_TOKEN": "s3cret"}):
+            env = fexec.command_env(self.dir, tmp=self.dir / "tmp", home=self.dir / "home")
+        self.assertLessEqual(set(env), {"PATH", "LANG", "HOME", "TMPDIR", "USERPROFILE", "TEMP",
+                                        "TMP", "APPDATA", "LOCALAPPDATA", *fexec.WINDOWS_ENV})
+        code = ("import json, os, tempfile; from pathlib import Path; "
+                "print(json.dumps([str(Path.home()), tempfile.gettempdir(), "
+                "os.environ.get('SECRET_TOKEN')]))")
+        done = self.run_line(f"'{Path(sys.executable).as_posix()}' -c \"{code}\"")
+        self.assertEqual(done["exit"], 0, done)
+        home, tmp, secret = json.loads(done["tail"])
+        self.assertEqual((Path(home), Path(tmp), secret),
+                         (self.dir / "home", self.dir / "tmp", None))
+
+    def test_a_program_that_left_the_shell_ends_with_the_command(self):
+        script = self.dir / "work" / "leave.py"
+        script.write_text(FAMILY.replace("time.sleep(300)\n", ""), encoding="utf-8")
+        done = self.run_line(f"'{Path(sys.executable).as_posix()}' leave.py")
+        self.assertEqual(done["exit"], 0, done)
+        self.assertLess(done["seconds"], 60)
+        self.assertTrue(pid_gone(int(done["tail"])))
+
+    def test_no_bash_is_said_and_costs_no_attempt(self):
+        with mock.patch.object(compat, "git_bash", return_value=None):
+            self.assertEqual(fexec.shell_problem(), fexec.NO_BASH)
+            with self.assertRaises(OSError):
+                fexec.argv("true", "m")
+        self.assertIsNone(fexec.shell_problem())
+
+
+@on_windows
+class RemoveTest(unittest.TestCase):
+    """What a build leaves is removed: read-only, deeper than 260 characters,
+    or a junction out of the folder."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(os.path.realpath(folder.name))
+        self.tree = self.dir / "tree"
+        self.tree.mkdir()
+
+    def test_a_deep_folder_and_a_read_only_file(self):
+        deep = "\\\\?\\" + os.path.join(str(self.tree), *["d" * 60] * 6)
+        os.makedirs(deep)
+        with open(os.path.join(deep, "a.txt"), "w") as f:
+            f.write("x")
+        os.chmod(os.path.join(deep, "a.txt"), 0o444)
+        compat.remove_tree(self.tree)
+        self.assertFalse(self.tree.exists())
+
+    def test_a_junction_is_removed_and_never_followed(self):
+        outside = self.dir / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep")
+        for at in (self.tree / "out", self.dir / "whole"):
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(outside)], check=True,
+                           capture_output=True, timeout=WAIT)
+        compat.remove_tree(self.tree)
+        self.assertFalse(self.tree.exists())
+        with self.assertRaises(OSError):
+            compat.remove_tree(self.dir / "whole")
+        self.assertEqual((outside / "keep.txt").read_text(), "keep")
 
 
 if __name__ == "__main__":

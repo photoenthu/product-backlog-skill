@@ -43,9 +43,10 @@ import factory_store as store  # noqa: E402
 import factory_wireframe as wireframe  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import (allow_builds, fake_gh, fixture_git, folder_locked,  # noqa: E402
-                     git_project, planned_gh, plumbed_commit, temporary_work_dir)
+                     git_project, planned_gh, plumbed_commit, temporary_work_dir, unix_lines)
 
 setUpModule, tearDownModule = allow_builds()
+unix_lines()
 
 NOW = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
 BRANCH = "factory/BL-001-add-the-guide"

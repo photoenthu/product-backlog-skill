@@ -92,9 +92,10 @@ import prioritize  # noqa: E402
 import server  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
 from support import (SANDBOXED, allow_builds, fake_gh, gh_calls, home_env,  # noqa: E402
-                     planned_gh, requires_commands, temporary_work_dir)
+                     planned_gh, requires_commands, temporary_work_dir, unix_lines)
 
 setUpModule, tearDownModule = allow_builds()
+unix_lines()
 
 DAY = datetime(2026, 12, 18, 0, 5, 0, tzinfo=timezone.utc)
 SCORES = ("selfContained", "narrow", "unambiguous", "checkable")

@@ -28,9 +28,10 @@ import factory_store as store  # noqa: E402
 import factory_workspace as ws  # noqa: E402
 from support import (allow_builds, fixture_git, git_project, group_gone,  # noqa: E402
                      plumbed_commit, requires_ps, requires_sandbox, requires_unix,
-                     temporary_work_dir)
+                     temporary_work_dir, unix_lines)
 
 setUpModule, tearDownModule = allow_builds()
+unix_lines()
 
 LEFT_BEHIND = Path(__file__).resolve().parent / "left_behind.py"
 

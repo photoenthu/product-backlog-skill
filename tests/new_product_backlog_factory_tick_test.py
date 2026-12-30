@@ -7797,7 +7797,6 @@ class CodeStageEndTest(Clocked):
         self.assertLess(took[0], 10)
         self.assertEqual(self.of_type("run-finished")[-1]["outcome"], "stopped")
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_a_stop_the_handler_swallows_is_still_stopped(self):
         def run(item, cfg, ctx):
             store.set_stop(self.path, "test", NOW)
@@ -7813,7 +7812,6 @@ class CodeStageEndTest(Clocked):
         self.assertEqual(self.factory_of(self.a), {
             "stage": "groom", "stageSince": "2026-12-14T00:00:00Z", "attempts": {}})
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_an_interruption_ends_the_command_and_no_further_command_runs(self):
         marker = self.work / "second-ran"
         took = []
@@ -7857,7 +7855,6 @@ class CodeStageEndTest(Clocked):
             return {"passed": True}
         return run, ran
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_the_wall_clock_past_the_limit_ends_it_between_short_commands(self):
         marker = self.work / "third-ran"
         with self.moving_clock() as current:
@@ -7903,7 +7900,6 @@ class CodeStageEndTest(Clocked):
         self.assertNotIn("stage-failed", self.types())
 
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_an_interruption_found_at_a_command_start_is_saved_before_the_kill(self):
         on_disk = []
         real_kill = factory._kill_run

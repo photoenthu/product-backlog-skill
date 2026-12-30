@@ -2350,7 +2350,6 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
-    @requires_unix("release 3: git and gh in the factory")
     def test_a_since_that_is_not_the_items_is_a_409_that_writes_nothing(self):
         before = self.path.read_bytes()
         for body in ({"id": self.a, "since": "2026-12-01T00:00:00Z", "action": "send-back",
@@ -2365,7 +2364,6 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
-    @requires_unix("release 3: git and gh in the factory")
     def test_a_refusal_is_a_400_with_its_text(self):
         b = self.put("Not at merge", _door_object())
         for body, message in (
@@ -2422,7 +2420,6 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.committer.lines, [])
 
 
-@requires_unix("release 3: git and gh in the factory")
 class FactoryClearDoorRouteTest(_PullRequestRoutes):
     """POST /api/factory/clear-door {id, since}."""
 
@@ -2549,7 +2546,6 @@ class FactoryClearDoorRouteTest(_PullRequestRoutes):
         self.assertEqual(self.committer.lines, [])
 
 
-@requires_unix("release 3: git and gh in the factory")
 class FactoryPrOpenRouteTest(_PullRequestRoutes):
     """POST /api/factory/pr with action open, in a git project whose remote is
     a local bare repository: the push and gh run before writing(); only the

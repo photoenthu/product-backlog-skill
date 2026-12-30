@@ -28,7 +28,10 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import factory_exec as fexec  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import (group_gone, requires_ps, requires_sandbox, requires_unix)  # noqa: E402
+from support import (group_gone, requires_ps, requires_sandbox, requires_unix,  # noqa: E402
+                     unix_lines)
+
+unix_lines()
 
 # A process that says it is running (a file it makes) and ends itself.
 SLEEPER = "import sys, time; open(sys.argv[2], 'w').close(); time.sleep(float(sys.argv[1]))"
