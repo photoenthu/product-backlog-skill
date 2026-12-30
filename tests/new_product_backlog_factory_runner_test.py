@@ -198,6 +198,9 @@ emit(out)
 """
 
 
+DRIVE = 2 if os.name == "nt" else 0      # what env_problem below puts before a path
+
+
 def env_problem(spec):
     """runner.env_problem, with the absolute paths of these tests as this
     computer writes them."""
@@ -258,7 +261,8 @@ class RunnerTest(unittest.TestCase):
     def test_the_command_line(self):
         spec = self.spec(tools="", settings="/tmp/s.json", permissionMode="acceptEdits")
         argv = runner.run(spec)["result"]["argv"]
-        self.assertEqual(argv[:2], ["-p", "hello"])
+        # On Windows the prompt goes in by stdin: a command line there is short.
+        self.assertEqual(argv[:2], ["-p", "--output-format" if os.name == "nt" else "hello"])
         for flag, value in (("--output-format", "stream-json"), ("--model", "haiku"),
                             ("--max-turns", "1"), ("--max-budget-usd", "0.25"),
                             ("--permission-mode", "acceptEdits"),
@@ -468,7 +472,7 @@ class RunnerTest(unittest.TestCase):
         # The attempt's own folder is a path, and may be longer than a name.
         self.assertEqual(runner.EXTRA_PATH_MAX, 1024)
         self.assertIsNone(env_problem({"extraEnv": {
-            runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1021}}))
+            runner.CLAUDE_TMP_ENV: "/w/" + "x" * (1021 - DRIVE)}}))
         for bad in ({runner.CLAUDE_TMP_ENV: "/w/" + "x" * 1022},
                     {runner.CLAUDE_TMP_ENV: "relative/cctmp"},
                     {runner.CLAUDE_TMP_ENV: "/w/a\nb"},
@@ -484,7 +488,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIsNone(env_problem({"extraEnv": dict(
             tmp, **{runner.NPM_CACHE_ENV: "/w/cctmp/claude-501/npm-cache"})}))
         self.assertIsNone(env_problem({"extraEnv": {
-            runner.CLAUDE_TMP_ENV: "/w", runner.NPM_CACHE_ENV: "/w/" + "x" * 1021}}))
+            runner.CLAUDE_TMP_ENV: "/w", runner.NPM_CACHE_ENV: "/w/" + "x" * (1021 - DRIVE)}}))
         for bad in ({runner.NPM_CACHE_ENV: "/w/cctmp/" + "x" * 1016},
                     {runner.NPM_CACHE_ENV: "cctmp/npm-cache"},
                     {runner.NPM_CACHE_ENV: "~/.npm"},

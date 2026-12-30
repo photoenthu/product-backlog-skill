@@ -280,6 +280,7 @@ class DoctorTest(DoctorBase):
         check = self.doctor()[install.JOB_CHECK]
         self.assertTrue(check["ok"], check)
 
+    @requires_unix("launchctl")
     def test_installed_but_not_loaded(self):
         self.installed()
         check = self.doctor(run=fake_run(self.calls, fail=("print",)))["launchd"]

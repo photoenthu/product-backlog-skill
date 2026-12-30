@@ -985,6 +985,8 @@ def _stage_checks(add, path, cfg, binary) -> None:
     detail = ", ".join(f"{'weekly note' if name == 'note' else name} {stages[name]['mode']}"
                        + more.get(name, "") for name in named)
     notes = _waiting_notes(stages)
+    if store.builds_note(cfg):
+        notes.append(store.builds_note(cfg))
     add("stages", True, detail + "".join("; note: " + note for note in notes))
     mode = stages["prioritize"]["mode"]
     if mode != "off":

@@ -362,7 +362,7 @@ def git_project(test: unittest.TestCase) -> dict:
     fixture_git(root, "init", "-q", "-b", "main")
     fixture_git(root, "config", "user.name", "Test")
     fixture_git(root, "config", "user.email", "test@example.invalid")
-    with open(os.path.join(root, "README.md"), "w") as f:
+    with open(os.path.join(root, "README.md"), "w", newline="\n") as f:
         f.write("# Project\n")
     backlog = os.path.join(root, "docs", "backlog", "product-backlog.json")
     core.init(backlog)

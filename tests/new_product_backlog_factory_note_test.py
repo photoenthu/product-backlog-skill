@@ -34,6 +34,7 @@ import factory_merge as merge  # noqa: E402
 import factory_note as note  # noqa: E402
 import factory_stages as stages  # noqa: E402
 import factory_store as store  # noqa: E402
+import support  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
 
 
@@ -311,6 +312,7 @@ class SignTest(unittest.TestCase):
         self.assertEqual(kinds([again, dict(again, decision="Q2")]),
                          [("disagreed", "answer", 2)])
 
+    @support.builds_here
     def test_why_pull_requests_came_to_the_operator(self):
         why = ["mode", "class", "size", "escalated"]
         found = [event("reviewed", 3, item="BL-001", why=why),
@@ -322,6 +324,7 @@ class SignTest(unittest.TestCase):
         self.assertEqual(sorted(kinds(found, cfg=config(merge="on"))),
                          [("yours", "class", 2), ("yours", "escalated", 2), ("yours", "size", 2)])
 
+    @support.builds_here
     def test_a_rating_raised_for_what_was_not_shown_is_said_once(self):
         def reviewed(number, **more):
             return event("reviewed", 2, item=f"BL-00{number}", why=["risk"], **more)
@@ -416,6 +419,7 @@ class ChanceTest(unittest.TestCase):
         self.assertEqual((sign["kind"], sign["cause"], sign["count"], len(sign["items"])),
                          ("chance", "docs", 10, 10))
 
+    @support.builds_here
     def test_nothing_is_said_of_kinds_where_the_risk_decides(self):
         cfg = config()
         cfg["stages"]["build"]["mode"] = cfg["stages"]["merge"]["mode"] = "on"
@@ -515,6 +519,7 @@ class ChanceTest(unittest.TestCase):
         for classes in (("docs", "code"), (), (merge.UNCLASSED,)):
             self.assertEqual(kinds(self.merged(12, classes=classes)), [], classes)
 
+    @support.builds_here
     def test_not_when_the_settings_already_let_the_factory_merge_it(self):
         cfg = config(merge="on")
         cfg["merge"]["auto"] = ["docs"]
@@ -965,6 +970,7 @@ class WaitedTest(Project):
         return note.figures(found, self.cfg, core.load(self.path), NOW - timedelta(days=7),
                             NOW)["waited"]
 
+    @support.builds_here
     def test_from_when_it_became_theirs(self):
         self.configure(merge={"mode": "on"})
         self.arrived(20)                                        # the factory's to merge
@@ -1359,6 +1365,7 @@ class LookTest(Project):
         self.trouble()
         self.assert_no_run_is_paid_for()
 
+    @support.requires_unix("a file's mode")
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root opens any file")
     def test_a_file_without_permissions_costs_no_run(self):
         self.store_record()
@@ -1485,7 +1492,7 @@ class PromptTest(unittest.TestCase):
         spec = note._spec(config(note="on"), "/w/run/result.json")
         self.assertIsNone(factory._bad_spec_key(spec))
         self.assertEqual((spec["tools"], spec["noSkills"]), ("Read,Grep,Glob", True))
-        self.assertIn("/w/run/input.json", spec["prompt"])
+        self.assertIn(str(Path("/w/run/input.json")), spec["prompt"])
         for mark in ("{input}", "{voice}"):
             self.assertNotIn(mark, spec["prompt"])
 

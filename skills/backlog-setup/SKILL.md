@@ -45,7 +45,8 @@ The script is `scripts/setup.py` in this skill's own folder:
 
 On Windows, run these commands in Bash. Where a command says `python3`, use the first of
 `python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
-of them, also in a command you print for the operator.
+of them, also in a command you print for the operator. In a file that is committed (the profile's
+commands) write the name the project already uses there; in a new one, the name that works here.
 
 Below, `SETUP` stands for that path. Every subcommand takes the project root first and
 prints JSON. If your shell doesn't keep variables between commands, set `ROOT` and
@@ -70,7 +71,7 @@ is, whether there is a backlog and goals. The keys:
 | `skills[]` | One entry per template skill: `state` is `missing`, `current` (same as the template), `outdated` (an untouched copy of an older template, safe to replace), `kept` (differs from the template, already reviewed, nothing new to bring in) or `review` (differs, and needs you). `reason` says why a review is due; `localOnly` lists files only this project has; `templateHash` (one hash over all of the template's files for that skill) is what Step 4 passes to `record`; `recorded` is false when `install` still has to note the copy |
 | `profile` | `exists`, `todoFields` (fields still `TODO`), `missingBlocks` (optional blocks added to the template since this profile was written), `commentsInBlocks` (multi-line values that have swallowed comment lines; see Step 5) |
 | `cli` | Where the backlog CLI is. `action` is `none`, `write` (set `backlog.cli_path` to `recommended`) or `fix` (the profile's `cli_path` points nowhere) |
-| `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed |
+| `prerequisites` | Whether the `product-backlog` plugin, `superpowers` and `frontend-design` are installed; on Windows also `gitBash` |
 | `store`, `goals`, `folders` | The backlog JSON (`valid`), `outcome-goals.md` (`hasText`, or `declined` when the operator chose to give none; the decline is kept in the lock file), the specs and plans folders |
 | `factory` | The backlog factory on this computer. `action` says what Step 8 does: `none`, `offer` (not installed here), `elsewhere` (switched on in the settings, with no job on this computer), `reinstall` (the job is out of date) or `fix` (the settings cannot be read; `error` says why). `supported` is false with a `reason` where it cannot run; `job` is `missing`, `outdated` or `current`; `modes` holds every stage that is not off, `stagesOff` and `hasVerifyCommands` say what else the settings hold; `declined` is a no from before |
 | `uncommitted` | Set-up's own files (profile, lock file, the seven skills, store, goals, folders, the factory's settings) that git shows as untracked or changed. Nothing else in the project is listed |
@@ -93,7 +94,7 @@ that applies:
     `factory enable ...`, as whole commands;
   - `declined`: "you chose not to have the factory here; ask for it at any time";
   - `supported` is false: its `reason`;
-- `factory.supported`, `configExists`, no `error`, and `hasVerifyCommands` false: "the factory
+- `factory.supported`, `factory.builds`, `configExists`, no `error`, and `hasVerifyCommands` false: "the factory
   has no test commands, which it needs before it can build; ask set-up to add them" (no question;
   on their word run Step 8, part 2, for the build settings alone);
 - `uncommitted` files: list them and offer to commit them, under the rules at the end of
@@ -322,7 +323,9 @@ Run every non-empty command under `verification:` (`tests`, `lint`, `format_chec
   one.
 - **An existing profile:** report a failing command and leave it as it is. The operator
   decides. On Windows, when it fails only because `python3` is not there and the same command
-  with the name you use works, say so and offer that change.
+  with the name you use works, say so and offer that change. Say with it that the profile is
+  committed: on a Mac or a build server of the same project the new name may be the one that is
+  missing.
 
 Compare `git status --porcelain` with the Step 1 baseline. Files the commands created (caches,
 build output) are not set-up's: leave them in place, mention them in one line (a
@@ -359,14 +362,16 @@ The question, in these words or close to them. Ask it on its own and wait for th
 Add what is true of this project:
 
 - **Only a part of it**, when `factory.builds` is false (a Windows PC)**:** "On this computer the
-  factory ranks the backlog, checks each item and asks you its questions. It builds and merges
-  nothing here yet." Leave out the next point then.
+  factory ranks the backlog, checks each item and asks you its questions, as far as this
+  project's settings have them on. It builds and merges nothing here yet." Leave out the next
+  point then.
 - **What it will do.** With `build` and `merge` both absent from `factory.modes`: "Building and
   merging stay off." Otherwise name them: "This project's settings already let it build" (or
   "merge", or both), "and it starts doing that as soon as it is on."
 - **Another computer**, whenever `configExists` is true: "Does this project's factory run on
-  another computer? Two computers on one project can build the same item twice." When `enabled`
-  is false, add: "and switching it on here switches it on there too", because the switch is in a
+  another computer? Two computers on one project can build the same item twice." (When
+  `factory.builds` is false, the last words are "can check the same item twice, and each run
+  counts against your plan".) When `enabled` is false, add: "and switching it on here switches it on there too", because the switch is in a
   committed file.
 
 What the answers mean:
@@ -374,6 +379,9 @@ What the answers mean:
 - **No, or "it runs on my other computer":** record it, so later runs don't ask again:
   `python3 "$SETUP" factory "$ROOT" --decline`. It counts for this project on every computer
   and changes nothing on one where the factory is installed.
+- **"Yes, and it also runs on my other computer":** say once more what two computers do to one
+  project, and ask which one it shall be. This one: they first remove the job on the other
+  (`factory launchd "<store>" uninstall`, typed there), then you go on here.
 - **Not sure, or no answer:** install nothing and record nothing.
 - **A yes to set-up as a whole** is not a yes to this question.
 - **The operator asked for the factory in their own words:** that brings the question back even
@@ -510,9 +518,11 @@ disable` to undo anything: that setting is committed and reaches other computers
 
 - Switch on `build`, `merge`, or any stage outside the starting set. The operator does that in
   the editor's Factory settings tab, and runs `factory doctor` again: with building on it also
-  checks the sandbox, `gh`, the remote, local `main` and the job's copy of the code.
+  checks the sandbox, `gh`, the remote, local `main` and the job's copy of the code. When
+  `factory.builds` is false, say instead that this computer does not build yet.
 - Set up Telegram. The bot's token must never pass through a session. The report names the
-  commands for the operator's own terminal.
+  commands for the operator's own terminal (on Windows: PowerShell or Windows Terminal, not Git
+  Bash, where the token could not be typed unseen).
 - Install a job, or switch the factory on, without a yes to its question in this run.
 
 ## Step 9: finish
@@ -533,12 +543,14 @@ Then report, briefly:
   what it may do now. After a first install, also, each as a whole command they can paste
   (`python3 "<cli>" factory ... "<store>"`, with the real paths):
   - where to look: the editor's Factory tab;
-  - how to stop it (`factory stop`), switch it off (`factory disable`) and remove its job
-    (`factory launchd "<store>" uninstall`);
+  - how to stop it (`factory stop`), switch it off (`factory disable`, which is committed and so
+    also switches it off on another computer of this project) and remove its job
+    (`factory launchd "<store>" uninstall`, which is about this computer alone);
   - that a project's factory belongs on one computer;
   - that building and merging are switched on in the editor's Factory settings tab, when they
-    are off;
-  - that Telegram is optional and is set up in their own terminal: `factory telegram "<store>"
+    are off (not when `factory.builds` is false: then, that this computer does not build yet);
+  - that Telegram is optional and is set up in their own terminal (on Windows, PowerShell or
+    Windows Terminal, not Git Bash): `factory telegram "<store>"
     setup`, then `test`, then `install`, with a new bot for each computer.
 - **Left empty, and why:** each profile field you didn't fill, goals if none were given.
 - **Kept with local changes:** each skill in state `kept`, any upstream suggestions from
@@ -557,7 +569,8 @@ Then report, briefly:
   `auto-prioritize` once there are a few items and goals.
 
 Last, list the files set-up created or changed (the final inspect's `uncommitted`; not the
-verification byproducts) and ask whether to commit them. Name apart any file that was already
+verification byproducts) and ask whether to commit them (recommend yes: the other people and
+computers of the project then have the same set-up). Name apart any file that was already
 changed in the Step 1 baseline: that change is the operator's, and it goes in only when they say
 so. A factory that is on commits its own files, so they may be gone from the list. On a yes,
 commit **by explicit path** (`git add -- <paths>` then `git commit -- <paths>`; never
