@@ -1442,6 +1442,8 @@ class HomeProfileTest(Folder):
         if shutil.which("node", path=self.path):
             lines.append("node -e \"console.log('node-ok')\"")
             wanted.append("node-ok")
+        # Its first start on a computer writes a cache no command may write.
+        subprocess.run(["/usr/bin/python3", "-c", "pass"], capture_output=True, timeout=60)
         for line, out in zip(lines, wanted):
             with self.subTest(line=line):
                 done = self.run_in(line, log=log)

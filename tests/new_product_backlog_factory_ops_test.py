@@ -856,6 +856,7 @@ def strings(value, where="status"):
             yield from strings(inner, f"{where}[{n}]")
 
 
+@support.builds_here
 class ExecutionStatusTest(Project):
     """What status() says of execution: the pull requests, local main, the
     last failure to reach GitHub, and the two counts."""

@@ -69,7 +69,7 @@ class HeldTest(unittest.TestCase):
         name = uuid.uuid4().hex
         proc, child = self.family(name)
         self.assertTrue(win_process.alive(name))
-        self.assertEqual(proc.held.active(), 2)
+        self.assertGreaterEqual(proc.held.active(), 2)     # and its console, where it has one
         compat.end(proc)
         self.assertEqual(proc.returncode, win_process.ENDED)
         self.assertTrue(pid_gone(child))

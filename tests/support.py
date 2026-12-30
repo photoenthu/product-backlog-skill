@@ -13,6 +13,7 @@ import functools
 import io
 import json
 import os
+import pathlib
 import shutil
 import stat
 import subprocess
@@ -66,6 +67,15 @@ def requires_unix(reason: str):
 # A test about a step that only runs where the factory may build: on Windows the
 # operator has to allow that first (factory_store.builds_here).
 builds_here = mock.patch("factory_store.builds_here", lambda cfg: True)
+
+
+def unix_lines() -> None:
+    """For a test file whose fixtures are compared byte for byte, or by git:
+    from here on Path.write_text writes a line's end as it is on Windows too."""
+    if os.name == "nt":
+        def write_text(self, data, encoding=None, errors=None, newline=None):
+            return self.write_bytes(data.encode(encoding or "utf-8", errors or "strict"))
+        pathlib.Path.write_text = write_text
 
 
 def remove_tree(folder) -> None:
@@ -257,7 +267,10 @@ GIT_TIMEOUT = 60
 # The whole global git config of a git_project test: git's default per-user
 # ignore and attributes files (under XDG_CONFIG_HOME or ~/.config/git) are
 # read even with an empty GIT_CONFIG_GLOBAL, unless these name another file.
-GLOBAL_CONFIG = "[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n"
+# No upkeep either: git starts it in the background, where it writes into a folder
+# the test is copying or removing.
+GLOBAL_CONFIG = ("[core]\n\texcludesFile = /dev/null\n\tattributesFile = /dev/null\n"
+                 "[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 
 def _set_env(test: unittest.TestCase, name: str, value: str) -> None:
@@ -297,6 +310,7 @@ def plumbed_commit(root, parent, files=None, remove=(), links=None, message="plu
 
         def git(*args, data=None):
             done = subprocess.run(["git", "-C", str(root), "-c", "core.precomposeunicode=false",
+                                   "-c", "core.protectNTFS=false",
                                    *args], capture_output=True, env=env, input=data,
                                   timeout=GIT_TIMEOUT)
             if done.returncode != 0:

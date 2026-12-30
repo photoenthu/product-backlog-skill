@@ -2131,6 +2131,7 @@ class FactoryTelegramCliTest(_Cli):
             code = backlog.main(["factory", "telegram", str(self.path), op])
         return code, out, calls
 
+    @support.requires_unix("launchd")
     def test_install_and_uninstall(self):
         self.put_secret()
         plist = self.home / "Library" / "LaunchAgents" / "com.product-backlog.factory.telegram.plist"
@@ -2198,9 +2199,10 @@ class FactoryTelegramCliTest(_Cli):
 
     def put_plist(self):
         """A reader job's plist: its presence is all `factory status` reads."""
-        agents = self.home / "Library" / "LaunchAgents"
-        agents.mkdir(parents=True)
-        (agents / "com.product-backlog.factory.telegram.plist").write_text("x")
+        import factory_install
+        path = factory_install.reader_plist_path(self.home)
+        path.parent.mkdir(parents=True)
+        path.write_text("x")
 
     def test_factory_status_names_the_readers_error_and_the_refused_sends(self):
         self.notify("on")
@@ -4025,6 +4027,7 @@ class FactoryDoctorBuildCliTest(unittest.TestCase):
             code = backlog.main(["factory", "doctor", str(self.path)])
         return code, out.getvalue().splitlines()
 
+    @support.requires_unix("launchd's words")
     def test_a_failing_job_line_makes_doctor_exit_1_and_a_note_is_marked(self):
         code, lines = self.doctor()
         self.assertEqual(code, 1)

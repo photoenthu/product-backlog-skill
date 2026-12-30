@@ -30,7 +30,9 @@ import factory_git as fgit  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 from support import (home_env, fake_gh, fixture_git, git_project, hangs, pid_gone,  # noqa: E402
-                     plumbed_commit, program, requires_unix)
+                     plumbed_commit, program, requires_unix, unix_lines)
+
+unix_lines()
 
 
 def fake_binary(test, name, script) -> str:
@@ -666,9 +668,9 @@ class ChangedTest(Project):
         (self.root / "tools" / "claude").mkdir(parents=True)
         (self.root / "tools" / "claude" / "settings.json").write_text("{}\n")
         (self.root / "run.sh").write_text("#!/bin/sh\n")
-        (self.root / "run.sh").chmod(0o755)
         os.symlink("tools/claude", self.root / ".claude")
         fixture_git(self.root, "add", "--", "tools", "run.sh", ".claude")
+        fixture_git(self.root, "update-index", "--chmod=+x", "--", "run.sh")
         head = self.commit(files={"d/f.txt": "f\n"})
         self.assertEqual(fgit.mode_of(self.root, head, ".claude"), "120000")
         self.assertIsNone(fgit.mode_of(self.root, head, ".claude/settings.json"))
@@ -1739,6 +1741,7 @@ class CutLocalPathsTest(unittest.TestCase):
                          "/srv/shop/a.py \u2026/c.py")
         self.assertEqual(fgit.cut_local_paths("/settings/account", "/"), "/settings/account")
 
+    @requires_unix("a home folder with no drive")
     def test_the_accounts_own_home_folder_is_cut_wherever_it_is(self):
         # "/home/tiles" may be an address of the product; the folder this
         # account lives in is not, alone or with something in it.

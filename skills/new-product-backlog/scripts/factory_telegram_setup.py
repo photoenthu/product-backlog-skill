@@ -184,7 +184,7 @@ def setup(backlog_path, ask=None, secret_in=None, out=print, now=None,
     terminal_secret by default, bounded the same way) and `out`. `now` is the
     clock (a callable; store.now_utc by default); `api` points the client
     elsewhere (tests: the local fake); `isatty` says whether standard input
-    is a terminal (sys.stdin.isatty by default).
+    is a terminal (compat.is_terminal by default).
 
     Holds the reader's lock throughout, so no tick takes the operator's
     message. Reads the token, checks it with getMe, confirms whatever was
@@ -205,7 +205,7 @@ def setup(backlog_path, ask=None, secret_in=None, out=print, now=None,
     ask = ask or terminal_ask
     secret_in = secret_in or terminal_secret
     path = Path(backlog_path)
-    if not (isatty or sys.stdin.isatty)():
+    if not (isatty or (lambda: compat.is_terminal(sys.stdin)))():
         raise core.BacklogError("set-up reads the bot's token from the keyboard: run it in your "
                                 "own terminal, not through a pipe or another program"
                                 + (". On Windows that is PowerShell or Windows Terminal: Git "

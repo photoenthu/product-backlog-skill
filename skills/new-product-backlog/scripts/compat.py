@@ -315,6 +315,24 @@ O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
+def is_terminal(stream) -> bool:
+    """Whether a person can type into `stream`. isatty() alone says yes for
+    NUL on Windows, the "no input" a program is given there."""
+    try:
+        if not stream.isatty():
+            return False
+        if not WINDOWS:
+            return True
+        import ctypes
+        import msvcrt
+        mode = ctypes.c_ulong()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        return bool(kernel.GetConsoleMode(ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno())),
+                                          ctypes.byref(mode)))
+    except (AttributeError, OSError, ValueError):       # closed, or no stream at all
+        return False
+
+
 def account_path() -> str:
     """The PATH a program of this account gets when nothing has added to it:
     on Windows what the settings hold, which is what Task Scheduler gives a

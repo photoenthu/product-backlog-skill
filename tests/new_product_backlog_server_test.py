@@ -25,6 +25,7 @@ import tempfile
 from unittest import mock
 
 from support import folder_locked, requires_unix  # noqa: E402
+import support  # noqa: E402
 
 
 def _req(method, url, body=None):
@@ -785,6 +786,7 @@ class FactoryRoutesTest(_Served):
         self.assertEqual(body["resume"]["hold"]["kind"], "connectors")
         self.assertEqual(sorted(k for k in body if k != "resume"), STATUS_KEYS)
 
+    @support.builds_here
     def test_go_on_passes_over_a_failed_deploy(self):
         status, body = self.req("POST", "/api/factory/go-on", {})
         self.assertEqual((status, body), (400, {"error": factory_deploy.NOTHING}))

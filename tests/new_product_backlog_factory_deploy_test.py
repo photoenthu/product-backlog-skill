@@ -53,6 +53,7 @@ def state_of(*found, state=None, cfg=None):
                         cfg or config(), NOW)
 
 
+@support.builds_here
 class AskedTest(unittest.TestCase):
     def test_only_a_project_that_merges_by_risk_waits(self):
         for up_to, mode, expected in (("kinds", "on", False), ("low", "on", True),
@@ -122,6 +123,7 @@ class JudgeTest(unittest.TestCase):
                                   state=state)["runs"], [2])
 
 
+@support.builds_here
 class AfterTest(unittest.TestCase):
     def setUp(self):
         self.state = {}

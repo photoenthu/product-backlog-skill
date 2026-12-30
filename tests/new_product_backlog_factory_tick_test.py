@@ -540,6 +540,7 @@ class RecoverProcessTest(Sleeper):
         proc.wait(timeout=10)
         self.assertIsNone(self.state()["run"])
 
+    @support.requires_unix("a process group")
     def test_a_process_that_is_not_the_run_is_left_alone(self):
         proc = self.sleeper("aaaa-1111")
         self.leave_run(pid=proc.pid, sessionId="some-other-id")
@@ -4663,6 +4664,7 @@ class SpecRulesTest(Engine):
         self.assertNotIn("denials", finished[-1])       # null: left out
 
 
+@support.builds_here
 class OrderTest(Engine):
     def test_later_stages_go_first(self):
         self.set_modes(build="on")          # review follows build's mode
@@ -6493,6 +6495,7 @@ class PrepareTest(Clocked):
 FETCH = "the remote could not be reached"
 
 
+@support.builds_here
 class SetAsideTest(Clocked):
     """A prepare that says not now for its stage sets the stage aside for the
     tick: the tick chooses again without it."""

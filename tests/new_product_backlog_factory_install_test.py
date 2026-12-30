@@ -1259,6 +1259,7 @@ class TelegramDoctorTest(DoctorBase):
         self.assertIn("2026-12-19T09:00:00Z", check["detail"])
         self.assertIn(f"factory resume {self.path}", check["detail"])
 
+    @support.requires_unix("launchd's words")
     def test_a_reader_job_that_keeps_crashing_fails_while_notify_is_on(self):
         telegram.save_secret(SECRET)
         install.install_reader(run=fake_run([]), home=self.home, backlog_path=self.path)
@@ -1272,6 +1273,7 @@ class TelegramDoctorTest(DoctorBase):
         self.assertFalse(check["ok"])
         self.assertIn(str(self.machine / "telegram.log"), check["detail"])
 
+    @support.requires_unix("launchd's words")
     def test_one_bad_run_of_a_running_job_is_a_note(self):
         telegram.save_secret(SECRET)
         self.notify("on")
@@ -1774,6 +1776,7 @@ class StageChecksTest(DoctorBase):
         self.modes(prioritize="off", select="on")
         self.assertNotIn("goals", self.doctor())
 
+    @support.requires_unix("the job's own PATH")
     def test_git_missing_from_the_jobs_path_fails_while_a_stage_is_not_off(self):
         names = ("prioritize", "select", "groom", "triage", "questions")
         for name in names:
@@ -1787,6 +1790,7 @@ class StageChecksTest(DoctorBase):
         self.git_beside_claude()
         self.assertNotIn("git", self.doctor())
 
+    @support.requires_unix("the job's own PATH")
     def test_the_lines_come_after_config_and_start_no_model(self):
         self.modes(prioritize="on", groom="report")
         checks = self.doctor()

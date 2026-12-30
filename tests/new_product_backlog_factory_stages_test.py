@@ -40,6 +40,7 @@ import factory_steps as steps  # noqa: E402
 import factory_store as store  # noqa: E402
 import prioritize  # noqa: E402
 from support import temporary_work_dir  # noqa: E402
+import support  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
 # Two sentences every front-half prompt carries (the prompt tests pin them).
@@ -56,6 +57,7 @@ def config(**modes):
     return cfg
 
 
+@support.builds_here
 class RegistryTest(unittest.TestCase):
     def test_the_prioritize_job_is_registered_and_factory_uses_the_registries(self):
         self.assertEqual(list(stages.STAGES),

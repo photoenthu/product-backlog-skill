@@ -106,6 +106,7 @@ class SecretTest(Machine):
     def test_the_path(self):
         self.assertEqual(telegram.secret_path(), self.dir / "telegram.json")
 
+    @support.requires_unix("a file's mode")
     def test_saved_0600_and_loaded(self):
         old = os.umask(0o022)
         try:
@@ -118,6 +119,7 @@ class SecretTest(Machine):
         self.assertEqual([p.name for p in self.dir.iterdir()], ["telegram.json"])
         self.assertIsNone(telegram.secret_problem())
 
+    @support.requires_unix("a file's mode")
     def test_saved_0600_whatever_the_umask(self):
         self.dir.mkdir()
         old = os.umask(0o277)           # would leave the owner without write
@@ -2402,7 +2404,7 @@ class StatusTest(Operator):
         lines = self.lines_()
         self.assertEqual(lines, [
             "bot: @factory_test_bot",
-            f"secret: {telegram.secret_path()}, mode 600",
+            f"secret: {telegram.secret_path()}" + ("" if os.name == "nt" else ", mode 600"),
             "reader job: loaded",
             "notify (this project): telegram on, detail full, quiet hours "
             "22:00-07:00 Europe/London (mon, tue), digest at 08:00 America/New_York",

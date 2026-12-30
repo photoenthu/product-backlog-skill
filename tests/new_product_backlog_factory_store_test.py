@@ -27,6 +27,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import compat  # noqa: E402
 import core  # noqa: E402
 from support import home_env, requires_unix  # noqa: E402
+import support  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -624,6 +625,7 @@ class DecisionsConfigTest(_Project):
                          ["config.blackout: must be a list"])
 
 
+@support.builds_here
 class StageModeTest(unittest.TestCase):
     def test_a_stage_has_its_own_mode_and_screen_follows_questions(self):
         cfg = copy.deepcopy(store.DEFAULT_CONFIG)
@@ -1129,9 +1131,9 @@ class WorkFolderTest(_Project):
     def test_work_dir_follows_the_variable(self):
         work = Path(self._dir.name).resolve() / "work"
         home = Path(self._dir.name).resolve() / "home"
-        with self.environ(BACKLOG_FACTORY_WORK_DIR=str(work), HOME=str(home)):
+        with self.environ(BACKLOG_FACTORY_WORK_DIR=str(work), **home_env(home)):
             self.assertEqual(store.work_dir(), work)
-        with self.environ(HOME=str(home)):
+        with self.environ(**home_env(home)):
             self.assertEqual(store.work_dir(), home / ".product-backlog-factory" / "work")
 
     def test_work_escaped_in_each_combination(self):
