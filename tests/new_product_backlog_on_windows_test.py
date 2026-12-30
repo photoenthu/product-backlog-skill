@@ -321,7 +321,7 @@ class PathTest(Project):
             self.assertFalse(server._windows_spelling(spelled), spelled)
 
 
-NOT_YET = "The factory does not run on Windows yet."
+NO_BUILDS = "The factory does not build on Windows yet"
 
 
 class FactoryShownTest(Project):
@@ -372,28 +372,19 @@ class FactoryShownTest(Project):
                 args = ("BL-002",) if command == "drawing" else ()
                 self.run_cli("factory", command, self.backlog, *args)
 
-    @on_windows
-    def test_what_starts_a_program_is_refused_with_the_sentence(self):
-        for args in (("tick",), ("launchd", "print"), ("doctor",), ("telegram", "status"),
-                     ("clear-door", "BL-003"), ("pr", "BL-003", "--open")):
-            with self.subTest(args=args):
-                said = self.run_cli("factory", args[0], self.backlog, *args[1:], code=1)
-                self.assertIn(NOT_YET, said)
-        _, address, _ = self.serve(None, "--port", 18890, "--no-commit")
-        since = "2026-12-21T11:05:00Z"
-        for route, body in (("/api/factory/pr", {"id": "BL-003", "since": since, "action": "open"}),
-                            ("/api/factory/clear-door", {"id": "BL-003", "since": since})):
-            with self.subTest(route=route):
-                status, answer = self.ask(address, route, body)
-                self.assertEqual(status, 400, answer)
-                self.assertIn(NOT_YET, answer["error"])
+    def test_a_push_with_nothing_to_push_is_refused_in_words(self):
+        said = self.run_cli("factory", "pr", self.backlog, "BL-003", "--open", code=1)
+        self.assertEqual(said.strip(), "error: BL-003's pull request is already open (#12): "
+                                       "there is nothing to push")
 
     @on_windows
-    def test_the_settings_can_be_changed_for_the_computer_that_runs_it(self):
-        self.assertIn(NOT_YET, self.run_cli("factory", "enable", self.backlog))
-        self.assertIn(NOT_YET, self.run_cli("factory", "status", self.backlog))
+    def test_it_is_ticked_stopped_and_switched_on(self):
+        self.run_cli("factory", "tick", self.backlog)                       # off: it runs nothing
         self.run_cli("factory", "stop", self.backlog)
+        self.assertIn("stop", self.run_cli("factory", "status", self.backlog))
         self.run_cli("factory", "resume", self.backlog)
+        # Never a tick after this line: it would start a real run.
+        self.assertNotIn(NO_BUILDS, self.run_cli("factory", "enable", self.backlog))
 
 
 class SetUpTest(Project):

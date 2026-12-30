@@ -490,7 +490,7 @@ else:
 """
 
 
-@unittest.skipUnless(sys.platform == "darwin", "the factory's job is a Mac's")
+@unittest.skipUnless(sys.platform in ("darwin", "win32"), "the factory's job is a Mac's or a PC's")
 class FactoryStateTest(_Setup):
     """inspect's `factory`: what is there, and which action the skill takes."""
 
@@ -532,7 +532,7 @@ class FactoryStateTest(_Setup):
         self.assertEqual(self.factory(), {
             "supported": True, "reason": "", "configExists": False, "enabled": False, "error": "",
             "stagesOff": True, "modes": {}, "hasVerifyCommands": False, "job": "missing",
-            "declined": False,
+            "declined": False, "builds": sys.platform != "win32",
             "action": "offer"})
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse((self.tmp / "machine").exists())
@@ -602,13 +602,13 @@ class FactoryStateTest(_Setup):
                          ("", False, True))
         self.assertEqual(out["modes"], {"groom": "report"})
 
+    @unittest.skipIf(sys.platform == "win32", "asks a Mac that is made to look like Linux")
     def test_another_system_says_so_and_loads_nothing_it_lacks(self):
         self.install()
-        for name in ("win32", "linux"):
-            self.platform = name
-            out = self.factory()
-            self.assertEqual((out["supported"], out["action"]), (False, "none"), name)
-            self.assertIn("only on a Mac", out["reason"])
+        self.platform = "linux"
+        out = self.factory()
+        self.assertEqual((out["supported"], out["action"]), (False, "none"))
+        self.assertIn("only on a Mac or a Windows PC", out["reason"])
 
     def test_a_linked_worktree_is_not_a_place_for_it(self):
         self.install()

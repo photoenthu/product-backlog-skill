@@ -30,7 +30,7 @@ import factory_asks as asks  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_machine as machine  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import fixture_git, git_project, group_gone, requires_ps, temporary_work_dir  # noqa: E402
+from support import fixture_git, git_project, group_gone, requires_ps, temporary_work_dir, requires_unix  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -304,6 +304,7 @@ class StopTest(Project):
         self.assertTrue(result["killed"])
         self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
 
+    @requires_unix("a process group")
     def test_a_process_that_is_not_the_run_is_not_signalled(self):
         child = subprocess.Popen(SLEEPER, start_new_session=True)
         self.addCleanup(self._reap, child)
@@ -364,6 +365,7 @@ def _gone(pid) -> bool:
 
 
 class SigtermTest(Project):
+    @requires_unix("a signal that ends the launcher")
     def test_install_sigterm_raises_terminated_only_during_a_run(self):
         previous = factory.install_sigterm()
         try:
@@ -378,6 +380,7 @@ class SigtermTest(Project):
             signal.signal(signal.SIGTERM, previous)
         self.assertIs(signal.getsignal(signal.SIGTERM), previous)
 
+    @requires_unix("a signal that ends the launcher")
     def test_outside_a_run_sigterm_is_noted_for_the_next_safe_point(self):
         previous = factory.install_sigterm()
         try:
@@ -398,6 +401,7 @@ class SigtermTest(Project):
         self.assertTrue(issubclass(factory.Terminated, BaseException))
         self.assertFalse(issubclass(factory.Terminated, Exception))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_tick_sent_sigterm_ends_its_run_and_records_it(self):
         cfg = store.load_config(self.path)
         cfg.update(enabled=True, probe=dict(cfg["probe"], enabled=False))

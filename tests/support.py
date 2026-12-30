@@ -88,6 +88,47 @@ def group_gone(pid) -> bool:
     return False
 
 
+def pid_gone(pid: int, seconds: float = 5.0) -> bool:
+    """Whether process `pid` has ended (and been reaped by its new parent)
+    within `seconds`."""
+    if os.name == "nt":                 # os.kill(pid, 0) would press Ctrl-C there
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel.OpenProcess(0x100000, False, pid)           # SYNCHRONIZE
+        if not handle:
+            return True
+        try:
+            return kernel.WaitForSingleObject(ctypes.c_void_p(handle), int(seconds * 1000)) == 0
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(handle))
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def hangs(pidfile) -> str:
+    """A program (for `program`) that starts a child, notes the child's pid in
+    `pidfile` and never ends by itself; nor does the child."""
+    return (f"#!{sys.executable}\nimport subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+            f"open({str(pidfile)!r}, 'w').write(str(child.pid))\ntime.sleep(300)\n")
+
+
+def home_env(folder) -> dict:
+    """The variables that make `folder` the account's home for Path.home():
+    HOME, and on Windows USERPROFILE too."""
+    named = {"HOME": str(folder)}
+    if os.name == "nt":
+        named["USERPROFILE"] = str(folder)
+    return named
+
+
 def folder_locked(folder) -> bool:
     """Whether anyone holds the backlog's write lock (core.write_lock) on
     `folder` now."""
@@ -127,11 +168,22 @@ def not_on_windows(reason: str) -> None:
 
 
 def program(path, source: str) -> str:
-    """An executable at `path` whose text is the Python program `source`.
-    Returns the path to start it by. Windows runs no file for its first line,
+    """An executable at `path` whose text is the Python program `source`, or a
+    shell script when it starts with "#!/bin/sh". Returns the path to start it
+    by. Windows runs no file for its first line,
     and a .cmd would read characters of an argument as commands, so there it is
     a real .exe: the starter pip puts in front of every command it installs,
     then the interpreter's path, then the program in a zip."""
+    if source.startswith("#!/bin/sh"):
+        if os.name != "nt":
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(source)
+            os.chmod(path, 0o755)
+            return str(path)
+        import compat
+        source = ("import subprocess, sys\n"
+                  f"sys.exit(subprocess.run([{compat.git_bash()!r}, '-c', {source!r}, 'sh',"
+                  " *sys.argv[1:]]).returncode)\n")
     lines = source.split("\n")
     body = "\n".join(lines[1:] if lines[0].startswith("#!") else lines)
     if os.name != "nt":
@@ -306,12 +358,7 @@ def fake_gh(test: unittest.TestCase, script: str) -> str:
     folder = tempfile.TemporaryDirectory()
     test.addCleanup(folder.cleanup)
     path = os.path.join(os.path.realpath(folder.name), "gh")
-    if script.startswith("#!" + sys.executable):
-        path = program(path, script)
-    else:
-        with open(path, "w") as f:
-            f.write(script if script.startswith("#!") else "#!/bin/sh\n" + script)
-        os.chmod(path, 0o755)
+    path = program(path, script if script.startswith("#!") else "#!/bin/sh\n" + script)
     _set_env(test, GH_ENV, path)
     return path
 

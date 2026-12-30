@@ -388,8 +388,7 @@ def goals_state(root: Path, store: Path, record: dict) -> dict:
 
 # ---------------------------------------------------------------- factory ----
 
-NOT_A_MAC = "the factory runs only on a Mac for now"
-NOT_ON_WINDOWS = "the factory does not run on Windows yet"
+NOT_HERE = "the factory runs only on a Mac or a Windows PC"
 LINKED_WORKTREE = ("this folder is a linked git worktree; run set-up in the project's main "
                    "folder to install its factory")
 NOT_TOP_LEVEL = "the factory needs the backlog in docs/backlog/ at the repository's top level"
@@ -411,7 +410,8 @@ def _inside(child: Path, parent: Path) -> bool:
 
 def factory_state(root: Path, store: Path, record: dict) -> dict:
     """The project's factory on this computer, and what set-up does about it
-    (`action`). Reads files only: launchd is not asked, and nothing is written."""
+    (`action`). Reads files only: the job is not asked for, and
+    nothing is written. `builds`: whether this computer can build at all."""
     out = {"supported": False, "reason": "", "configExists": False, "enabled": False,
            "error": "", "stagesOff": True, "modes": {}, "hasVerifyCommands": False, "job": "missing",
            "declined": record.get("factory") == "declined", "action": "none"}
@@ -428,10 +428,9 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
         out["stagesOff"] = not out["modes"]
         out["hasVerifyCommands"] = bool(cfg["stages"]["verify"]["commands"])
 
-    if compat.WINDOWS:
-        out["reason"] = NOT_ON_WINDOWS
-    elif sys.platform != "darwin":
-        out["reason"] = NOT_A_MAC
+    out["builds"] = factory_store.builds_here(cfg or factory_store.DEFAULT_CONFIG)
+    if not compat.WINDOWS and sys.platform != "darwin":
+        out["reason"] = NOT_HERE
     elif _linked_worktree(root):
         out["reason"] = LINKED_WORKTREE
     elif store.resolve().parent != root / "docs" / "backlog":
@@ -439,7 +438,7 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
     if out["reason"]:
         return out
 
-    import factory_install      # only on a Mac: it does not import on Windows
+    import factory_install
     # A config nobody can read says nothing of the interval, so the default stands in.
     out["job"] = factory_install.job_on_disk(store, cfg or factory_store.DEFAULT_CONFIG)
     if out["job"] != "current" and _inside(REPO, root):     # an install would pin this copy

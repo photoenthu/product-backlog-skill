@@ -51,6 +51,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
           PART: ${{ matrix.part }}
+          BACKLOG_TEST_REAL_TASKS: "1"     # this machine's own Task Scheduler (Windows)
         run: |
           if [ -n "$ONLY" ]; then
             python tests/run_all.py --jobs 4 --part "$PART/3" --only "$ONLY"

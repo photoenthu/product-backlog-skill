@@ -45,7 +45,7 @@ import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 import factory_telegram_setup as tsetup  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN  # noqa: E402
-from support import folder_locked, temporary_work_dir  # noqa: E402
+from support import folder_locked, home_env, temporary_work_dir, requires_unix  # noqa: E402
 
 NOW = datetime(2026, 12, 19, 9, 0, 0, tzinfo=timezone.utc)
 # A JSON text nested too deeply to decode: json.loads raises RecursionError.
@@ -183,6 +183,7 @@ class SecretTest(Machine):
         path.mkdir()                                               # a folder: unreadable
         self.assertIsNone(telegram.load_secret())
 
+    @requires_unix("a file's mode")
     def test_a_problem_is_named(self):
         self.assertIsNone(telegram.secret_problem())               # no file: nothing to say
         telegram.save_secret(secret())
@@ -591,7 +592,7 @@ class EscapeTest(unittest.TestCase):
         (self.real / "telegram-state.json").write_text(json.dumps({"offset": 9}))
         self.before = sorted(p.name for p in self.real.iterdir())
         env = {k: v for k, v in os.environ.items() if k != store.MACHINE_ENV}
-        env["HOME"] = str(self.home)
+        env.update(home_env(self.home))
         env[store.NO_REAL_RUNS_ENV] = "1"
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
@@ -1520,6 +1521,7 @@ class PollTest(Machine):
         self.assertIn("TypeError", lines[1])
         self.assertIn("ValueError", lines[2])
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_during_a_read_is_not_followed_by_a_sleep(self):
         before = signal.getsignal(signal.SIGTERM)
 
@@ -1622,6 +1624,7 @@ class PollTest(Machine):
         sleeps, waits, _ = self.poll([])
         self.assertEqual((sleeps, waits), ([], []))
 
+    @requires_unix("a signal that ends the launcher")
     def test_sigterm_ends_it_cleanly_and_the_old_handler_comes_back(self):
         before = signal.getsignal(signal.SIGTERM)
         seen = []
@@ -1639,6 +1642,7 @@ class PollTest(Machine):
         self.assertEqual(seen, [50])
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    @requires_unix("a signal that ends the launcher")
     def test_sigterm_during_the_long_poll_ends_it(self):
         telegram.save_secret(secret(api="http://127.0.0.1:9"))
         before = signal.getsignal(signal.SIGTERM)
@@ -1894,6 +1898,7 @@ class SetupTest(Operator):
             with self.assertRaises(EOFError):
                 tsetup.terminal_secret("Bot token: ")
 
+    @requires_unix("a terminal with its echo off")
     def test_the_token_reader_hides_what_is_typed_and_puts_the_echo_back(self):
         import pty
         import termios
@@ -2415,6 +2420,7 @@ class StatusTest(Operator):
             readerError={"kind": "unauthorized", "at": store.iso(NOW)}))
         self.assertIn("reader error: none", self.lines_())
 
+    @requires_unix("a file's mode")
     def test_a_secret_with_the_wrong_mode(self):
         telegram.save_secret(self.secret)
         os.chmod(telegram.secret_path(), 0o644)

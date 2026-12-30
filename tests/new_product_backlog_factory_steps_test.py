@@ -10,6 +10,7 @@ import contextlib
 import copy
 import io
 import json
+import shlex
 import os
 import random
 import sys
@@ -797,7 +798,7 @@ class SaidTest(Rows):
         self.assertEqual(got["steps"], steps.listed(core.load(self.path)))
         self.assertIs(got["board"]["build"][0]["held"], True)
         self.assertNotIn("held", got["board"]["triage"][0])
-        self.assertIn(f"steps: 5 things only you can do; see: backlog.py steps {self.path}",
+        self.assertIn(f"steps: 5 things only you can do; see: backlog.py steps {shlex.quote(str(self.path))}",
                       backlog._factory_lines(got, self.path))
 
     def test_no_sentence_holds_a_factory_word(self):

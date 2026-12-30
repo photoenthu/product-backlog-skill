@@ -1,6 +1,6 @@
 ---
 name: backlog-setup
-description: Use when a project needs the product-backlog tooling set up, upgraded or checked. Installs the seven backlog-helpers template skills into the project's .claude/skills/, fills in .claude/backlog-helpers.yml by exploring the repo and asking only what it cannot find out, records the operator's outcome goals in their own words, creates the JSON backlog store, offers to install the backlog factory on a Mac, and reports what was done and what was left empty. Running it again is the upgrade and the health check, and says "nothing to do" when that is true. A skill copy the project has changed is never overwritten; set-up reads it beside the template and proposes only generic improvements, keeping every project-specific instruction. Triggers include "/backlog-setup", "set up the backlog", "configure the backlog from this repo", "set up the backlog from github.com/photoenthu/product-backlog-skill", "install the backlog helpers", "upgrade the backlog skills", "set up the factory", "install the factory" and "check my backlog setup". Not for adding items (add-to-backlog) or ranking them (auto-prioritize).
+description: Use when a project needs the product-backlog tooling set up, upgraded or checked. Installs the seven backlog-helpers template skills into the project's .claude/skills/, fills in .claude/backlog-helpers.yml by exploring the repo and asking only what it cannot find out, records the operator's outcome goals in their own words, creates the JSON backlog store, offers to install the backlog factory, and reports what was done and what was left empty. Running it again is the upgrade and the health check, and says "nothing to do" when that is true. A skill copy the project has changed is never overwritten; set-up reads it beside the template and proposes only generic improvements, keeping every project-specific instruction. Triggers include "/backlog-setup", "set up the backlog", "configure the backlog from this repo", "set up the backlog from github.com/photoenthu/product-backlog-skill", "install the backlog helpers", "upgrade the backlog skills", "set up the factory", "install the factory" and "check my backlog setup". Not for adding items (add-to-backlog) or ranking them (auto-prioritize).
 ---
 
 # Backlog set-up
@@ -345,7 +345,7 @@ this step. Otherwise go by `factory.action`:
 |---|---|
 | `offer` | Ask the question below. On a yes, parts 2 to 4 |
 | `elsewhere` | The settings say this project's factory is on, and this computer has no job for it, so it may be running on another computer. Say so, then ask the question below. On a yes, parts 2 to 4 |
-| `reinstall` | Run `factory doctor` without `--probe` and read its `launchd` line, which says why the job here is out of date. Tell the operator, and ask whether to install it again. On a yes, install it (part 3, number 2), run `factory doctor` without `--probe` once more and report any `FAIL` line. Change no setting, whatever it says |
+| `reinstall` | Run `factory doctor` without `--probe` and read its `launchd` line (on Windows its name is `task`), which says why the job here is out of date. Tell the operator, and ask whether to install it again. On a yes, install it (part 3, number 2), run `factory doctor` without `--probe` once more and report any `FAIL` line. Change no setting, whatever it says |
 | `fix` | Show `factory.error`. Change nothing: the file is the operator's to repair |
 | `none` | The factory is installed here, or was declined. When the operator asked for it and `declined` is true, see "asked for the factory" below. Otherwise go to Step 9 |
 
@@ -358,6 +358,9 @@ The question, in these words or close to them. Ask it on its own and wait for th
 
 Add what is true of this project:
 
+- **Only a part of it**, when `factory.builds` is false (a Windows PC)**:** "On this computer the
+  factory ranks the backlog, checks each item and asks you its questions. It builds and merges
+  nothing here yet." Leave out the next point then.
 - **What it will do.** With `build` and `merge` both absent from `factory.modes`: "Building and
   merging stay off." Otherwise name them: "This project's settings already let it build" (or
   "merge", or both), "and it starts doing that as soon as it is on."
@@ -388,7 +391,8 @@ python3 "<cli>" factory disable "<store>"
 1. **Read the config as it is:** `python3 "<cli>" factory config "<store>"` prints it as
    JSON. Keep that output: it is what you change and write back.
 2. **Propose three build settings, from the profile's `verification:` block and the repo.**
-   They are for later: nothing builds until the operator switches building on.
+   They are for later: nothing builds until the operator switches building on. Leave all
+   three out when `factory.builds` is false.
    Never invent one: an empty value is safe, a wrong command makes every build fail.
    - `stages.verify.commands`: one entry per `verification:` command that passed in
      Step 7 (`tests`, `lint`, `format_check`, `typecheck`, `build`, each `extra`), as
@@ -455,7 +459,7 @@ operator repairs it and runs `/backlog-setup` again.
    python3 "<cli>" factory doctor "<store>" --probe
    ```
 
-   `FAIL launchd` with "no job is installed" is expected here. **Any other `FAIL`: stop.** Install
+   `FAIL launchd` (`FAIL task` on Windows) with "no job is installed" is expected here. **Any other `FAIL`: stop.** Install
    nothing, switch nothing on, and report as in part 4.
 
    With verification commands, read the `verify` line too. It says whether each command's
@@ -472,7 +476,7 @@ operator repairs it and runs `/backlog-setup` again.
    python3 "<cli>" factory launchd "<store>" install
    ```
 
-   It can fail once with "Bootstrap failed: 5: Input/output error". Wait about five seconds and
+   On a Mac it can fail once with "Bootstrap failed: 5: Input/output error". Wait about five seconds and
    run it once more.
 3. **Check the job**, without another run: `python3 "<cli>" factory doctor "<store>"`.
 

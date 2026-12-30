@@ -26,6 +26,7 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import compat  # noqa: E402
 import core  # noqa: E402
+from support import home_env, requires_unix  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
 
@@ -1150,6 +1151,7 @@ class TmpFolderTest(_Project):
     def test_the_variable(self):
         self.assertEqual(store.TMP_ENV, "BACKLOG_FACTORY_TMP_DIR")
 
+    @requires_unix("the account's number")
     def test_tmp_root_follows_the_variable(self):
         tmp = Path(self._dir.name).resolve() / "t"
         with self.environ(BACKLOG_FACTORY_TMP_DIR=str(tmp)):
@@ -1514,7 +1516,7 @@ class MachineFolderTest(_Machine):
         self.assertEqual(store.MACHINE_ENV, "BACKLOG_FACTORY_MACHINE_DIR")
         self.assertEqual(store.machine_dir(), self.machine)
         self.assertEqual(store.machine_stop_path(), self.machine / "stop")
-        with mock.patch.dict(os.environ, {"HOME": str(self.machine.parent / "home")}):
+        with mock.patch.dict(os.environ, {**home_env(self.machine.parent / "home")}):
             del os.environ[store.MACHINE_ENV]
             self.assertEqual(store.machine_dir(),
                              self.machine.parent / "home" / ".claude" / "product-backlog-factory")
@@ -1730,6 +1732,7 @@ class EditorRegistryTest(_Machine):
         fcntl.flock(fd, fcntl.LOCK_EX)
         return fd
 
+    @requires_unix("flock")
     def test_prune_and_write_wait_for_another_editors_registration(self):
         # Final review: one editor's prune read a dead pid, a second editor
         # then wrote its own note on that port, and the first removed it.
@@ -1751,6 +1754,7 @@ class EditorRegistryTest(_Machine):
         self.assertEqual(done, [True])
         self.assertEqual(sorted(os.listdir(folder)), ["9100"])
 
+    @requires_unix("flock")
     def test_a_lock_held_too_long_still_notes_the_port_without_pruning(self):
         folder = self.machine / "editors"
         folder.mkdir(parents=True)
@@ -1779,7 +1783,7 @@ class EditorRegistryEscapeTest(_Project):
 
     def test_under_the_guard_nothing_is_written_or_read(self):
         env = {k: v for k, v in os.environ.items() if k != store.MACHINE_ENV}
-        env["HOME"] = str(self.home)
+        env.update(home_env(self.home))
         env[store.NO_REAL_RUNS_ENV] = "1"
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertTrue(store.machine_escaped())
@@ -1803,7 +1807,7 @@ class MachineStopEscapeTest(_Project):
     def environ(self, guard):
         env = {k: v for k, v in os.environ.items()
                if k not in (store.MACHINE_ENV, store.NO_REAL_RUNS_ENV)}
-        env["HOME"] = str(self.home)
+        env.update(home_env(self.home))
         if guard:
             env[store.NO_REAL_RUNS_ENV] = "1"
         return mock.patch.dict(os.environ, env, clear=True)

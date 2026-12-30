@@ -42,7 +42,7 @@ import factory_stages  # noqa: E402
 import factory_store as store  # noqa: E402
 import factory_telegram as telegram  # noqa: E402
 from fake_telegram import FakeTelegram, TOKEN as TELEGRAM_TOKEN  # noqa: E402
-from support import folder_locked, group_gone, requires_ps, temporary_work_dir  # noqa: E402
+from support import folder_locked, group_gone, requires_ps, temporary_work_dir, requires_unix  # noqa: E402
 
 NOW = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)   # a Monday; 10:00 in New York
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
@@ -6633,6 +6633,7 @@ class SetAsideTest(Clocked):
         self.assertEqual(self.specs, [])
         self.assertEqual(self.state()["notNow"], {})
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_noted_during_a_refusing_prepare_ends_the_tick(self):
         previous = factory.install_sigterm()
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
@@ -7573,6 +7574,7 @@ class SigtermSafePointTest(Clocked):
         os.kill(os.getpid(), signal.SIGTERM)
         time.sleep(0.2)                 # the handler runs here, or raises here in a run
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_during_a_commit_lets_it_finish(self):
         committed = []
 
@@ -7593,6 +7595,7 @@ class SigtermSafePointTest(Clocked):
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_during_prepare_ends_the_tick_before_the_run(self):
         prepared = []
 
@@ -7609,6 +7612,7 @@ class SigtermSafePointTest(Clocked):
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
         self.assertEqual(self.state()["lastOutcome"], "ended")
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_after_the_run_returned_lets_it_settle(self):
         def next_(item, result):
             self.sigterm()
@@ -7622,6 +7626,7 @@ class SigtermSafePointTest(Clocked):
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
         self.assertEqual(self.of_type("run-abandoned"), [])
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_during_the_run_ends_it_as_interrupted(self):
         def during(spec, on_start, on_heartbeat):
             on_start(4242)
@@ -7636,6 +7641,7 @@ class SigtermSafePointTest(Clocked):
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_during_a_code_stage_ends_it_as_interrupted(self):
         def run(item, cfg, ctx):
             self.sigterm()
@@ -7646,6 +7652,7 @@ class SigtermSafePointTest(Clocked):
         self.assertEqual([e["outcome"] for e in self.finished()], ["interrupted"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
+    @requires_unix("a signal that ends the launcher")
     def test_check_ends_prepare_once_a_sigterm_is_noted(self):
         returned = []
 
@@ -7664,6 +7671,7 @@ class SigtermSafePointTest(Clocked):
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_noted_sigterm_ends_a_command_prepare_runs_with_check_as_its_heartbeat(self):
         pids, took = [], []
 
@@ -7688,6 +7696,7 @@ class SigtermSafePointTest(Clocked):
         self.assertIsNone(self.state()["run"])
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_sigterm_noted_before_the_runner_is_called_charges_nothing(self):
         def input_(item, cfg, data):
             self.sigterm()                  # after prepare's safe point, before the run
@@ -7707,6 +7716,7 @@ class SigtermSafePointTest(Clocked):
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_noted_sigterm_ends_nothing_once_the_handler_is_gone(self):
         self.sigterm()                  # outside a run: only noted
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
@@ -7938,6 +7948,7 @@ class CodeStageSigtermTest(Clocked):
         state = self.state()
         self.assertEqual((state["run"], state["lastOutcome"]), (None, "ended"))
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_swallowed_sigterm_ends_it_at_the_next_command(self):
         marker = self.work / "second-ran"
         caught, ran = [], []
@@ -7963,6 +7974,7 @@ class CodeStageSigtermTest(Clocked):
         self.assertFalse(marker.exists())
         self.assert_ended_as_a_sigterm_tick()
 
+    @requires_unix("a signal that ends the launcher")
     def test_a_swallowed_sigterm_ends_it_when_the_handler_returns(self):
         def run(item, cfg, ctx):
             self.sigterm_soon()

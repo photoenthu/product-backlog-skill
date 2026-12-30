@@ -698,6 +698,7 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(done["error"].startswith("could not start claude"))
         self.assertEqual(done["startError"], "binary")
 
+    @support.requires_unix("a file's mode")
     def test_a_binary_that_cannot_be_executed(self):
         self.fake.chmod(0o644)
         done = runner.run(self.spec())

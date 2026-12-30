@@ -1274,7 +1274,7 @@ class GroomSchemaTest(unittest.TestCase):
         spec = stages.STAGES["groom"]["spec"]({"id": "BL-001"}, config(groom="on"),
                                               Path("/x/runs/r-1/result.json"), {})
         self.assertIn("\n" + stages.prompt("voice").rstrip("\n") + "\n", spec["prompt"])
-        self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
+        self.assertIn(str(Path("/x/runs/r-1/input.json")), spec["prompt"])
         for mark in (VOICE, "{input}"):
             self.assertNotIn(mark, spec["prompt"])
         self.assertEqual(spec["jsonSchema"], steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG))
@@ -1355,7 +1355,7 @@ class GroomSchemaTest(unittest.TestCase):
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertEqual(spec["jsonSchema"], steps.schema(stages.GROOM_SCHEMA, store.DEFAULT_CONFIG))
-        self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
+        self.assertIn(str(Path("/x/runs/r-1/input.json")), spec["prompt"])
         self.assertNotIn("{input}", spec["prompt"])
         self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
                          (60, 2.0, 1200))

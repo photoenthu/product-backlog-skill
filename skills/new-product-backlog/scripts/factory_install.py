@@ -201,9 +201,29 @@ def trim_log(log):
         pass
 
 
+def end_together():
+    """Put this process in a job of its own that ends with it: Task Scheduler
+    ends only the launcher, and a tick or a reader that lived on would keep
+    its lock. Without the job the work still runs."""
+    try:
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel.GetCurrentProcess.restype = ctypes.c_void_p
+        info = ctypes.create_string_buffer(144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+        info[16:20] = (0x2000).to_bytes(4, "little")        # KILL_ON_JOB_CLOSE
+        job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+        kernel.SetInformationJobObject(job, 9, info, len(info))
+        kernel.AssignProcessToJobObject(job, ctypes.c_void_p(kernel.GetCurrentProcess()))
+        return job                      # never closed by hand: it closes with the process
+    except (OSError, AttributeError):
+        return None
+
+
 def main():
     backlog, installed_from, log = sys.argv[1:4]
     trim_log(log)
+    end_together()
     env = dict((k, v) for k, v in os.environ.items() if k.upper() in KEEP)
     python = os.path.join(os.path.dirname(sys.executable), "python.exe")
     python = python if os.path.exists(python) else sys.executable
@@ -1568,6 +1588,28 @@ def _main_check(add, path, root, cfg, state) -> None:
                                            "commit outside the backlog's folder is on it")
 
 
+def _launchd_disabled(run, name, problems, notes) -> None:
+    """Whether launchd has the job's label disabled. On Windows the line
+    above this one says it (win_tasks.state's "enabled")."""
+    try:
+        shown = run(["launchctl", "print-disabled", f"gui/{compat.uid()}"],
+                    capture_output=True, text=True, timeout=LAUNCHCTL_SECONDS)
+    except subprocess.TimeoutExpired:
+        notes.append(f"launchctl print-disabled did not answer within {LAUNCHCTL_SECONDS} "
+                     "seconds")
+    except OSError as e:
+        notes.append(f"launchctl could not be run ({e.strerror or type(e).__name__})")
+    else:
+        for line in (shown.stdout or "").splitlines() if shown.returncode == 0 else ():
+            found = _DISABLED_RE.match(line)
+            if found and found.group(1) == name and found.group(2) in ("disabled", "true"):
+                problems.append(f"launchd has {name} disabled, so it is not loaded at the next "
+                                f"login; run: launchctl enable gui/{compat.uid()}/{name}")
+        if shown.returncode != 0:
+            notes.append("launchctl print-disabled failed: "
+                         + (_first_line(shown.stderr, shown.stdout) or f"exit {shown.returncode}"))
+
+
 def _job_check(add, run, path, root, home) -> None:
     """The copy of backlog.py the job runs (the installed plist's, through
     choose_copy; with none installed, the one a job installed from here
@@ -1604,25 +1646,9 @@ def _job_check(add, run, path, root, home) -> None:
         inside = os.path.relpath(os.path.realpath(copy), repo)
         problems.append(f"this job runs code its own builds change ({inside} in this "
                         "repository): install it from a separate clone or the plugin cache")
-    try:
-        shown = run(["launchctl", "print-disabled", f"gui/{compat.uid()}"],
-                    capture_output=True, text=True, timeout=LAUNCHCTL_SECONDS)
-    except subprocess.TimeoutExpired:
-        notes.append(f"launchctl print-disabled did not answer within {LAUNCHCTL_SECONDS} "
-                     "seconds")
-    except OSError as e:
-        notes.append(f"launchctl could not be run ({e.strerror or type(e).__name__})")
-    else:
-        name = label(path)
-        for line in (shown.stdout or "").splitlines() if shown.returncode == 0 else ():
-            found = _DISABLED_RE.match(line)
-            if found and found.group(1) == name and found.group(2) in ("disabled", "true"):
-                problems.append(f"launchd has {name} disabled, so it is not loaded at the next "
-                                f"login; run: launchctl enable gui/{compat.uid()}/{name}")
-        if shown.returncode != 0:
-            notes.append("launchctl print-disabled failed: "
-                         + (_first_line(shown.stderr, shown.stdout) or f"exit {shown.returncode}"))
-    if isinstance(installed, dict) and "ProcessType" in installed:
+    if not compat.WINDOWS:
+        _launchd_disabled(run, label(path), problems, notes)
+    if not compat.WINDOWS and isinstance(installed, dict) and "ProcessType" in installed:
         kind = f"ProcessType {store.one_line(str(installed['ProcessType']), 32)}"
         if problems:
             problems.append(kind)

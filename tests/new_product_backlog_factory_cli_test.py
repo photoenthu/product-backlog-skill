@@ -31,7 +31,9 @@ CLI = SCRIPTS / "backlog.py"
 # A test process can never start the real claude: see factory_runner.NO_REAL_RUNS_ENV.
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from support import requires_unix  # noqa: E402
 import backlog  # noqa: E402
 import core  # noqa: E402
 import factory  # noqa: E402
@@ -1149,7 +1151,7 @@ class FactoryDrawingCliTest(_Decisions):
         self.put([a_decision(1)], wireframe=WIREFRAME, name="Another")     # a question first
         lines = self.ok("drawing").splitlines()
         self.assertEqual(lines[0], f"{a}  Reset a password: {WIREFRAME['headline']}")
-        self.assertEqual(lines[1], f"  See it: factory drawing {self.path} {a}")
+        self.assertEqual(lines[1], f"  See it: factory drawing {shlex.quote(str(self.path))} {a}")
         self.assertEqual(len(lines), 2)
 
     def test_one_drawing_and_the_two_commands(self):
@@ -1159,8 +1161,8 @@ class FactoryDrawingCliTest(_Decisions):
                       "  1. Reset password (New screen)",
                       "        Email [________]   [ Send link ]",
                       "  If you approve it: The build starts from this drawing.",
-                      f"  Approve: factory drawing {self.path} {a} --approve --since {SINCE}",
-                      f'  Ask for changes: factory drawing {self.path} {a} --change "..." '
+                      f"  Approve: factory drawing {shlex.quote(str(self.path))} {a} --approve --since {SINCE}",
+                      f'  Ask for changes: factory drawing {shlex.quote(str(self.path))} {a} --change "..." '
                       f"--since {SINCE}"):
             self.assertIn(words + "\n", text + "\n")
         self.assertNotIn("Main part", text)             # its only area needs no label
@@ -1168,15 +1170,15 @@ class FactoryDrawingCliTest(_Decisions):
     def test_status_says_what_waits_and_what_is_switched_off(self):
         self.assertNotIn("drawings:", self.ok("status"))
         self.put([], wireframe=WIREFRAME)
-        self.assertIn(f"drawings: 1 waiting for you; see: factory drawing {self.path}",
+        self.assertIn(f"drawings: 1 waiting for you; see: factory drawing {shlex.quote(str(self.path))}",
                       self.ok("status"))
         b = self.put([], stage="wireframe")
         out = self.ok("status")
         self.assertIn(f"drawings: {b} waits for a drawing, but drawings are switched off "
                       "(stages.wireframe.mode); switch them on, or go on without one: factory "
-                      f"set-stage {self.path} {b} build", out)
+                      f"set-stage {shlex.quote(str(self.path))} {b} build", out)
         [said] = factory.status(self.path)["drawings"]["pausedText"]     # the tab's sentence
-        self.assertIn("drawings: " + said.replace("<path>", str(self.path)), out.splitlines())
+        self.assertIn("drawings: " + said.replace("<path>", shlex.quote(str(self.path))), out.splitlines())
         self.assertIn("drawing 1", next(l for l in out.splitlines() if l.startswith("items:")))
         self.assertNotIn("wireframe 1", out)
 
@@ -1197,7 +1199,7 @@ class FactoryDrawingCliTest(_Decisions):
     def test_the_command_in_the_status_can_be_pasted_whatever_the_id(self):
         a = self.put([], stage="wireframe")
         self.damage(a, lambda row: row.update(id="BL-1; rm x"))
-        self.assertIn(f"factory set-stage {self.path} 'BL-1; rm x' build", self.ok("status"))
+        self.assertIn(f"factory set-stage {shlex.quote(str(self.path))} 'BL-1; rm x' build", self.ok("status"))
 
     def test_the_command_line_shows_the_text_the_board_shows(self):
         a = self.put([], wireframe=dict(
@@ -1344,7 +1346,7 @@ class FactoryDrawingCliTest(_Decisions):
     def test_a_mock_page_is_offered_asked_for_and_awaited(self):
         self.drawings("on")
         a = self.put([], wireframe=WIREFRAME)
-        command = f"  Ask for a mock page: factory drawing {self.path} {a} --mock --since {SINCE}"
+        command = f"  Ask for a mock page: factory drawing {shlex.quote(str(self.path))} {a} --mock --since {SINCE}"
         text = self.ok("drawing", a)
         self.assertIn("  A mock page shows how this could look. It is made only when you ask, and "
                       "the drawing then comes back to you as it is.\n", text)
@@ -1357,7 +1359,7 @@ class FactoryDrawingCliTest(_Decisions):
         self.assertEqual(lines[-2:], [
             "  You asked for a mock page of this drawing. The drawing comes back to you when it "
             "is made, or when it could not be made.",
-            f"  Back without one: factory set-stage {self.path} {a} decide"])
+            f"  Back without one: factory set-stage {shlex.quote(str(self.path))} {a} decide"])
 
     def test_a_page_awaited_while_the_factory_does_not_run(self):
         self.drawings("on")
@@ -1365,7 +1367,7 @@ class FactoryDrawingCliTest(_Decisions):
         self.ok("drawing", a, "--mock")
         said = ("  You asked for a mock page of this drawing. The factory is not running now, so "
                 "nobody is making it. To have the drawing back without one: factory set-stage "
-                f"{self.path} {a} decide")
+                f"{shlex.quote(str(self.path))} {a} decide")
         state = factory_store.load_state(self.path)
         state["hold"] = {"kind": "overage", "since": SINCE, "detail": "x"}
         factory_store.save_state(self.path, state)
@@ -1414,13 +1416,13 @@ class FactoryDrawingCliTest(_Decisions):
         self.drawings("off")
         self.assertIn(f"drawings: {a} waits for a mock page, but drawings are switched off "
                       "(stages.wireframe.mode); switch them on, or go back to its drawing: "
-                      f"factory set-stage {self.path} {a} decide\n", self.ok("status"))
+                      f"factory set-stage {shlex.quote(str(self.path))} {a} decide\n", self.ok("status"))
         self.assertEqual(factory.status(self.path)["drawings"]["paused"], [a])
         text = self.ok("drawing", a)
         self.assertEqual(text.splitlines()[-1],
                          f"  {a} waits for a mock page, but drawings are switched off "
                          "(stages.wireframe.mode); switch them on, or go back to its drawing: "
-                         f"factory set-stage {self.path} {a} decide")
+                         f"factory set-stage {shlex.quote(str(self.path))} {a} decide")
         self.assertNotIn("You asked for a mock page", text)
         self.assertEqual(text.count("set-stage"), 1)
         self.ok("set-stage", a, "decide")
@@ -2031,7 +2033,7 @@ class FactoryTelegramCliTest(_Cli):
         self.home = self.root / "home"
         self.home.mkdir()
         self.machine = self.root / "machine"
-        self.env["HOME"] = str(self.home)
+        self.env.update(home_env(self.home))
 
     def telegram(self, *args, path=None, **kw):
         return subprocess.run([sys.executable, str(CLI), "factory", "telegram",
@@ -2067,7 +2069,7 @@ class FactoryTelegramCliTest(_Cli):
         r = self.telegram("status", path=gone)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(gone.parent.exists())
-        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+        with mock.patch.dict(os.environ, {**home_env(self.home),
                                           "BACKLOG_FACTORY_MACHINE_DIR": str(self.machine)}):
             import factory_install
             calls = []
@@ -2113,7 +2115,7 @@ class FactoryTelegramCliTest(_Cli):
         real_install, real_uninstall = factory_install.install_reader, \
             factory_install.uninstall_reader
         out = []
-        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+        with mock.patch.dict(os.environ, {**home_env(self.home),
                                           "BACKLOG_FACTORY_MACHINE_DIR": str(self.machine)}), \
                 mock.patch.object(factory_install, "install_reader",
                                   side_effect=lambda run_=None, home=None, backlog_path=None:
@@ -2140,6 +2142,7 @@ class FactoryTelegramCliTest(_Cli):
         code, out, calls = self.in_process("uninstall")
         self.assertEqual((code, out), (0, ["no reader job was installed"]))
 
+    @requires_unix("a signal that ends the launcher")
     def test_poll_trims_its_log_and_ends_on_sigterm(self):
         import select
         import signal
@@ -2292,7 +2295,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 import factory_git  # noqa: E402
 import factory_intake  # noqa: E402
 import factory_merge  # noqa: E402
-from support import (folder_locked, gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
+from support import (home_env, folder_locked, gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
                      fixture_git, requires_node, run_tab, temporary_work_dir)
 
 C1, C2, C3 = "1" * 40, "2" * 40, "3" * 40

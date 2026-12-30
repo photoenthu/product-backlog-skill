@@ -210,7 +210,7 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], questions.QUESTIONS_SCHEMA)
-        self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
+        self.assertIn(str(Path("/x/runs/r-1/input.json")), spec["prompt"])
         self.assertNotIn("{input}", spec["prompt"])
         self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
                          (60, 2.0, 1200))
@@ -1064,7 +1064,7 @@ class ScreenSchemaTest(unittest.TestCase):
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], questions.SCREEN_SCHEMA)
-        self.assertIn("/x/runs/r-2/input.json", spec["prompt"])
+        self.assertIn(str(Path("/x/runs/r-2/input.json")), spec["prompt"])
         self.assertNotIn("{input}", spec["prompt"])
         self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
                          (40, 1.0, 900))

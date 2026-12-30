@@ -29,36 +29,23 @@ os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 import factory_git as fgit  # noqa: E402
 import factory_runner  # noqa: E402
 import factory_store as store  # noqa: E402
-from support import fake_gh, fixture_git, git_project, plumbed_commit  # noqa: E402
+from support import (home_env, fake_gh, fixture_git, git_project, hangs, pid_gone,  # noqa: E402
+                     plumbed_commit, program, requires_unix)
 
 
 def fake_binary(test, name, script) -> str:
-    """A folder holding an executable `name` (a shell script), put first on
+    """A folder holding an executable `name` (a shell script, or a program
+    that begins with "#!"), put first on
     the PATH for the rest of `test`. Returns the folder."""
     folder = tempfile.TemporaryDirectory()
     test.addCleanup(folder.cleanup)
-    path = os.path.join(os.path.realpath(folder.name), name)
-    with open(path, "w") as f:
-        f.write("#!/bin/sh\n" + script)
-    os.chmod(path, 0o755)
+    path = program(os.path.join(os.path.realpath(folder.name), name),
+                   script if script.startswith("#!") else "#!/bin/sh\n" + script)
     patcher = mock.patch.dict(os.environ, {
         "PATH": os.path.dirname(path) + os.pathsep + os.environ["PATH"]})
     patcher.start()
     test.addCleanup(patcher.stop)
     return os.path.dirname(path)
-
-
-def gone(pid, seconds=5.0) -> bool:
-    """Whether process `pid` has ended (and been reaped by its new parent)
-    within `seconds`."""
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        time.sleep(0.05)
-    return False
 
 
 LINES = (2000, 20_000, "# m: ", "# c: ")     # diff_file's line_max, longest, mark and more
@@ -279,21 +266,21 @@ class RunTest(Project):
 
     def test_a_timeout_ends_git_s_whole_process_group(self):
         pidfile = self.scratch / "child.pid"
-        fake_binary(self, "git", f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
+        fake_binary(self, "git", hangs(pidfile))
         started = time.monotonic()
         with self.assertRaises(fgit.GitError) as caught:
             fgit.run(self.root, ["status"], timeout=1)
         self.assertEqual(caught.exception.kind, "timeout")
         self.assertLess(time.monotonic() - started, 30)
-        self.assertTrue(gone(int(pidfile.read_text())))
+        self.assertTrue(pid_gone(int(pidfile.read_text())))
 
     def test_a_bounded_read_that_times_out_ends_the_group(self):
         pidfile = self.scratch / "child.pid"
-        fake_binary(self, "git", f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
+        fake_binary(self, "git", hangs(pidfile))
         with self.assertRaises(fgit.GitError) as caught:
             fgit._stream(self.root, ["diff"], 1, lambda stream: (stream.read(), False))
         self.assertEqual(caught.exception.kind, "timeout")
-        self.assertTrue(gone(int(pidfile.read_text())))
+        self.assertTrue(pid_gone(int(pidfile.read_text())))
 
     def test_a_missing_git(self):
         with mock.patch.dict(os.environ, {"PATH": str(self.scratch / "nothing-here")}):
@@ -1208,7 +1195,7 @@ class IsolationTest(Project):
             (folder / "ignore").write_text("*.txt\n")
             (folder / "attributes").write_text("*.md -diff\n")
         (self.root / "note.txt").write_text("n\n")
-        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+        with mock.patch.dict(os.environ, {**home_env(home)}):
             status = fixture_git(self.root, "status", "--porcelain")
             self.assertIn("?? note.txt", status)
             head = self.commit(files={"README.md": "# Changed\n"})
@@ -1699,11 +1686,11 @@ class GhTest(unittest.TestCase):
                 self.assertEqual(caught.exception.kind, kind)
         pidfile = Path(tempfile.mkdtemp()) / "child.pid"
         self.addCleanup(lambda: pidfile.unlink(missing_ok=True) or pidfile.parent.rmdir())
-        fake_gh(self, f'sleep 300 &\necho $! > "{pidfile}"\nsleep 300\n')
+        fake_gh(self, hangs(pidfile))
         with self.assertRaises(fgit.GhError) as caught:
             fgit.gh(["pr", "list"], timeout=1)
         self.assertEqual(caught.exception.kind, "timeout")
-        self.assertTrue(gone(int(pidfile.read_text())))     # the whole group ended
+        self.assertTrue(pid_gone(int(pidfile.read_text())))     # the whole group ended
         with mock.patch.dict(os.environ, {fgit.GH_ENV: "/nonexistent/gh"}):
             with self.assertRaises(fgit.GhError) as caught:
                 fgit.gh(["pr", "list"])
@@ -1756,7 +1743,7 @@ class CutLocalPathsTest(unittest.TestCase):
         # "/home/tiles" may be an address of the product; the folder this
         # account lives in is not, alone or with something in it.
         for home in ("/home/somebody", "/srv/people/somebody", "/Users/somebody"):
-            with self.subTest(home=home), mock.patch.dict(os.environ, {"HOME": home}):
+            with self.subTest(home=home), mock.patch.dict(os.environ, {**home_env(home)}):
                 for text, shown in ((home, "\u2026"), (home + "/", "\u2026"),
                                     (f"In {home} now", "In \u2026 now"),
                                     (f"In {home}/a/plan.md now", "In \u2026/plan.md now"),
@@ -1764,11 +1751,11 @@ class CutLocalPathsTest(unittest.TestCase):
                                     ("/srv/people", "/srv/people")):
                     self.assertEqual(fgit.cut_local_paths(text, "/srv/work/shop"), shown, text)
                 self.assertEqual(fgit.cut_local_paths(home, home), "\u2026")
-        with mock.patch.dict(os.environ, {"HOME": "/srv/people/somebody"}):
+        with mock.patch.dict(os.environ, {**home_env("/srv/people/somebody")}):
             for text in ("/srv/people/somebody-else/x", "/srv/people/other"):
                 self.assertEqual(fgit.cut_local_paths(text), text)
         for home in ("/", ""):
-            with mock.patch.dict(os.environ, {"HOME": home}):
+            with mock.patch.dict(os.environ, {**home_env(home)}):
                 self.assertEqual(fgit.cut_local_paths("/settings/account"), "/settings/account")
 
     def test_a_home_folder_behind_a_volume_is_cut(self):

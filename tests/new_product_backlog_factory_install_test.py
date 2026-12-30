@@ -26,6 +26,7 @@ sys.path.insert(0, str(SCRIPTS))
 os.environ.setdefault("BACKLOG_FACTORY_NO_REAL_RUNS", "1")
 
 import core  # noqa: E402
+from support import home_env, requires_unix  # noqa: E402
 import factory  # noqa: E402
 import factory_events as events  # noqa: E402
 import factory_install as install  # noqa: E402
@@ -129,6 +130,7 @@ class PlistTest(Project):
         self.assertTrue(install.label(one).startswith(install.LABEL_PREFIX + "app-"))
         self.assertTrue(install.label(two).startswith(install.LABEL_PREFIX + "app-"))
 
+    @requires_unix("launchd's file")
     def test_plist(self):
         job = install.plist(self.path, tick_minutes=5, script="/x/backlog.py",
                             python="/usr/bin/python3", claude="/opt/tools/claude")
@@ -143,11 +145,13 @@ class PlistTest(Project):
         self.assertIs(job["RunAtLoad"], False)
         plistlib.dumps(job)                                  # it serialises
 
+    @requires_unix("launchd's file")
     def test_the_tick_job_runs_at_standard_priority(self):
         # Background throttles a build and its tests; the reader stays Background.
         self.assertEqual(install.plist(self.path)["ProcessType"], "Standard")
         self.assertEqual(install.reader_plist(self.path)["ProcessType"], "Background")
 
+    @requires_unix("launchd's file")
     def test_defaults_point_at_this_checkout(self):
         job = install.plist(self.path)
         python = job["ProgramArguments"][0]
@@ -158,6 +162,7 @@ class PlistTest(Project):
         self.assertEqual(job["StartInterval"], 600)
 
 
+@requires_unix("launchd")
 class InstallTest(Project):
     def test_install_writes_the_launcher_and_a_four_entry_job(self):
         target = install.install(self.path, run=fake_run(self.calls), home=self.home)
@@ -595,6 +600,7 @@ class ChooseCopyTest(unittest.TestCase):
         self.assertEqual(self.both(found["0.14.0"]), found["0.14.0"])
 
 
+@requires_unix("the Mac's launcher")
 class LauncherRunTest(unittest.TestCase):
     """Executes the launcher file itself, against a fake backlog.py written
     here. The real backlog.py is never run."""
@@ -677,6 +683,7 @@ class LauncherTextTest(unittest.TestCase):
         self.assertEqual(install.READER_LAUNCHER_NAME, "telegram-v1.py")
 
 
+@requires_unix("the Mac's launcher")
 class ReaderLauncherRunTest(unittest.TestCase):
     """Executes the reader's launcher file against a fake backlog.py."""
 
@@ -744,6 +751,7 @@ class JobOnDiskTest(DoctorBase):
         self.assertEqual(self.on_disk(), "outdated")
 
 
+@requires_unix("launchd")
 class ReaderJobTest(Project):
     """The Telegram reader's launchd job: one per computer."""
 
@@ -941,6 +949,7 @@ class ReaderJobTest(Project):
                          "installed, but its plist cannot be read")
 
 
+@requires_unix("launchd")
 class NoRealLaunchctlTest(Project):
     """In a test process (BACKLOG_FACTORY_NO_REAL_RUNS set), the default
     `run` never reaches launchctl and no job file is written or removed:
@@ -1017,7 +1026,7 @@ class NoRealLaunchctlTest(Project):
         failed would touch only the stand-in."""
         from types import SimpleNamespace
         stand_in = SimpleNamespace(pw_dir=str(self.home))
-        return (mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+        return (mock.patch.dict(os.environ, {**home_env(self.home)}),
                 mock.patch("pwd.getpwuid", return_value=stand_in))
 
     def test_a_fake_run_without_a_home_is_refused_in_the_own_home(self):
@@ -1054,7 +1063,7 @@ class NoRealLaunchctlTest(Project):
         import pwd
         real = pwd.getpwuid(os.getuid()).pw_dir
         calls = []
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+        with mock.patch.dict(os.environ, {**home_env(self.home)}):
             self.assertFalse(install._real_home(self.home))
             self.assertTrue(install._real_home(real))
             install.uninstall_reader(run=fake_run(calls), home=self.home)
@@ -1080,7 +1089,7 @@ class NoRealLaunchctlTest(Project):
             "install_reader": lambda: install.install_reader(run=run, backlog_path=self.path,
                                                               home=self.home),
         }
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+        with mock.patch.dict(os.environ, {**home_env(self.home)}):
             os.environ.pop("BACKLOG_FACTORY_MACHINE_DIR")
             self.assertTrue(store.machine_escaped())
             self.assertEqual(store.machine_dir(),
@@ -1105,6 +1114,7 @@ class NoRealLaunchctlTest(Project):
         self.assertFalse(self.reader_plist.exists())
 
 
+@requires_unix("launchd's words")
 class JobStateTest(unittest.TestCase):
     def test_launchctls_words_are_one_line(self):
         state, code, signal, number = install._job_state(
@@ -1115,6 +1125,7 @@ class JobStateTest(unittest.TestCase):
         self.assertEqual(number, 9)
 
 
+@requires_unix("the Mac's launcher")
 class ReaderLauncherTrimTest(unittest.TestCase):
     """The reader's launcher trims telegram.log beside it before it execs,
     with the tick's limits, so a backlog.py that fails at import cannot grow
@@ -1208,6 +1219,7 @@ class TelegramDoctorTest(DoctorBase):
         store.save_config(self.path, cfg)
         self.assertIn("up to 5 minutes", self.doctor()["telegram"]["detail"])
 
+    @requires_unix("a file's mode")
     def test_a_secret_whose_mode_is_not_0600_fails(self):
         telegram.save_secret(SECRET)
         os.chmod(telegram.secret_path(), 0o644)
@@ -1926,6 +1938,7 @@ GH_TWO_ACCOUNTS = """github.com
 """
 
 
+@requires_unix("release 3: a build on Windows")
 class BuildDoctorTest(unittest.TestCase):
     """The eight lines a build needs. Every program goes through the fake
     run (BuildRun); git runs for real only in the temporary project."""

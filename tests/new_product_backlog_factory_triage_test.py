@@ -205,7 +205,7 @@ class SchemaTest(unittest.TestCase):
         self.assertEqual((spec["tools"], spec["noSkills"], spec["model"]),
                          ("Read,Grep,Glob", True, "opus"))
         self.assertIs(spec["jsonSchema"], triage.TRIAGE_SCHEMA)
-        self.assertIn("/x/runs/r-1/input.json", spec["prompt"])
+        self.assertIn(str(Path("/x/runs/r-1/input.json")), spec["prompt"])
         self.assertNotIn("{input}", spec["prompt"])
         self.assertEqual((spec["maxTurns"], spec["maxBudgetUsd"], spec["timeoutSeconds"]),
                          (40, 1.0, 900))
