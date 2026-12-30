@@ -712,6 +712,31 @@ class ReaderLauncherRunTest(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
 
+class JobOnDiskTest(DoctorBase):
+    """What /backlog-setup reads of the job: its file, never launchd."""
+
+    def on_disk(self):
+        return install.job_on_disk(self.path, store.load_config(self.path), self.home)
+
+    def test_missing_then_current(self):
+        self.assertEqual(self.on_disk(), "missing")
+        self.installed()
+        self.assertEqual(self.on_disk(), "current")
+
+    def test_what_doctor_would_have_installed_again_is_outdated(self):
+        target = self.installed()
+        good = target.read_bytes()
+        target.write_bytes(b"not a plist")
+        self.assertEqual(self.on_disk(), "outdated")
+        target.write_bytes(good)
+        self.assertEqual(self.on_disk(), "current")
+        store.save_config(self.path, dict(store.load_config(self.path), tickMinutes=25))
+        self.assertEqual(self.on_disk(), "outdated")
+        self.installed()
+        install.launcher_path().unlink()
+        self.assertEqual(self.on_disk(), "outdated")
+
+
 class ReaderJobTest(Project):
     """The Telegram reader's launchd job: one per computer."""
 

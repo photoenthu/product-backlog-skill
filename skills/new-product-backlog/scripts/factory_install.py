@@ -613,56 +613,79 @@ def _telegram_checks(add, path, cfg, config_ok, state, run, home) -> None:
             f"factory on this computer; nothing starts until: backlog.py factory resume {path}")
 
 
-def _check_job(add, run, path, cfg, target, home=None) -> None:
-    """The launchd check for an installed plist: readable, made by this
-    version, the launcher in place, a copy to run, a live interpreter, the
-    configured interval, and loaded."""
-    _no_real_launchctl(run, "look at the tick job", home)
-    home = Path(home) if home is not None else Path.home()
+def _plist_problem(target, cfg, home):
+    """What is wrong with the installed plist at `target`, read from the disk
+    alone: (a sentence, None), or (None, the plist) when it is readable, made
+    by this version, has the launcher in place, a copy to run, a live
+    interpreter and the configured interval. Whether launchd has loaded it is
+    _check_job's question."""
     try:
-        installed = plistlib.loads(target.read_bytes())
+        installed = plistlib.loads(Path(target).read_bytes())
         args = installed["ProgramArguments"]
         usable = (isinstance(args, list) and len(args) >= 2
                   and all(isinstance(a, str) for a in args))
     except Exception:                       # any damage means "install it again"
         usable = False
     if not usable:
-        add("launchd", False, "the plist could not be read; install it again")
-        return
+        return "the plist could not be read; install it again", None
     launcher = launcher_path()
     try:
         launcher_text = launcher.read_text(encoding="utf-8")
     except OSError:
         launcher_text = None
+    problem = None
     if Path(args[1]).resolve() != launcher.resolve():
-        add("launchd", False, "the job was installed by an older version; install it again")
+        problem = "the job was installed by an older version; install it again"
     elif launcher_text is None or f"LAUNCHER_VERSION = {LAUNCHER_VERSION}\n" not in launcher_text:
-        add("launchd", False, "the launcher file is missing or out of date; install it again")
+        problem = "the launcher file is missing or out of date; install it again"
     elif installed.get("ProcessType") != TICK_PROCESS_TYPE:
-        add("launchd", False, "the job was installed by an older version (it does not run "
-                              "at standard priority); install it again")
+        problem = ("the job was installed by an older version (it does not run "
+                   "at standard priority); install it again")
     elif len(args) < 4:
-        add("launchd", False, "the job's arguments are incomplete; install it again")
+        problem = "the job's arguments are incomplete; install it again"
     elif choose_copy(args[3], home) is None:
-        add("launchd", False, "no copy of backlog.py can be found; install it again")
+        problem = "no copy of backlog.py can be found; install it again"
     elif not Path(args[0]).exists():
-        add("launchd", False,
-            f"the job's Python ({args[0]}) no longer exists; install it again")
+        problem = f"the job's Python ({args[0]}) no longer exists; install it again"
     elif installed.get("StartInterval") != cfg["tickMinutes"] * 60:
-        add("launchd", False, "the job's interval differs from tickMinutes; install it again")
+        problem = "the job's interval differs from tickMinutes; install it again"
+    return (problem, None) if problem else (None, installed)
+
+
+def job_on_disk(backlog_path, cfg, home=None) -> str:
+    """The project's tick job as its file on this computer has it: "missing",
+    "outdated" (doctor would say to install it again) or "current". It asks
+    launchd nothing, so a job that is there and not loaded is "current".
+    /backlog-setup's inspect reads it."""
+    home = Path(home) if home is not None else Path.home()
+    target = plist_path(backlog_path, home)
+    if not target.exists():
+        return "missing"
+    return "outdated" if _plist_problem(target, cfg, home)[0] else "current"
+
+
+def _check_job(add, run, path, cfg, target, home=None) -> None:
+    """The launchd check for an installed plist: what its file says
+    (_plist_problem), then whether launchd has it loaded."""
+    _no_real_launchctl(run, "look at the tick job", home)
+    home = Path(home) if home is not None else Path.home()
+    problem, installed = _plist_problem(target, cfg, home)
+    if problem:
+        add("launchd", False, problem)
+        return
+    label_ = installed.get("Label") or label(path)
+    try:
+        shown = run(["launchctl", "print", f"gui/{os.getuid()}/{label_}"],
+                    capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        add("launchd", False, "launchctl print did not answer within 10 seconds")
+    except OSError as e:
+        add("launchd", False, f"launchctl could not be run: {e}")
     else:
-        label_ = installed.get("Label") or label(path)
-        try:
-            shown = run(["launchctl", "print", f"gui/{os.getuid()}/{label_}"],
-                        capture_output=True, text=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            add("launchd", False, "launchctl print did not answer within 10 seconds")
-        except OSError as e:
-            add("launchd", False, f"launchctl could not be run: {e}")
-        else:
-            add("launchd", shown.returncode == 0,
-                f"loaded; runs {choose_copy(args[3], home)}" if shown.returncode == 0
-                else "installed but not loaded; install it again")
+        copy = choose_copy(installed["ProgramArguments"][3], home)
+        add("launchd", shown.returncode == 0,
+            f"loaded; runs {copy}" if shown.returncode == 0
+            else "installed but not loaded; install it again")
 
 
 ELSEWHERE_KEYS = ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
