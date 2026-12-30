@@ -34,9 +34,9 @@
 ### Task 5: `/backlog-setup`, documents
 
 - [x] `setup.py` (`builds`), the skill's Step 8, README, `CLAUDE.md`, the skill's own notes.
-- [ ] Trials of the skill as a PC would show it, with fresh sessions.
+- [x] Trials of the skill as a PC would show it, with fresh sessions.
 
 ### Task 6: tests
 
 - [x] The factory's test files on Windows; `new_product_backlog_factory_on_windows_test.py`.
-- [ ] Read what the machines say and mend it until every file that is not on the list passes.
+- [x] Read what the machines say and mend it until every file that is not on the list passes.

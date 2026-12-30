@@ -88,3 +88,21 @@ install to uninstall in the **real** Task Scheduler of the test machine; the lau
   real Telegram there. `factory doctor --probe` is the first thing to run on yours.
 - A PC that is signed out, asleep or switched off runs nothing.
 - A virus scanner can hold a file for a moment; a save tries again for two seconds.
+
+## Settled while building
+
+These override the text above.
+
+1. **The prompt goes in through standard input**, and the job's launcher trims the log: Task Scheduler starts a
+   program without a console, so nothing else could keep what the tick said.
+2. **A run is ended through its job object, never by a signal.** The first run of the tests on Windows showed the
+   runner still naming `SIGKILL` after a run had ended, which Windows does not have: every run would have ended in
+   an error. `compat.KILL` is the one name for it now.
+3. **A path is cut from a text by Windows' rules first, then by the usual ones.** Without that
+   `C:\Users\me\project\x.py` was shortened only in part, and the account's name could have reached a page.
+4. **`NUL` calls itself a terminal.** Telegram's set-up therefore waited ten minutes for a keyboard that was not
+   there when another program had started it. `compat.is_terminal` asks for a real console.
+5. **A tick that needs a signal to end it is not tested on Windows**: Task Scheduler ends the launcher, and the job
+   object ends the rest. That is tested with the real Task Scheduler instead.
+6. **A git that a test starts does no upkeep of its own** (`gc.auto`, `maintenance.auto`): on GitHub's Macs it wrote
+   into folders the tests were removing. The factory's own git calls never did.
