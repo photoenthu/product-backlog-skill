@@ -1554,7 +1554,7 @@ class MachineStopTest(_Machine):
     def test_an_unreadable_stop_file_means_stopped(self):
         self.machine.mkdir()
         (self.machine / "stop").write_text('{"by": "telegram"}')
-        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
             self.assertEqual(store.machine_stopped(), {"at": None, "by": "file"})
 
     def test_clearing_a_stop_that_is_a_directory_is_one_clear_error(self):

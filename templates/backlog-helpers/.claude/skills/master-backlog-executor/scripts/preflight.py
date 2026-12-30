@@ -33,7 +33,7 @@ from datetime import date
 
 
 def load_items(path: str) -> dict[str, dict]:
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
     items = doc["items"] if isinstance(doc, dict) else doc
     return {it["id"]: it for it in items}
@@ -67,6 +67,8 @@ def topo_order(ready: list[str], by_id: dict[str, dict]) -> tuple[list[str], lis
 
 
 def main(argv: list[str]) -> int:
+    if hasattr(sys.stdout, "reconfigure"):      # Windows prints in another encoding by itself
+        sys.stdout.reconfigure(encoding="utf-8")
     if len(argv) < 3:
         print("usage: preflight.py <backlog.json> <ID> <ID> ...", file=sys.stderr)
         return 2

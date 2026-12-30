@@ -613,7 +613,7 @@ class ServerCommitTest(_Served):
 
 STATUS_KEYS = ["alerts", "blackout", "board", "budget", "config", "counts", "daily", "days", "decisions",
                "deploy",
-               "drawings", "editorRegistered", "main", "mergeError", "notNow", "note", "noticed", "now", "precedents", "prs", "recent", "review",
+               "drawings", "editorRegistered", "main", "mergeError", "notNow", "note", "noticed", "now", "precedents", "prs", "recent", "review", "runsHere",
                "state", "steps", "stopped", "stoppedEverywhere", "telegram"]
 MARKET = [{"days": ["mon", "tue", "wed", "thu", "fri"], "start": "09:30", "end": "16:00",
            "tz": "America/New_York"}]

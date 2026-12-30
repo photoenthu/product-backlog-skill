@@ -32,6 +32,10 @@ Throughout, `<ID>` means an id in your project's format (see `backlog.id_prefix`
 
 An item id and a concern. Accept the id in any case, but don't repair a malformed one. The editor's Groom option sends both: everything after `User's concern/feedback is:` is the concern, possibly over several lines. If either is missing, ask for it, one question per message, and wait. Never guess them.
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 ```bash
 ROOT="$(git rev-parse --show-toplevel)"
 BL="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skills/new-product-backlog/scripts/backlog.py 2>/dev/null | sort -V | tail -1)"   # or backlog.cli_path

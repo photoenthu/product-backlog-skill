@@ -20,11 +20,15 @@ import select
 import stat
 import subprocess
 import sys
-import termios
 import threading
 import time
 from datetime import timedelta
 from pathlib import Path
+
+try:
+    import termios
+except ImportError:           # Windows: set-up is refused there (factory_store.need_runs_here)
+    termios = None
 
 import core
 import factory_store as store

@@ -17,6 +17,7 @@ import stat
 from collections import Counter
 from html.parser import HTMLParser
 
+import compat
 import core
 import factory_store as store
 
@@ -276,8 +277,8 @@ def keep(backlog_path, run: str, page: str) -> None:
     the engine made. Raises OSError."""
     folder = store.runs_dir(backlog_path) / run
     part = folder / (PAGE_FILE + ".tmp")
-    part.write_text(page, encoding="utf-8")
-    os.replace(part, folder / PAGE_FILE)
+    compat.write_text(part, page)
+    compat.replace(part, folder / PAGE_FILE)
 
 
 def made_run(item):
@@ -300,6 +301,15 @@ def _opened(backlog_path, item):
     regular file within the bound is taken."""
     run = made_run(item)
     if run is None:
+        return None
+    if compat.WINDOWS:
+        try:
+            fd = compat.open_plain(store.runs_dir(backlog_path), run, PAGE_FILE)
+        except (OSError, ValueError):
+            return None
+        if 0 < os.fstat(fd).st_size <= PAGE_MAX:
+            return fd
+        os.close(fd)
         return None
     flags, held = os.O_RDONLY | os.O_NOFOLLOW, []
     try:

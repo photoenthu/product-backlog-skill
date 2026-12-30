@@ -34,9 +34,11 @@ def main() -> int:
     ap.add_argument("--depends"); ap.add_argument("--dnbb"); ap.add_argument("--clear-dnbb", action="store_true")
     ap.add_argument("--print-only", action="store_true")
     a = ap.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):      # Windows prints in another encoding by itself
+        sys.stdout.reconfigure(encoding="utf-8")
 
     def cli(*args):
-        r = subprocess.run([sys.executable, a.cli, *args], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, a.cli, *args], capture_output=True, encoding="utf-8")
         if r.returncode:
             sys.exit(r.stderr.strip() or r.stdout.strip())
         return r.stdout

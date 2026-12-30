@@ -23,6 +23,7 @@ import os
 import re
 from pathlib import Path
 
+import compat
 import core
 
 VERSION = 1
@@ -81,8 +82,8 @@ def _write_text(path: Path, text: str) -> None:
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        compat.write_text(tmp, text)
+        compat.replace(tmp, path)
     except OSError as e:
         raise core.BacklogError(f"could not write {path.name}: {e}")
 
@@ -95,7 +96,7 @@ def _read_json(path: Path):
     """Parsed JSON, or None when the file is missing. A file that is present
     but unreadable raises, so a caller never overwrites it with a fresh one."""
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = compat.read_text(path)
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -123,7 +124,7 @@ def ensure_state_dir(backlog_path) -> None:
 
 def read_goals(backlog_path) -> str:
     try:
-        return goals_path(backlog_path).read_text(encoding="utf-8")
+        return compat.read_text(goals_path(backlog_path))
     except FileNotFoundError:
         return ""
     except OSError as e:

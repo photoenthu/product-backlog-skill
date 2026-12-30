@@ -55,6 +55,10 @@ If the operator explicitly grouped ids as one deliverable (e.g. "BL-140+BL-141 t
 
 Resolve the backlog CLI and run the bundled gate. It checks every id for: **exists** (valid id), **not discarded**, **not embargoed** (`doNotBuildBefore` in the future), and **no unfulfilled dependency** (a dependency is satisfied only if it is already `shipped` or is itself earlier in this same batch). It also dependency-orders the runnable set and rejects any cycle.
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 ```bash
 BL="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skills/new-product-backlog/scripts/backlog.py 2>/dev/null | sort -V | tail -1)"   # or backlog.cli_path
 BACKLOG="$(python3 "$BL" default-path)"                                                                                                                       # or backlog.path

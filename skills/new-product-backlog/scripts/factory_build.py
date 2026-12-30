@@ -65,6 +65,7 @@ try:                                    # Python 3.11 and later; 3.9 and 3.10 re
 except ImportError:                     # pragma: no cover - depends on the interpreter
     tomllib = None
 
+import compat
 import core
 import factory_steps
 import factory_store as store
@@ -1145,7 +1146,7 @@ def claude_tmp_denied(uid=None) -> list:
     """The shared temporary folder's entries a build may neither read nor
     write (CLAUDE_TMP_NAMES under claude-<uid> in each of CLAUDE_TMP_ROOTS),
     `uid` os.getuid() when None."""
-    uid = os.getuid() if uid is None else uid
+    uid = compat.uid() if uid is None else uid
     return [f"{root}/claude-{uid}/{name}" for root in CLAUDE_TMP_ROOTS
             for name in CLAUDE_TMP_NAMES]
 

@@ -20,6 +20,8 @@ import sys
 import threading
 from pathlib import Path
 
+import compat
+
 PREFIX = "chore(backlog): "
 MAX_LOCK_RETRIES = 3
 _GIT_TIMEOUT = 300   # seconds; a project's commit hooks may be slow
@@ -96,7 +98,8 @@ class Committer:
         self._root = root
         for p in owned_paths:
             try:
-                self._owned.append(os.path.relpath(Path(p).resolve(), root))
+                rel = os.path.relpath(Path(p).resolve(), root)
+                self._owned.append(rel.replace("\\", "/") if compat.WINDOWS else rel)
             except (OSError, ValueError):
                 pass
 
@@ -110,7 +113,8 @@ class Committer:
         env["GIT_OPTIONAL_LOCKS"] = "0"
         # --literal-pathspecs: a directory called "a[b]" is a path, not a glob.
         return subprocess.run(["git", "--literal-pathspecs", "-C", str(cwd), *args],
-                              capture_output=True, text=True, env=env, timeout=_GIT_TIMEOUT)
+                              capture_output=True, env=env, timeout=_GIT_TIMEOUT,
+                              **compat.TEXT)
 
     def _git(self, *args):
         return self._run(self._root, *args)
@@ -124,7 +128,11 @@ class Committer:
         except (OSError, subprocess.SubprocessError):
             return None
         top = r.stdout.strip()
-        return Path(top) if r.returncode == 0 and top else None
+        if r.returncode or not top:
+            return None
+        # Git may give a folder's short name on Windows (RUNNER~1), and an owned
+        # path is resolved: both must be spelled one way to be compared.
+        return Path(top).resolve() if compat.WINDOWS else Path(top)
 
     def _branch(self):
         try:

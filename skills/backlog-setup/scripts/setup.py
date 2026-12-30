@@ -30,6 +30,7 @@ TEMPLATE_PROFILE = TEMPLATE_ROOT / "backlog-helpers.yml"
 CLI = REPO / "skills" / "new-product-backlog" / "scripts" / "backlog.py"
 
 sys.path.insert(0, str(CLI.parent))
+import compat  # noqa: E402  (what differs on Windows)
 import core  # noqa: E402
 import factory_store  # noqa: E402  (owns the factory's config and its paths)
 import prioritize  # noqa: E402  (owns the goals file's path and format)
@@ -57,7 +58,7 @@ def plugin_version() -> str:
 
 def git_root(root) -> Path:
     r = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
-                       capture_output=True, text=True)
+                       capture_output=True, **compat.TEXT)
     if r.returncode != 0:
         raise SetupError(f"not a git repository: {root}")
     return Path(r.stdout.strip()).resolve()
@@ -80,7 +81,9 @@ def _files(base: Path) -> dict:
 
 
 def _sha(p: Path) -> str:
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    """A file's hash with its line endings read as "\n": git for Windows writes
+    "\r\n" when it checks a file out, and that is no change to a skill."""
+    return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _hashes(base: Path, keys) -> dict:
@@ -129,8 +132,8 @@ def write_record(root: Path, rec: dict) -> bool:
         return False
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, p)
+    compat.write_text(tmp, text)
+    compat.replace(tmp, p)
     return True
 
 
@@ -296,12 +299,20 @@ def _home_form(p: Path) -> str:
         return str(p)
 
 
+def _expanded(value: str) -> Path:
+    """A path of the profile with ~ and variables filled in. Windows sets no
+    HOME outside Git Bash, so $HOME is the account's home folder there."""
+    if compat.WINDOWS and "HOME" not in os.environ:
+        value = re.sub(r"\$HOME\b|\$\{HOME\}", lambda m: Path.home().as_posix(), value)
+    return Path(os.path.expanduser(os.path.expandvars(value)))
+
+
 def cli_info(profile) -> dict:
     value = profile_scalar(profile, "backlog", "cli_path") or ""
     in_cache = source_kind() == "plugin-cache"
     recommended = "" if in_cache else _home_form(CLI)
     if value:
-        resolves = Path(os.path.expanduser(os.path.expandvars(value))).is_file()
+        resolves = _expanded(value).is_file()
         action = "none" if resolves else "fix"
     elif in_cache or any((Path.home() / CACHE_REL).glob(f"*/{CLI_REL}")):
         action = "none"
@@ -317,7 +328,7 @@ def cli_info(profile) -> dict:
 
 def prerequisites() -> dict:
     try:
-        data = json.loads((Path.home() / ".claude/plugins/installed_plugins.json").read_text())
+        data = json.loads((Path.home() / ".claude/plugins/installed_plugins.json").read_text(encoding="utf-8"))
         keys = list((data.get("plugins") or {}).keys())
     except (OSError, ValueError, AttributeError):
         keys = []
@@ -325,15 +336,18 @@ def prerequisites() -> dict:
     def has(prefix):
         return any(k.startswith(prefix) for k in keys)
 
-    return {"productBacklogPlugin": has("product-backlog@"), "superpowers": has("superpowers@"),
-            "frontendDesign": has("frontend-design@")}
+    out = {"productBacklogPlugin": has("product-backlog@"), "superpowers": has("superpowers@"),
+           "frontendDesign": has("frontend-design@")}
+    if compat.WINDOWS:              # the skills' commands are written for this Bash
+        out["gitBash"] = compat.git_bash() is not None
+    return out
 
 
 def store_state(root: Path, store: Path) -> dict:
     out = {"path": _rel(root, store), "exists": store.is_file(), "valid": None, "error": ""}
     if out["exists"]:
         r = subprocess.run([sys.executable, str(CLI), "validate", str(store)],
-                           capture_output=True, text=True)
+                           capture_output=True, **compat.TEXT)
         out["valid"] = r.returncode == 0
         if not out["valid"]:
             lines = (r.stderr or r.stdout).strip().splitlines()
@@ -349,7 +363,7 @@ def uncommitted(root: Path, profile) -> list:
     paths += [_rel(root, p) for p in folder_paths(root, profile).values()]
     paths += [_rel(root, p) for p in factory_store.owned_paths(store)]
     r = subprocess.run(["git", "-C", str(root), "status", "--porcelain=v1", "-z",
-                        "--untracked-files=all", "--", *paths], capture_output=True, text=True)
+                        "--untracked-files=all", "--", *paths], capture_output=True, **compat.TEXT)
     out, tokens = [], r.stdout.split("\0")
     i = 0
     while i < len(tokens):
@@ -375,6 +389,7 @@ def goals_state(root: Path, store: Path, record: dict) -> dict:
 # ---------------------------------------------------------------- factory ----
 
 NOT_A_MAC = "the factory runs only on a Mac for now"
+NOT_ON_WINDOWS = "the factory does not run on Windows yet"
 LINKED_WORKTREE = ("this folder is a linked git worktree; run set-up in the project's main "
                    "folder to install its factory")
 NOT_TOP_LEVEL = "the factory needs the backlog in docs/backlog/ at the repository's top level"
@@ -385,7 +400,7 @@ OWN_CODE = ("this copy of the plugin is inside the project itself, so the job wo
 def _linked_worktree(root: Path) -> bool:
     """Whether root is a worktree made by `git worktree add` (not a submodule)."""
     r = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir", "--git-common-dir"],
-                       capture_output=True, text=True)
+                       capture_output=True, **compat.TEXT)
     dirs = r.stdout.splitlines()
     return len(dirs) == 2 and (root / dirs[0]).resolve() != (root / dirs[1]).resolve()
 
@@ -413,7 +428,9 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
         out["stagesOff"] = not out["modes"]
         out["hasVerifyCommands"] = bool(cfg["stages"]["verify"]["commands"])
 
-    if sys.platform != "darwin":
+    if compat.WINDOWS:
+        out["reason"] = NOT_ON_WINDOWS
+    elif sys.platform != "darwin":
         out["reason"] = NOT_A_MAC
     elif _linked_worktree(root):
         out["reason"] = LINKED_WORKTREE
@@ -516,7 +533,7 @@ def cmd_install(root: Path, only: list) -> dict:
     store = store_path(root, profile)
     if not store.exists():
         r = subprocess.run([sys.executable, str(CLI), "init", str(store)],
-                           capture_output=True, text=True)
+                           capture_output=True, **compat.TEXT)
         if r.returncode != 0:
             raise SetupError(f"backlog.py init failed: {(r.stderr or r.stdout).strip()}")
         changed.append(f"created store {_rel(root, store)}")
@@ -606,6 +623,7 @@ def main(argv=None) -> int:
     g = sp.add_mutually_exclusive_group(required=True)
     g.add_argument("--decline", action="store_true", help="record that the operator wants no factory here")
     g.add_argument("--undecline", action="store_true", help="forget that they declined")
+    compat.utf8_streams()
     args = p.parse_args(argv)
     try:
         root = git_root(args.root)

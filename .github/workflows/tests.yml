@@ -1,0 +1,55 @@
+# The four suites of CLAUDE.md on Windows and on a Mac. It reports and blocks
+# nothing: the maintainer pushes to main directly and runs them before a push.
+# It reads the repository, holds no secret and writes nothing.
+name: Tests
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only test classes whose name holds this text
+        required: false
+        default: ""
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  tests:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, python: "3.9" }
+          - { os: windows-latest, python: "3.14" }
+          - { os: macos-latest, python: "3.14" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: The page's own functions
+        if: always()
+        shell: bash
+        run: |
+          node tests/editor_filters.test.mjs
+          node tests/editor_prompts.test.mjs
+          node tests/parse_feature_cell.test.mjs
+      - name: Python
+        if: always()
+        shell: bash
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          if [ -n "$ONLY" ]; then
+            python tests/run_all.py --jobs 4 --only "$ONLY"
+          else
+            python tests/run_all.py --jobs 4
+          fi

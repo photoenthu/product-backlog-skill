@@ -43,6 +43,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import compat
 import core
 import factory_machine as machine
 import factory_store as store
@@ -176,7 +177,7 @@ def save_secret(secret: dict) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.replace(str(tmp), str(path))
+        compat.replace(str(tmp), str(path))
     except BaseException:
         try:
             os.unlink(str(tmp))
@@ -433,7 +434,7 @@ def _set_aside(path: Path) -> None:
     while target.exists():
         n += 1
         target = path.with_name(f"{path.name}.{stamp}-{n}.bad")
-    os.replace(path, target)
+    compat.replace(path, target)
 
 
 def _damaged(path: Path) -> bool:

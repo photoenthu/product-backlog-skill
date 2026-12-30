@@ -115,6 +115,7 @@ import stat
 import time
 from pathlib import Path
 
+import compat
 import core
 import factory_steps
 import factory_store as store
@@ -149,7 +150,7 @@ MARKS_RESERVE = 2 * MARK_LINE_MAX   # kept in the budget for change_view's last 
 LINE_NUMBER_MAX = 10_000_000        # a finding's line
 BUILD_FACTS_MAX = 1024 * 1024       # bytes of a build run's build.json read for its surfaces
 PUT_BACK_MAX = 4 * 1024 * 1024      # bytes of one instruction file read from the base
-_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW      # a real folder, never a link to one
+_FOLDER = os.O_RDONLY | compat.O_DIRECTORY | compat.O_NOFOLLOW      # a real folder, never a link to one
 NOT_PUT_BACK = "the base's instruction files could not be put back into the review's checkout: "
 NO_FOLDER = ("the build's head cannot be reviewed: {folder} is not a folder there, so the "
              "base's {path} cannot be put back")

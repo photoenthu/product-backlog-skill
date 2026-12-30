@@ -79,6 +79,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compat  # noqa: E402
 import core  # noqa: E402
 
 __version__ = "1.13"
@@ -94,7 +95,7 @@ def default_backlog_path(root: str | Path | None = None) -> Path:
         try:
             result = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"],
-                capture_output=True, text=True, check=True,
+                capture_output=True, check=True, **compat.TEXT,
             )
             base = Path(result.stdout.strip())
         except (subprocess.CalledProcessError, FileNotFoundError, OSError):
@@ -346,6 +347,11 @@ def _deploy_lines(status: dict, sentence) -> list:
     return [f"deploy: {said}"] + ([f"  {deploy['url']}"] if deploy.get("url") else [])
 
 
+def factory_words_not_here() -> str:
+    import factory_store
+    return f"{factory_store.NOT_HERE} {factory_store.NOT_HERE_DETAIL}"
+
+
 def _factory_lines(status: dict, path=None) -> list:
     """`factory status` for a person: the head, the last tick, the day's
     jobs, the probe, the account's windows, this week's spend, Telegram,
@@ -384,6 +390,8 @@ def _factory_lines(status: dict, path=None) -> list:
     else:
         head = "idle"
     lines = [f"factory: {head}"]
+    if not status.get("runsHere", True):
+        lines.append("  " + factory_words_not_here())
     for text in (sentence("stopped"), sentence("stopped-everywhere")):
         if text and text != head:       # each stop the head does not name, the project's first
             lines.append(f"stop: {text}")
@@ -945,12 +953,19 @@ def _no_duplicate_keys(pairs) -> dict:
     return out
 
 
+# What starts a program for the factory or installs its job: refused on a
+# computer that cannot run it (factory_store.need_runs_here).
+NOT_ON_WINDOWS = ("tick", "launchd", "doctor", "telegram", "clear-door")
+
+
 def _factory(args, path: Path) -> int:
     """The `factory` command group. Raises BacklogError for main() to report."""
     import factory
     import factory_events
     import factory_store
     action = args.action
+    if action in NOT_ON_WINDOWS or (action == "pr" and args.open):
+        factory_store.need_runs_here()
 
     if action == "tick":
         # SIGTERM (launchd unloading the job, say) ends the run and records it
@@ -1013,6 +1028,8 @@ def _factory(args, path: Path) -> int:
         factory_store.save_config(path, cfg)
         factory_events.append(path, "config-changed", by="cli", enabled=cfg["enabled"])
         print("the factory is switched " + ("on" if cfg["enabled"] else "off"))
+        if not factory_store.runs_here():
+            print(factory_words_not_here())
         return 0
 
     if action == "config":
@@ -1558,6 +1575,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str]) -> int:
+    compat.utf8_streams()
     args = build_parser().parse_args(argv)
     cmd = args.cmd
 

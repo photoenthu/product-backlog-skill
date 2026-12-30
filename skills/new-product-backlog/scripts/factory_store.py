@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import compat
 import core
 import factory_windows
 
@@ -369,6 +370,24 @@ def work_escaped() -> bool:
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(WORK_ENV)
 
 
+# What a Windows PC says for everything only a computer that runs the factory
+# can do (runs_here): releases 2 and 3 of the Windows design bring it there.
+NOT_HERE = "The factory does not run on Windows yet."
+NOT_HERE_DETAIL = "What you see and change here is for the computer that runs it."
+
+
+def runs_here() -> bool:
+    """Whether the factory can run on this computer."""
+    return not compat.WINDOWS
+
+
+def need_runs_here() -> None:
+    """Raise the sentence for an action that starts a program for the factory
+    or installs its job, on a computer that cannot run it."""
+    if not runs_here():
+        raise core.BacklogError(f"{NOT_HERE} {NOT_HERE_DETAIL}")
+
+
 def tmp_root() -> Path:
     """The root of the items' temporary folders: /private/tmp/pbf-<uid>, or
     what TMP_ENV names. Short on purpose: a unix socket's path is limited to
@@ -376,7 +395,7 @@ def tmp_root() -> Path:
     Python's multiprocessing inside the sandbox (measured: it fails from 72
     characters). Read from the environment on every call."""
     override = os.environ.get(TMP_ENV)
-    return Path(override) if override else Path("/private/tmp") / f"pbf-{os.getuid()}"
+    return Path(override) if override else Path("/private/tmp") / f"pbf-{compat.uid()}"
 
 
 def tmp_escaped() -> bool:
@@ -436,9 +455,8 @@ def write_json(path: Path, obj) -> None:
     lone surrogate in any text is written as U+FFFD (plain_text)."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(plain_text(json.dumps(obj, indent=2, ensure_ascii=False)) + "\n",
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    compat.write_text(tmp, plain_text(json.dumps(obj, indent=2, ensure_ascii=False)) + "\n")
+    compat.replace(tmp, path)
 
 
 def groomed_path(backlog_path) -> Path:
@@ -481,11 +499,11 @@ def ensure_dir(backlog_path) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     ignore = gitignore_path(backlog_path)
     try:
-        current = ignore.read_text(encoding="utf-8")
+        current = compat.read_text(ignore)
     except OSError:
         current = None
     if current != GITIGNORE:
-        ignore.write_text(GITIGNORE, encoding="utf-8")
+        compat.write_text(ignore, GITIGNORE)
     return directory
 
 
@@ -574,9 +592,8 @@ def _validate_read(read, hide) -> list[str]:
         return [f"{p}: must be a list of at most {HIDE_MAX} strings of at most "
                 f"{HIDE_TEXT_MAX} characters"]
     import factory_exec                 # at call time: it imports this module
-    import pwd
     try:
-        home = pwd.getpwuid(os.getuid()).pw_dir
+        home = compat.account_home()
     except KeyError:
         home = str(Path.home())
     hide = [h for h in hide if isinstance(h, str)] if isinstance(hide, list) else []
@@ -1030,7 +1047,7 @@ def load_config(backlog_path) -> dict:
     """The project's config. Defaults when there is no file; a key the file
     lacks is filled from the defaults, so a later release can add settings."""
     try:
-        text = config_path(backlog_path).read_text(encoding="utf-8")
+        text = compat.read_text(config_path(backlog_path))
     except FileNotFoundError:
         return copy.deepcopy(DEFAULT_CONFIG)
     except OSError as e:
@@ -1192,7 +1209,7 @@ def _set_aside(path: Path) -> str:
         n += 1
         target = path.with_name(f"{path.name}.{stamp}-{n}.bad")
     try:
-        os.replace(path, target)
+        compat.replace(path, target)
     except OSError as e:
         raise core.BacklogError(f"could not set the damaged {path.name} aside: {e}")
     return target.name
@@ -1215,7 +1232,7 @@ def _read_stop(path: Path):
     closed: only a missing file means "not stopped"; anything that cannot be
     read or decoded means stopped."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = compat.read_text(path)
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError):
@@ -1328,8 +1345,8 @@ def register_editor(port) -> bool:
     the prune and the write (_lock_editors; not got in time, no prune). False, and nothing written, for a
     port that is not one, in a test process that named no machine folder
     (machine_escaped), or when anything fails. Never raises an Exception."""
-    if _port(port) is None or machine_escaped():
-        return False
+    if _port(port) is None or machine_escaped() or compat.WINDOWS:
+        return False                    # on Windows no sandbox reads the notes
     tmp = fd = None
     try:
         folder = editors_dir()
@@ -1478,16 +1495,15 @@ def tick_lock(backlog_path):
     fd = os.open(lock_path(backlog_path), os.O_RDWR | os.O_CREAT, 0o644)
     held = True
     try:
-        if fcntl is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                held = False            # any other error propagates, after the close below
+        try:
+            compat.try_lock(fd)
+        except BlockingIOError:
+            held = False                # any other error propagates, after the close below
         yield held
     finally:
-        if held and fcntl is not None:
+        if held:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                compat.unlock(fd)
             except OSError:
                 pass
         os.close(fd)

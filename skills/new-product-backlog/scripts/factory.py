@@ -2631,6 +2631,8 @@ def _is_the_run(pid, session_id) -> bool:
         return False
     if not isinstance(session_id, str) or not session_id:
         return False
+    if not store.runs_here():
+        return False                    # no run can be going on here
     try:
         if os.getpgid(pid) != pid:
             return False
@@ -3115,6 +3117,7 @@ def _repeat_target(item: dict, data: dict):
 def status(backlog_path, now: datetime | None = None) -> dict:
     """Everything the Factory tab and `factory status` show. Reads only.
 
+    `runsHere` is false on a computer that cannot run the factory (Windows).
     A board entry at decide, questions, screen, wireframe or build carries
     `stale`: the reason its groom may be out of date (intake.stale), or None.
     The git this needs is at most one HEAD read for the whole board, under one
@@ -3252,6 +3255,7 @@ def status(backlog_path, now: datetime | None = None) -> dict:
         shown_state["run"] = {k: v for k, v in state["run"].items() if k != "cwd"}
     out = {
         "now": store.iso(now),
+        "runsHere": store.runs_here(),
         "config": cfg,
         "budget": figures,
         "state": shown_state,
@@ -3293,6 +3297,8 @@ def status(backlog_path, now: datetime | None = None) -> dict:
                    "inFlightLimit": (cfg["stages"]["select"]["inFlight"]
                                      if intake.two_limits(cfg) else None)},
     }
+    if not out["runsHere"]:             # the push starts git and gh: not on this computer
+        out["prs"] = [dict(pull, canPush=False) for pull in out["prs"]]
     if shown_error is not None:
         out["precedentsError"] = shown_error
     for key in SHOWN_WITHOUT_PATHS:

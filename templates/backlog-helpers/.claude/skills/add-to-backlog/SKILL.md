@@ -32,6 +32,10 @@ The backlog is a strict, schema-validated JSON file owned by the **`new-product-
 
 Resolve the CLI and the file path once at the start, then reuse them:
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 ```bash
 # Use backlog.cli_path from the profile if set; otherwise auto-discover the
 # installed new-product-backlog CLI (newest version if several).

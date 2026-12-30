@@ -17,6 +17,8 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import compat                 # first: it finds the time zones where there are none
+
 try:
     import fcntl
 except ImportError:           # not POSIX: no cross-process lock
@@ -352,7 +354,7 @@ def init(path: Path) -> bool:
 def load(path: Path) -> dict:
     """Read and JSON-parse the backlog file. Raises BacklogError on bad JSON."""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(compat.read_text(path))
     except FileNotFoundError:
         raise BacklogError(f"backlog file not found: {path}")
     except json.JSONDecodeError as e:
@@ -363,8 +365,8 @@ def _write_raw(path: Path, data: dict) -> None:
     """Atomic write: temp file in the same dir, then os.replace."""
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    compat.write_text(tmp, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    compat.replace(tmp, path)
 
 
 def save(path: Path, data: dict) -> None:
@@ -386,7 +388,14 @@ def write_lock(path):
     missing or the filesystem cannot lock it (some network mounts), the block
     runs unlocked, as it did before the lock existed. That fallback covers only
     taking the lock, never an exception from the caller's block. Nothing is
-    created here: a mistyped path leaves no folders behind."""
+    created here: a mistyped path leaves no folders behind.
+
+    Windows cannot lock a folder, so a file outside the project stands for it
+    there (compat.folder_lock), with the same promises."""
+    if compat.WINDOWS:
+        with compat.folder_lock(Path(path).resolve().parent):
+            yield
+        return
     fd = None
     if fcntl is not None:
         try:

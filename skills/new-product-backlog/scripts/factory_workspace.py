@@ -86,7 +86,6 @@ from __future__ import annotations
 
 import json
 import os
-import pwd
 import re
 import secrets
 import shutil
@@ -95,6 +94,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import compat
 import core
 import factory_events as events
 import factory_exec as fexec
@@ -239,7 +239,7 @@ def npm_cache(cctmp, uid=None) -> str:
     - With the cache here, npm view, install, audit, ci and run all worked,
       the cache held _cacache and _logs, and nothing but the project's own
       files changed in the copy."""
-    uid = os.getuid() if uid is None else uid
+    uid = compat.uid() if uid is None else uid
     return os.path.join(os.fspath(cctmp), f"claude-{uid}", "npm-cache")
 
 
@@ -262,7 +262,7 @@ def _owned_folder(path: Path, mode=None) -> None:
         st = os.lstat(path)
     except OSError as e:
         raise RuntimeError(f"refusing to use {path}: {e.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() \
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != compat.uid() \
             or (mode is not None and stat.S_IMODE(st.st_mode) != mode):
         want = f" with mode {mode:o}" if mode is not None else ""
         raise RuntimeError(f"refusing to use {path}: it must be a folder (not a link) owned "
@@ -1184,7 +1184,7 @@ def real_home() -> str:
     """The account's home from the password database: HOME may point into a
     work folder."""
     try:
-        return pwd.getpwuid(os.getuid()).pw_dir
+        return compat.account_home()
     except KeyError:
         return str(Path.home())
 
@@ -1319,7 +1319,7 @@ def _check_item_dir(backlog_path, item_id) -> bool:
         st = os.lstat(project)
     except FileNotFoundError:
         st = None
-    if st is not None and (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()):
+    if st is not None and (not stat.S_ISDIR(st.st_mode) or st.st_uid != compat.uid()):
         raise RuntimeError(f"refusing to use {fgit.clean(str(project))}: it must be a folder "
                            "(not a link) owned by this user")
     folder = store.item_work_dir(backlog_path, item_id)

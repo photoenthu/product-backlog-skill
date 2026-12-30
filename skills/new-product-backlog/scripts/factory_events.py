@@ -19,6 +19,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import compat
 import factory_store as store
 
 _LIVE = re.compile(r"^events-(\d{4})-(\d{2})\.jsonl$")
@@ -54,7 +55,7 @@ def append(backlog_path, type_: str, now: datetime | None = None, **fields) -> d
     # A lone surrogate (from a handler's exception text, say) cannot be
     # written as UTF-8: it is replaced, so that no event fails the tick.
     line = store.plain_text(json.dumps(event, ensure_ascii=False))
-    with open(path, "a", encoding="utf-8") as f:
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
         f.write(lead + line + "\n")
     return event
 
@@ -238,7 +239,7 @@ def _write_archive(target: Path, chunks: list) -> None:
     with gzip.open(tmp, "wb") as dst:
         for chunk in chunks:
             dst.write(chunk)
-    os.replace(tmp, target)
+    compat.replace(tmp, target)
 
 
 def _is_int(value) -> bool:
@@ -297,7 +298,7 @@ def _load_summary_for_upkeep(backlog_path, done: list, now: datetime) -> dict:
     while target.exists():
         n += 1
         target = path.with_name(f"summary.json.{stamp}-{n}.bad")
-    os.replace(path, target)
+    compat.replace(path, target)
     done.append(("summary-reset", target.name))
     return load_summary(backlog_path)
 

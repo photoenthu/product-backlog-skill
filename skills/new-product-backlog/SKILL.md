@@ -63,6 +63,10 @@ Two more fields are there only when they apply: `yourSteps`, what only the user 
 
 ## CLI reference
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 All commands take the form `python3 <skill-dir>/scripts/backlog.py <cmd> ...`, where `<skill-dir>` is this skill's directory (the one containing this `SKILL.md`). `<path>` is the backlog JSON file (`docs/backlog/product-backlog.json`). Every example below matches the real argparse in `scripts/backlog.py`.
 
 ```bash

@@ -131,6 +131,7 @@ from __future__ import annotations
 import errno
 import json
 import mimetypes
+import socket
 import subprocess
 import sys
 import threading
@@ -139,6 +140,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
+import compat
 import core
 import factory
 import factory_asks
@@ -176,6 +178,29 @@ _LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 _ACTIVE_TYPES = {"text/html", "application/xhtml+xml", "image/svg+xml", "application/xml"}
 
 
+# Windows keeps this list in its registry, where any program can change it, so
+# there Python's own list is used.
+_MIME = mimetypes.MimeTypes() if compat.WINDOWS else mimetypes
+
+
+def _windows_spelling(rel: str) -> bool:
+    """Whether an artifact's path is spelled in a way only Windows reads: a
+    backslash, a drive or another stream of a file ("C:x", "x::$DATA"), or a
+    device's name ("NUL"). Links in the backlog are written with "/"."""
+    if "\\" in rel or ":" in rel:
+        return True
+    for part in rel.split("/"):
+        if part.rstrip(" .") != part and part not in (".", ".."):
+            return True             # Windows drops them: "x.html." is x.html
+        if part.split(".")[0].strip().upper() in _DEVICES:
+            return True
+    return False
+
+
+_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+            *(f"{name}{n}" for name in ("COM", "LPT") for n in "0123456789\u00b9\u00b2\u00b3")}
+
+
 def project_root(backlog_path: Path) -> Path:
     """Resolve the base directory that relative artifact paths are served from.
 
@@ -187,7 +212,7 @@ def project_root(backlog_path: Path) -> Path:
     try:
         out = subprocess.run(
             ["git", "-C", str(d), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True,
+            capture_output=True, check=True, **compat.TEXT,
         )
         top = out.stdout.strip()
         if top:
@@ -601,7 +626,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             project root; otherwise None."""
             try:
                 resolved = candidate.resolve()
-            except OSError:
+            except (OSError, ValueError):
                 return None
             if resolved == base_root or base_root in resolved.parents:
                 return resolved
@@ -612,6 +637,8 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
             repo-root-relative, backlog-dir-relative, and (if absolute) the
             literal path. Leading slashes are treated as repo-root-relative too,
             so `/docs/x` and `docs/x` both work."""
+            if compat.WINDOWS and _windows_spelling(rel):
+                return []
             stripped = rel.lstrip("/")
             candidates = [base_root / stripped, base_dir / stripped]
             p = Path(rel)
@@ -699,7 +726,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 self.wfile.write(body)
                 return
 
-            ctype, _ = mimetypes.guess_type(str(target))
+            ctype, _ = _MIME.guess_type(target.name)
             if ctype is None or ctype.startswith("text/") or ctype in _ACTIVE_TYPES:
                 ctype = "text/plain; charset=utf-8"
             try:
@@ -950,6 +977,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
                 args = pr_args(self._read_body())       # before any lock
                 item_id, since, now = args["item_id"], args["since"], factory_store.now_utc()
                 if args["action"] == "open":
+                    factory_store.need_runs_here()
                     cfg = factory_store.load_config(path)
                     # The push and gh: the network, before writing().
                     facts = factory_merge.open_pr(path, item_id, cfg, since=since)
@@ -1055,6 +1083,7 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
         def _post_factory_clear_door(self):
             try:
                 item_id, since = _id_and_since(self._read_body(), ("id", "since"))
+                factory_store.need_runs_here()
                 cfg = factory_store.load_config(path)
                 # What the build changed, from git: before writing(), which runs
                 # none, and only after the cheap refusals (a stale since is 409).
@@ -1146,6 +1175,23 @@ def make_handler(path: Path, root: Path | None = None, committer=None):
 HOST = "127.0.0.1"
 
 
+class EditorServer(ThreadingHTTPServer):
+    """On Windows the port is asked for alone: SO_REUSEADDR, which Python's
+    server sets, lets a second program share a port there, and a browser then
+    reaches either."""
+
+    if compat.WINDOWS:
+        allow_reuse_address = False
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
+
+# Windows answers EACCES for a port another program holds alone, or keeps back.
+_BUSY = (errno.EADDRINUSE, errno.EACCES) if compat.WINDOWS else (errno.EADDRINUSE,)
+
+
 def bind_server(handler, port: int, host: str = HOST, max_attempts: int = 50) -> ThreadingHTTPServer:
     """Bind a ThreadingHTTPServer to the first free port at or above `port`.
 
@@ -1156,9 +1202,9 @@ def bind_server(handler, port: int, host: str = HOST, max_attempts: int = 50) ->
     last_err: OSError | None = None
     for candidate in range(port, port + max_attempts):
         try:
-            return ThreadingHTTPServer((host, candidate), handler)
+            return EditorServer((host, candidate), handler)
         except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
+            if exc.errno in _BUSY:
                 last_err = exc
                 continue
             raise
@@ -1170,16 +1216,18 @@ def bind_server(handler, port: int, host: str = HOST, max_attempts: int = 50) ->
 
 def _interrupt_on_sigterm() -> None:
     """Make `kill <pid>` behave like Ctrl-C, so a server stopped that way still
-    makes its final commit. Only possible from the main thread."""
+    makes its final commit, and on Windows closing the window and Ctrl-Break
+    (SIGBREAK). Only possible from the main thread."""
     import signal
 
     def _raise(signum, frame):
         raise KeyboardInterrupt
 
-    try:
-        signal.signal(signal.SIGTERM, _raise)
-    except (ValueError, OSError, AttributeError):
-        pass
+    for name in ("SIGTERM", "SIGBREAK"):
+        try:
+            signal.signal(getattr(signal, name), _raise)
+        except (ValueError, OSError, AttributeError):
+            pass
 
 
 def run_server(path: Path, port: int = factory_store.EDITOR_PORT, host: str = HOST,
@@ -1216,8 +1264,10 @@ def run_server(path: Path, port: int = factory_store.EDITOR_PORT, host: str = HO
     print(f"open {url} (Ctrl-C to stop)")
     _interrupt_on_sigterm()
     try:
-        httpd.editor_registered = factory_store.register_editor(actual) is True
-        if not httpd.editor_registered and not factory_store.machine_escaped():
+        # On Windows no sandbox reads the note, so there is none to miss.
+        noted = None if compat.WINDOWS else factory_store.register_editor(actual) is True
+        httpd.editor_registered = noted
+        if noted is False and not factory_store.machine_escaped():
             print(f"could not note port {actual} in the machine folder: the factory's "
                   "verification sandbox will not refuse it", file=sys.stderr)
         httpd.serve_forever()

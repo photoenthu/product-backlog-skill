@@ -41,6 +41,10 @@ If you were given a whole *batch* to run one-at-a-time, read **"Orchestrating a 
 
 The backlog is a strict, schema-validated JSON file owned by the **`new-product-backlog`** skill. **It is mutated ONLY through that skill's Python CLI** — never hand-edit the JSON, never `sed` it, never write it with file tools. The CLI validates (schema + referential integrity) and writes atomically, so a bad command fails without corrupting the file. Resolve the CLI and the file once, then reuse them for every read (`get`/`list`/`find`) and write (`edit`/`discard`) this skill does directly:
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 ```bash
 BL="$(ls -d ~/.claude/plugins/cache/product-backlog-skill/product-backlog/*/skills/new-product-backlog/scripts/backlog.py 2>/dev/null | sort -V | tail -1)"   # or backlog.cli_path
 BACKLOG="$(python3 "$BL" default-path)"                                                                                                                       # or backlog.path

@@ -190,6 +190,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import compat
 import factory_store as store
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -360,7 +361,7 @@ def folder_problem(path) -> str | None:
         return "it is a link"
     if not stat.S_ISDIR(st.st_mode):
         return "it is not a folder"
-    if st.st_uid != os.getuid():
+    if st.st_uid != compat.uid():
         return "it is not this user's"
     return None
 
@@ -1488,7 +1489,7 @@ def _end_left_behind(marks, folders, roots, procs) -> dict:
     marks = {os.fsencode(m) for m in marks}
     folders = [_made_real(f, roots) for f in folders]
     procs = procs if procs is not None else _Procs()
-    uid = os.getuid()
+    uid = compat.uid()
     spared, pid = {os.getpid()}, os.getpid()
     for _step in range(256):            # this process's parents, up to launchd
         if pid <= 1:

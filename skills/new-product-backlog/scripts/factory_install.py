@@ -20,7 +20,6 @@ import hashlib
 import json
 import os
 import plistlib
-import pwd
 import re
 import shutil
 import subprocess
@@ -28,6 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import compat
 import core
 import factory
 import factory_asks as asks
@@ -197,7 +197,7 @@ def _write_launcher(target=None, source=LAUNCHER_SOURCE) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(source)
         os.chmod(temp, 0o644)
-        os.replace(temp, target)
+        compat.replace(temp, target)
     except BaseException:
         try:
             os.unlink(temp)
@@ -271,7 +271,7 @@ def _real_home(home) -> bool:
     account's own home folder, as the password database names it. A lookup
     that fails counts as yes."""
     try:
-        own = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        own = Path(compat.account_home()).resolve()
         return Path(home if home is not None else Path.home()).resolve() == own
     except (KeyError, OSError, RuntimeError):
         return True
@@ -312,7 +312,7 @@ def install(backlog_path, run=subprocess.run, home=None) -> Path:
     target = plist_path(path, home)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(plistlib.dumps(job(path)))
-    domain = f"gui/{os.getuid()}"
+    domain = f"gui/{compat.uid()}"
     # Unload an earlier copy first; failing because none was loaded is fine.
     run(["launchctl", "bootout", f"{domain}/{label(path)}"], capture_output=True, text=True)
     loaded = run(["launchctl", "bootstrap", domain, str(target)],
@@ -327,7 +327,7 @@ def uninstall(backlog_path, run=subprocess.run, home=None) -> bool:
     """Unload the job and remove its plist. True if there was one."""
     _no_real_launchctl(run, "remove the tick job", home)
     path = Path(backlog_path).resolve()
-    run(["launchctl", "bootout", f"gui/{os.getuid()}/{label(path)}"],
+    run(["launchctl", "bootout", f"gui/{compat.uid()}/{label(path)}"],
         capture_output=True, text=True)
     try:
         plist_path(path, home).unlink()
@@ -381,7 +381,7 @@ def install_reader(run=subprocess.run, home=None, backlog_path=None) -> Path:
     target = reader_plist_path(home)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(plistlib.dumps(reader_plist(backlog_path)))
-    domain = f"gui/{os.getuid()}"
+    domain = f"gui/{compat.uid()}"
     # Unload an earlier copy first; failing because none was loaded is fine.
     run(["launchctl", "bootout", f"{domain}/{READER_LABEL}"], capture_output=True, text=True)
     loaded = run(["launchctl", "bootstrap", domain, str(target)],
@@ -397,7 +397,7 @@ def uninstall_reader(run=subprocess.run, home=None) -> bool:
     The launcher file and the secret stay. The reader's standing read error
     is forgotten: with no job, nothing would ever clear it."""
     _no_real_launchctl(run, "remove the reader job", home)
-    run(["launchctl", "bootout", f"gui/{os.getuid()}/{READER_LABEL}"],
+    run(["launchctl", "bootout", f"gui/{compat.uid()}/{READER_LABEL}"],
         capture_output=True, text=True)
     if telegram.load_reader_state().get("readerError") is not None:
         try:
@@ -497,7 +497,7 @@ def reader_check(run=subprocess.run, home=None) -> tuple:
     if not (os.path.isfile(args[0]) and os.access(args[0], os.X_OK)):
         return "problem", f"installed, but its Python ({args[0]}) no longer exists or cannot be run"
     try:
-        shown = run(["launchctl", "print", f"gui/{os.getuid()}/{READER_LABEL}"],
+        shown = run(["launchctl", "print", f"gui/{compat.uid()}/{READER_LABEL}"],
                     capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         return "problem", "installed, but launchctl print did not answer within 10 seconds"
@@ -675,7 +675,7 @@ def _check_job(add, run, path, cfg, target, home=None) -> None:
         return
     label_ = installed.get("Label") or label(path)
     try:
-        shown = run(["launchctl", "print", f"gui/{os.getuid()}/{label_}"],
+        shown = run(["launchctl", "print", f"gui/{compat.uid()}/{label_}"],
                     capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
         add("launchd", False, "launchctl print did not answer within 10 seconds")
@@ -886,7 +886,7 @@ def _short_path(value: str) -> str:
     as the password database name it) written ~/..."""
     homes = {str(Path.home()).rstrip("/")}
     try:
-        homes.add(pwd.getpwuid(os.getuid()).pw_dir.rstrip("/"))
+        homes.add(compat.account_home().rstrip("/"))
     except KeyError:
         pass
     out = []
@@ -1441,7 +1441,7 @@ def _job_check(add, run, path, root, home) -> None:
         problems.append(f"this job runs code its own builds change ({inside} in this "
                         "repository): install it from a separate clone or the plugin cache")
     try:
-        shown = run(["launchctl", "print-disabled", f"gui/{os.getuid()}"],
+        shown = run(["launchctl", "print-disabled", f"gui/{compat.uid()}"],
                     capture_output=True, text=True, timeout=LAUNCHCTL_SECONDS)
     except subprocess.TimeoutExpired:
         notes.append(f"launchctl print-disabled did not answer within {LAUNCHCTL_SECONDS} "
@@ -1454,7 +1454,7 @@ def _job_check(add, run, path, root, home) -> None:
             found = _DISABLED_RE.match(line)
             if found and found.group(1) == name and found.group(2) in ("disabled", "true"):
                 problems.append(f"launchd has {name} disabled, so it is not loaded at the next "
-                                f"login; run: launchctl enable gui/{os.getuid()}/{name}")
+                                f"login; run: launchctl enable gui/{compat.uid()}/{name}")
         if shown.returncode != 0:
             notes.append("launchctl print-disabled failed: "
                          + (_first_line(shown.stderr, shown.stdout) or f"exit {shown.returncode}"))

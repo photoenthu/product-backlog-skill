@@ -43,6 +43,10 @@ The script is `scripts/setup.py` in this skill's own folder:
   `"$HOME/.claude/product-backlog-skill/skills/backlog-setup/scripts/setup.py"` (or
   wherever the operator cloned the repo; it is beside this file).
 
+On Windows, run these commands in Bash. Where a command says `python3`, use the first of
+`python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
+of them.
+
 Below, `SETUP` stands for that path. Every subcommand takes the project root first and
 prints JSON. If your shell doesn't keep variables between commands, set `ROOT` and
 `SETUP` again in each one.
@@ -100,6 +104,10 @@ That is the whole run, unless the operator asked for the factory itself ("instal
 
 ## Step 2: prerequisites
 
+- **`gitBash` is false** (only there on Windows)**:** name this first. The backlog skills'
+  commands are written for the Bash of Git for Windows, and Claude Code uses it once it is
+  installed. Point the operator to https://git-scm.com/downloads/win, and ask them to restart
+  Claude Code afterwards. Carry on with what works.
 - **`superpowers` missing:** the execution skills (`semiauto-backlog-execution`,
   `no-research-backlog-execution`, `pr-from-backlog`, `master-backlog-executor`) call its
   skills. Tell the operator to type `/plugin marketplace add obra/superpowers-marketplace`
