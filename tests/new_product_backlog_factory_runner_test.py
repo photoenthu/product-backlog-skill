@@ -761,8 +761,11 @@ class RunnerTest(unittest.TestCase):
             elapsed = time.time() - started
         finally:
             for pid in self.pids():     # the detached child outlives the run on purpose
-                if self.alive(pid):
-                    os.kill(pid, 9)
+                try:
+                    if self.alive(pid):
+                        os.kill(pid, 9)
+                except OSError:         # it ended in between (on Windows with its run)
+                    pass
         self.assertTrue(done["timedOut"])
         self.assertLess(elapsed, 3.5)
 
