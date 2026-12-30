@@ -116,8 +116,13 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
   - `inspect` asks launchd nothing: `factory_install.job_on_disk` reads the job's file, by
     the same function as doctor's `launchd` line (`_plist_problem`). `factory_install` is
     imported on a Mac only, because it does not import on Windows.
-  - In the case `elsewhere` (on in the settings, no job here) a failure removes the job and
-    never runs `factory disable`: `enabled` is committed, so it would reach the other computer.
+  - **The login is checked before a job is installed, and a failure leaves no job.** So a second
+    run starts over, and in the case `elsewhere` (on in the settings, no job here) nothing runs
+    before it was checked. Never undo with `factory disable`: `enabled` is committed and reaches
+    other computers. For the same reason the question names another computer whenever a config
+    exists, and says "building stays off" only when `modes` says so.
+  - A plugin copy inside the project installs nothing, an outdated job included: the install
+    would pin that copy (`OWN_CODE`).
 - **A copy in state `review` is never written by the script.** Only Claude edits it, one
   approved change at a time, then calls `record`. That is the promise to projects whose
   copies hold their own instructions (the Day Trading Bot's do). Keep it.

@@ -521,7 +521,8 @@ class FactoryStateTest(_Setup):
     def test_a_new_project_is_offered_one_and_inspect_writes_nothing(self):
         self.assertEqual(self.factory(), {
             "supported": True, "reason": "", "configExists": False, "enabled": False, "error": "",
-            "stagesOff": True, "hasVerifyCommands": False, "job": "missing", "declined": False,
+            "stagesOff": True, "modes": {}, "hasVerifyCommands": False, "job": "missing",
+            "declined": False,
             "action": "offer"})
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertFalse((self.tmp / "machine").exists())
@@ -589,6 +590,7 @@ class FactoryStateTest(_Setup):
         out = self.factory()
         self.assertEqual((out["error"], out["stagesOff"], out["hasVerifyCommands"]),
                          ("", False, True))
+        self.assertEqual(out["modes"], {"groom": "report"})
 
     def test_another_system_says_so_and_loads_nothing_it_lacks(self):
         self.install()
@@ -624,6 +626,10 @@ class FactoryStateTest(_Setup):
         self.job()
         out = self.factory()
         self.assertEqual((out["supported"], out["job"]), (True, "current"))
+        self.config(tickMinutes=25)
+        out = self.factory()
+        self.assertEqual((out["supported"], out["job"], out["action"]),
+                         (False, "outdated", "none"), "an install would pin the inner copy")
 
 
 class SkillTextTest(unittest.TestCase):
@@ -667,7 +673,15 @@ class SkillTextTest(unittest.TestCase):
 
     def test_every_action_of_inspect_is_in_the_skill(self):
         for action in ("none", "fix", "reinstall", "elsewhere", "offer"):
-            self.assertIn(f"`{action}`", self.TEXT)
+            self.assertIn(f"\n| `{action}` | ", self.step_8())
+
+    def test_the_login_is_checked_before_a_job_is_installed(self):
+        step = self.step_8()
+        probe = step.index('factory doctor "<store>" --probe\n')
+        job = step.index('factory launchd "<store>" install\n')
+        on = step.index('factory enable "<store>"\n')
+        self.assertLess(probe, job)
+        self.assertLess(job, on)
 
 
 if __name__ == "__main__":

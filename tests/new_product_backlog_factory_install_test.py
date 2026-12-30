@@ -733,6 +733,8 @@ class JobOnDiskTest(DoctorBase):
         store.save_config(self.path, dict(store.load_config(self.path), tickMinutes=25))
         self.assertEqual(self.on_disk(), "outdated")
         self.installed()
+        install.launcher_path().write_bytes(b"\xff\xfe not text")
+        self.assertEqual(self.on_disk(), "outdated")
         install.launcher_path().unlink()
         self.assertEqual(self.on_disk(), "outdated")
 

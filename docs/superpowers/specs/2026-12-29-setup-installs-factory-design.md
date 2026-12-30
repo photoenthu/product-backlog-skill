@@ -142,3 +142,30 @@ and no sandbox there. On Windows this release says that the factory is not suppo
 sets up the rest. The Mac keeps its sandbox. What Windows needs, from a first look at the code: the
 editor (`server.py`) and the factory do not import without `pwd` and `termios`; the schedule, the
 process handling and the verification sandbox are macOS or Unix only.
+
+## Settled while building
+
+From five trials with fresh subagents and an independent review on 2026-12-29. These override the
+sections above.
+
+1. **The login is checked before the job is installed** (section 3 had the job first). Part 3 is:
+   `doctor --probe`, where only `FAIL launchd` "no job is installed" may stand; the install, tried
+   twice; `doctor` again. Any other failure leaves no job, so running the skill again starts over.
+   Why: in the case `elsewhere` a loaded job works at once, before anything was checked; and a
+   failed login left a job that a second run called complete.
+2. **The question says what is true of the project.** "Building and merging stay off" only when the
+   settings have both off (`factory.modes`, new); otherwise it names what starts.
+3. **Another computer is asked about whenever a config exists**, not only in the case `elsewhere`:
+   `enabled` is committed, so switching on here can start a job that is still loaded elsewhere.
+4. **"It runs on my other computer" is recorded as a no.** It stops the question here and changes
+   nothing there. "Not sure" installs and records nothing.
+5. **A plugin copy inside the project is refused for an outdated job too.** Only a current job is
+   left as it is.
+6. **An explicit request for the factory reaches Step 8** although everything else is complete or it
+   was declined, and the question is still asked once.
+7. **Missing test commands are a line in the report, not a question** on every run.
+8. **The short path runs doctor** (no probe) where a job is installed, so a health check says
+   something about the factory. An installed factory that is switched off is reported with the
+   commands that switch it on.
+9. **Stated limit:** another computer's job cannot be seen from here; the operator's answer is all
+   there is.

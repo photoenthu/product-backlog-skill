@@ -398,7 +398,7 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
     """The project's factory on this computer, and what set-up does about it
     (`action`). Reads files only: launchd is not asked, and nothing is written."""
     out = {"supported": False, "reason": "", "configExists": False, "enabled": False,
-           "error": "", "stagesOff": True, "hasVerifyCommands": False, "job": "missing",
+           "error": "", "stagesOff": True, "modes": {}, "hasVerifyCommands": False, "job": "missing",
            "declined": record.get("factory") == "declined", "action": "none"}
     out["configExists"] = factory_store.config_path(store).exists()
     try:
@@ -407,9 +407,10 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
         cfg = None
         out["error"] = str(e)
     if cfg is not None:
-        stages = cfg["stages"].values()
         out["enabled"] = cfg["enabled"]
-        out["stagesOff"] = all(s.get("mode", "off") == "off" for s in stages)
+        out["modes"] = {name: s["mode"] for name, s in cfg["stages"].items()
+                        if s.get("mode", "off") != "off"}
+        out["stagesOff"] = not out["modes"]
         out["hasVerifyCommands"] = bool(cfg["stages"]["verify"]["commands"])
 
     if sys.platform != "darwin":
@@ -424,7 +425,7 @@ def factory_state(root: Path, store: Path, record: dict) -> dict:
     import factory_install      # only on a Mac: it does not import on Windows
     # A config nobody can read says nothing of the interval, so the default stands in.
     out["job"] = factory_install.job_on_disk(store, cfg or factory_store.DEFAULT_CONFIG)
-    if out["job"] == "missing" and _inside(REPO, root):
+    if out["job"] != "current" and _inside(REPO, root):     # an install would pin this copy
         out["reason"] = OWN_CODE
         return out
     out["supported"] = True

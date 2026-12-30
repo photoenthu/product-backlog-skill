@@ -280,7 +280,7 @@ The plan is a factory that works the backlog on a schedule and involves you only
 - **A log that looks after itself.** One event file per month, compressed after three months, deleted after twelve; daily totals are kept.
 - **Off until you switch it on.**
 
-**The easy way: run `/backlog-setup` in the project.** It asks whether to set the factory up on this computer and, on a yes, proposes its settings (your test commands, and a starting set in which the factory ranks, checks and decides but asks you first), installs the job, checks the login with one tiny run, and switches the factory on when nothing is wrong. Building, merging and Telegram stay for you to switch on. Run a project's factory on one computer only: two would work on the same items. The factory runs only on a Mac for now.
+**The easy way: run `/backlog-setup` in the project.** It asks whether to set the factory up on this computer and, on a yes, proposes its settings (your test commands, and a starting set in which the factory ranks, checks and decides but asks you first), checks the login with one tiny run, and installs the job and switches the factory on when nothing is wrong. Building, merging and Telegram stay for you to switch on. Run a project's factory on one computer only: two would work on the same items. The factory runs only on a Mac for now.
 
 By hand:
 
@@ -1005,8 +1005,8 @@ python3 "$B" factory go-on "$F"           # merge again after a failed release
 
 ### What is new in 0.30.0
 
-- **`/backlog-setup` can install the factory** on a Mac. It asks first, once, and remembers a no; ask for the factory at any time to get the question back. After a yes it writes the settings, installs the job and checks the login, and it switches the factory on only when `factory doctor` finds nothing wrong. It never switches on building or merging, and never sets up Telegram.
-- **It notices a second computer.** When the settings say the factory is on and this computer has no job, it says that the factory may be running elsewhere and asks before it goes on.
+- **`/backlog-setup` can install the factory** on a Mac. It asks first, once, and remembers a no; ask for the factory at any time to get the question back. After a yes it proposes the settings and checks the login, and it installs the job only when that check passes. If anything is wrong it leaves no job behind and says what to repair. It never switches on building or merging, says so when a project's settings already have them on, and never sets up Telegram.
+- **It asks about a second computer** whenever the project has had a factory before: two would work on the same items, and the switch is in a file that git shares.
 - **It notices a job that is out of date**, and offers to install it again.
 - A project that has the other parts of the set-up and no factory is asked once, the next time you run `/backlog-setup` there.
 - Nothing else changes: no setting, command or file version is new, and nothing needs installing again. The CLI stays 1.13.

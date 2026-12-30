@@ -631,7 +631,7 @@ def _plist_problem(target, cfg, home):
     launcher = launcher_path()
     try:
         launcher_text = launcher.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         launcher_text = None
     problem = None
     if Path(args[1]).resolve() != launcher.resolve():
