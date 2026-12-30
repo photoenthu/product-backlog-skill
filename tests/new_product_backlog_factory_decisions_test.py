@@ -4,6 +4,13 @@ sections and where the item goes after the screen (pure functions: no file,
 no git, no clock); then settling on disk: the operator's answer, Continue,
 a disputed assumption, a retired precedent, the tick's step at the
 deadline, and what status reports. No run is ever started."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the factory's decisions")
+
 import copy
 import os
 import shlex

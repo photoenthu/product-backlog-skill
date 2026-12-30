@@ -6,6 +6,13 @@ build.
 No real model run is started: every tick passes a fake runner. The work and
 temporary roots are temporary folders in every test
 (support.temporary_work_dir), and so is the machine folder."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: the review")
+
 import copy
 import json
 import os

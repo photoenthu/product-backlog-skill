@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import os
+import shlex
 import sys
 import tempfile
 import threading
@@ -148,7 +149,7 @@ class FactoryTest(Rows):
         before = self.path.read_bytes()
         _, err = self.run_("factory", "set-stage", self.path, "BL-001", "groom", code=1)
         self.assertIn("BL-001 is marked manual only", err)
-        self.assertIn(f"backlog.py edit {self.path} BL-001 --no-manual", err)
+        self.assertIn(f"backlog.py edit {shlex.quote(str(self.path))} BL-001 --no-manual", err)
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_marking_an_item_takes_it_out_at_any_stage(self):

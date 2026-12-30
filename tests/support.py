@@ -68,6 +68,36 @@ def remove_tree(folder) -> None:
     shutil.rmtree(folder, onerror=writable)
 
 
+def folder_locked(folder) -> bool:
+    """Whether anyone holds the backlog's write lock (core.write_lock) on
+    `folder` now."""
+    if os.name == "nt":
+        import compat
+        path = compat.folder_lock_path(folder)
+        if not path.exists():
+            return False
+        fd = os.open(path, os.O_RDWR)
+        take, free = compat.try_lock, compat.unlock
+    else:
+        import fcntl
+        fd = os.open(folder, os.O_RDONLY)
+
+        def take(fd):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def free(fd):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    try:
+        try:
+            take(fd)
+        except BlockingIOError:
+            return True
+        free(fd)
+        return False
+    finally:
+        os.close(fd)
+
+
 def not_on_windows(reason: str) -> None:
     """Called at the top of a test file about something Windows does not have
     yet: there, the whole file is reported as skipped with `reason`. The list

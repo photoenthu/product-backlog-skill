@@ -3,6 +3,13 @@ on and then ticks, because that would start a real probe run. No test runs
 the real gh or reaches GitHub or any network: gh is a fake (support.planned_gh,
 named by BACKLOG_FACTORY_GH_BINARY), a remote is a local bare repository, and
 its GitHub name comes from patching factory_git.remote_slug."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the factory's commands")
+
 import contextlib
 import copy
 import io
@@ -2287,7 +2294,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
 import factory_git  # noqa: E402
 import factory_intake  # noqa: E402
 import factory_merge  # noqa: E402
-from support import (gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
+from support import (folder_locked, gh_calls, git_project, planned_gh, plumbed_commit,  # noqa: E402
                      fixture_git, requires_node, run_tab, temporary_work_dir)
 
 C1, C2, C3 = "1" * 40, "2" * 40, "3" * 40
@@ -2350,21 +2357,6 @@ def _counting_lock(taken):
         taken.append(path)
         return real(path)
     return counting
-
-
-def _flock_held(directory) -> bool:
-    """Whether anyone holds the backlog's write lock on `directory`."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 class _Rows(_Cli):
@@ -2820,7 +2812,7 @@ class FactoryPrsCliTest(_Rows):
         seen, real = [], factory._main_status
 
         def main_status(*args, **kw):
-            seen.append(_flock_held(self.path.parent))
+            seen.append(folder_locked(self.path.parent))
             return real(*args, **kw)
 
         with mock.patch.object(factory, "status", side_effect=AssertionError("status")), \
@@ -3689,7 +3681,7 @@ class FactoryClearDoorCliTest(_Rows):
         seen = []
 
         def changed(root, base, head):
-            seen.append(_flock_held(self.path.parent))
+            seen.append(folder_locked(self.path.parent))
             return [{"path": "docs/guide.md", "status": "A", "old": None}]
 
         with mock.patch.object(factory_git, "changed", changed), \

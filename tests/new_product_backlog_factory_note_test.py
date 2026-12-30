@@ -1,6 +1,13 @@
 """The weekly note (factory_note.py): what counts as one trouble that keeps
 happening, the note's file and its job, what the operator does with a
 suggestion, and what is shown. No model, no network, no real folder."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the weekly note")
+
 import copy
 import json
 import os

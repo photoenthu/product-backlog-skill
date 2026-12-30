@@ -1,6 +1,13 @@
 """factory_triage: the triage stage. Its schema, prompt, input, validator,
 route table, next and placement, and the groom shortcut that reuses a
 stored triage. No real run is started: ticks use a fake runner."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the triage stage")
+
 import copy
 import itertools
 import json

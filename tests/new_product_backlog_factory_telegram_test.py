@@ -1,6 +1,13 @@
 """factory_telegram: the secret, the guarded client, the reader's lock and
 state, and button data. No test reaches Telegram: every call goes to the
 local fake in tests/fake_telegram.py, or is refused before any network."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: Telegram")
+
 import json
 import os
 import re

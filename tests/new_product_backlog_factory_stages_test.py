@@ -1,6 +1,13 @@
 """factory_stages and factory_jobs: the registries, mode gating, the shared
 run settings, the day's record of each job and what a job's finish may
 return. No run is started here."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the front half")
+
 import copy
 import hashlib
 import json

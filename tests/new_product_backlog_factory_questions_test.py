@@ -1,6 +1,13 @@
 """factory_questions: the questions stage. Its schema, prompt, input,
 validator and next, and factory_doors.word_match, which the screen will use.
 No real run is started: the one tick uses a fake runner."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the questions stage")
+
 import copy
 import json
 import os

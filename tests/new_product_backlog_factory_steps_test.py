@@ -1,6 +1,13 @@
 """The steps only the operator can do (factory_steps.py): what an item stores,
 where steps come from, what waits for them, and what is said of them. No
 model, no network, no real folder."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the operator's steps")
+
 import contextlib
 import copy
 import io

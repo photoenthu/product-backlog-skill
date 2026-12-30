@@ -38,6 +38,13 @@ A fake runner answers every run; no real run is ever started, gh is a fake
 GitHub name is given by patching factory_git.remote_slug, Telegram is a
 local fake, and the machine folder, the work and temporary roots and HOME
 are temporary."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: an item from groom to merge")
+
 import copy
 import functools
 import http.client

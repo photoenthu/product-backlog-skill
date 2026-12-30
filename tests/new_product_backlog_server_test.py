@@ -24,6 +24,8 @@ import server  # noqa: E402
 import tempfile
 from unittest import mock
 
+from support import folder_locked, requires_unix  # noqa: E402
+
 
 def _req(method, url, body=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -177,6 +179,7 @@ class FileServeTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"<h1>Plan</h1>", body)
 
+    @requires_unix("on Windows a link is written with '/', from the project's folder")
     def test_serves_absolute_path_inside_root(self):
         from urllib.parse import quote
         abs_path = str(self.root / "docs" / "plans" / "note.md")
@@ -833,7 +836,7 @@ class FactoryRoutesTest(_Served):
         seen, real = [], factory_settings.shown
 
         def shown(path):
-            seen.append(_flock_held(self.path.parent))
+            seen.append(folder_locked(self.path.parent))
             return real(path)
 
         with mock.patch.object(server.factory_settings, "shown", shown):
@@ -845,7 +848,7 @@ class FactoryRoutesTest(_Served):
         seen, real = [], factory_settings.apply
 
         def apply(path, changes):
-            seen.append(_flock_held(self.path.parent))
+            seen.append(folder_locked(self.path.parent))
             return real(path, changes)
 
         with mock.patch.object(server.factory_settings, "apply", apply):
@@ -1148,21 +1151,6 @@ class FactoryCommitTest(_Served):
 
 
 SEEN = "2026-12-10T11:00:00Z"     # the stageSince of an item FactoryReviewRouteTest.waiting makes
-
-
-def _flock_held(directory) -> bool:
-    """Whether anyone holds the backlog's write lock on `directory`."""
-    import fcntl
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
 
 
 class FactoryReviewRouteTest(_Served):
@@ -1470,7 +1458,7 @@ class FactoryReviewRouteTest(_Served):
         seen, real = [], factory.status
 
         def status(*args, **kw):
-            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            seen.append((self.committer.lock.locked(), folder_locked(self.path.parent)))
             return real(*args, **kw)
 
         with mock.patch.object(server.factory, "status", status):
@@ -2093,7 +2081,7 @@ class FactoryDecideRouteTest(_Waiting):
         seen, real = [], factory.status
 
         def status(*args, **kw):
-            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            seen.append((self.committer.lock.locked(), folder_locked(self.path.parent)))
             return real(*args, **kw)
 
         with mock.patch.object(server.factory, "status", status):
@@ -2291,7 +2279,7 @@ class _PullRequestRoutes(_Served):
         seen, real = [], factory.status
 
         def status(*args, **kw):
-            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            seen.append((self.committer.lock.locked(), folder_locked(self.path.parent)))
             return real(*args, **kw)
 
         patcher = mock.patch.object(server.factory, "status", status)
@@ -2359,6 +2347,7 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
+    @requires_unix("release 3: git and gh in the factory")
     def test_a_since_that_is_not_the_items_is_a_409_that_writes_nothing(self):
         before = self.path.read_bytes()
         for body in ({"id": self.a, "since": "2026-12-01T00:00:00Z", "action": "send-back",
@@ -2373,6 +2362,7 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.committer.lines, [])
 
+    @requires_unix("release 3: git and gh in the factory")
     def test_a_refusal_is_a_400_with_its_text(self):
         b = self.put("Not at merge", _door_object())
         for body, message in (
@@ -2429,6 +2419,7 @@ class FactoryPrRouteTest(_PullRequestRoutes):
         self.assertEqual(self.committer.lines, [])
 
 
+@requires_unix("release 3: git and gh in the factory")
 class FactoryClearDoorRouteTest(_PullRequestRoutes):
     """POST /api/factory/clear-door {id, since}."""
 
@@ -2505,7 +2496,7 @@ class FactoryClearDoorRouteTest(_PullRequestRoutes):
         seen = []
 
         def changed(root, base, head):
-            seen.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            seen.append((self.committer.lock.locked(), folder_locked(self.path.parent)))
             return [{"path": "docs/guide.md", "status": "A", "old": None}]
 
         with mock.patch.object(factory_git, "changed", changed):
@@ -2555,6 +2546,7 @@ class FactoryClearDoorRouteTest(_PullRequestRoutes):
         self.assertEqual(self.committer.lines, [])
 
 
+@requires_unix("release 3: git and gh in the factory")
 class FactoryPrOpenRouteTest(_PullRequestRoutes):
     """POST /api/factory/pr with action open, in a git project whose remote is
     a local bare repository: the push and gh run before writing(); only the
@@ -2609,7 +2601,7 @@ class FactoryPrOpenRouteTest(_PullRequestRoutes):
         real = factory_merge.push_and_open
 
         def watched(*args, **kw):
-            held.append((self.committer.lock.locked(), _flock_held(self.path.parent)))
+            held.append((self.committer.lock.locked(), folder_locked(self.path.parent)))
             return real(*args, **kw)
 
         taken, real_lock = [], core.write_lock
@@ -2699,6 +2691,7 @@ class FactoryPrOpenRouteTest(_PullRequestRoutes):
         self.assertEqual(self.committer.lines, [])
 
 
+@requires_unix("no sandbox reads the note on Windows, so none is written")
 class RunServerRegistryTest(unittest.TestCase):
     """run_server notes its port in the machine folder while it serves, so the
     factory's command sandbox refuses it, and removes the note when it stops.

@@ -1,5 +1,12 @@
 """factory_intake: the daily selection, the closing of finished items and the
 memory of past grooming. Code only: nothing here starts a run."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the factory's selection")
+
 import copy
 import itertools
 import json

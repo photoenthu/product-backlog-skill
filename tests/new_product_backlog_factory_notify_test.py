@@ -2,6 +2,13 @@
 should have been said against what was said, quiet hours, the digest, and
 the tick's send step against the local fake of the Bot API. No test reaches
 Telegram and no test sleeps."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: what the factory says")
+
 import copy
 import io
 import itertools

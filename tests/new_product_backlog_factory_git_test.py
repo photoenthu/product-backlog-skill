@@ -3,6 +3,13 @@ stages, on real temporary repositories. A test's remote is a local bare
 repository (support.git_project) and its gh is a fake named by
 BACKLOG_FACTORY_GH_BINARY (support.fake_gh). Nothing here reaches GitHub or
 any network address."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: the factory's git and gh")
+
 import os
 import random
 import subprocess

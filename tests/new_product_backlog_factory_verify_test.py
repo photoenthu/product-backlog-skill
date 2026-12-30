@@ -10,6 +10,13 @@ it is called. The work and temporary roots are temporary folders in every
 test (support.temporary_work_dir), and so is the machine folder. A test that
 leaves a process behind on purpose records its pid and ends it in its
 cleanup; the process also ends itself after a few seconds."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: the verification")
+
 import copy
 import os
 import re

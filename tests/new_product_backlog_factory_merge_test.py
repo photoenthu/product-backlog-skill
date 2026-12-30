@@ -7,6 +7,13 @@ BACKLOG_FACTORY_GH_BINARY (support.fake_gh), and the remote is a local bare
 repository in a temporary folder (support.git_project). The remote's GitHub
 name is given by patching factory_git.remote_slug. The work and temporary
 roots and the machine folder are temporary folders in every test."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: the merge step")
+
 import copy
 import json
 import os

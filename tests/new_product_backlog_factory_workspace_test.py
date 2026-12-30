@@ -4,6 +4,13 @@ work root is a temporary folder (BACKLOG_FACTORY_WORK_DIR) in every test.
 
 A test that starts a sandboxed command carries requires_sandbox (sandboxes
 do not nest, and this suite is itself run inside one)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: a build's work folders")
+
 import os
 import subprocess
 import sys
