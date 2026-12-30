@@ -242,7 +242,8 @@ GROUPS = [
                      store.INSTRUCTION_LINES_MIN, store.INSTRUCTION_LINES_MAX, "lines"),
              _setting("stages.build.network", "Websites a build may reach",
                       "A build has no internet access except to these. Add registry.npmjs.org if "
-                      "your project installs npm packages.", "lines", add="Add a website",
+                      "your project installs npm packages. On Windows a build can reach any "
+                      "website.", "lines", add="Add a website",
                       placeholder="registry.npmjs.org"),
              _setting("stages.build.unsandboxed", "Build on Windows, with nothing sealed off",
                       "Windows has no sealed-off area for a build. With this on, a build there and "
@@ -268,7 +269,7 @@ GROUPS = [
              _setting("stages.verify.sandbox", "Run them in a sealed-off area",
                       "Keeps new, unreviewed code away from your files, and tests away from the "
                       "internet. Covers the set-up commands too. Leave this on unless a test "
-                      "cannot run inside it.", "switch", options=ON_OFF),
+                      "cannot run inside it. Windows has no such area, whatever is set here.", "switch", options=ON_OFF),
              _setting("stages.verify.testPaths", "Where your tests are",
                       "File patterns. Where changes are merged by kind and size, one that changes "
                       "an existing test always comes to you.", "lines", add="Add a place", placeholder="tests/**", more=True),
