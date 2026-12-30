@@ -7776,7 +7776,6 @@ class CodeStageEndTest(Clocked):
         self.assertLess(took[0], 10)
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_a_stop_during_the_command_ends_it_promptly(self):
         took = []
 
@@ -7875,7 +7874,6 @@ class CodeStageEndTest(Clocked):
         self.assertEqual(self.factory_of(self.a)["attempts"], {})
         self.assertNotIn("stage-failed", self.types())
 
-    @support.requires_unix("release 3: a command on Windows")
     def test_a_blackout_window_opening_ends_it_between_short_commands(self):
         self.configure(blackout=LATE_WINDOW)
         marker = self.work / "third-ran"

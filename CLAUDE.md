@@ -145,7 +145,9 @@ checks a project's backlog tooling. `scripts/setup.py` is the deterministic half
 The backlog, the editor and `/backlog-setup` run on native Windows (0.31.0; spec:
 `docs/superpowers/specs/2026-12-29-windows-backlog-and-editor-design.md`, whose "Settled while
 building" section overrides its earlier text), and so does the factory without its build (0.32.0; spec:
-`docs/superpowers/specs/2026-12-30-windows-factory-front-half-design.md`). No WSL and no installs: the user's rule.
+`docs/superpowers/specs/2026-12-30-windows-factory-front-half-design.md`) and, once the operator allows it, with it
+(0.33.0; spec: `docs/superpowers/specs/2026-12-30-windows-factory-build-design.md`). The later specs' "Settled
+while building" sections override their earlier text. No WSL, no sandbox and no installs: the user's rule.
 
 - **`compat.py` is the one place that knows the difference** and imports no module of ours. Use its
   `replace`, `read_bytes`, `write_text`, `try_lock`, `TEXT` and `QUIET`; never `fcntl`, `pwd`,
@@ -159,7 +161,12 @@ building" section overrides its earlier text), and so does the factory without i
   Windows launchers are texts of their own (`WINDOWS_LAUNCHER_SOURCE`): `LAUNCHER_SOURCE` stays pinned.
 - **The prompt goes in through standard input** there, and only `claude.exe` is started, never npm's `.cmd`.
 - **`store.builds_here(cfg)` is the one question about building there.** `stage_mode` answers `off` for
-  `NEED_BUILDS` where it says no. Ask `stage_mode`, never `cfg["stages"]["build"]["mode"]`.
+  `NEED_BUILDS` where it says no. Ask `stage_mode`, never `cfg["stages"]["build"]["mode"]`. On Windows it is
+  the operator's own word, `stages.build.unsandboxed`: never set by set-up, by the hands-free list or by a run.
+- **`store.sandboxed(cfg)` is the one question about the sandbox**, never `stages.verify.sandbox` alone. Nothing holds
+  a build there but the CLI's rules, the hook and the checks on the finished branch, so never write that it is held.
+- **A command there runs through `factory_exec._run_held`** in Git's Bash, in one job object. Its limits and its result
+  are `run`'s: change both. A new check that needs a folder held open (`dir_fd`) needs a way by name beside it.
 - **A test for the real Task Scheduler** runs only where `BACKLOG_TEST_REAL_TASKS` is set (GitHub's machines).
 - **Git warns about line endings before it says anything else**, so `gitsync` passes
   `-c core.safecrlf=false`. A new git call that shows git's words needs it too.

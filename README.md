@@ -134,14 +134,15 @@ The skill is self-contained — Python 3.9+ stdlib, no third-party dependencies.
 
 ### On Windows
 
-The backlog, its editor and `/backlog-setup` work on Windows itself; WSL is not needed. So does the factory, except that it does not build there yet: it ranks, checks and sorts items, asks its questions and sends its messages.
+The backlog, its editor and `/backlog-setup` work on Windows itself; WSL is not needed. So does the factory. It builds there only after you allow it, because Windows has no sealed-off area for a build.
 
 - **What the PC needs:** Windows 10 (1809) or later, [Git for Windows](https://git-scm.com/download/win) and Python 3.9 or later. No packages.
 - **Run the commands in Git Bash,** which comes with Git for Windows. Claude Code uses it by itself when it is there. PowerShell alone is not enough for the skills.
 - **`python3` may not exist.** Where a command here says `python3`, use the first of `python3`, `py -3` and `python` that answers `--version` with 3.9 or later. If Windows opens its Store, it has none of that name: try the next.
 - **The editor** is started by hand (`serve`), or by asking Claude. End it with Ctrl-C. Closing its window ends it too, with one last commit if Windows leaves it the time; every change is already saved in the file.
 - **The factory's job** is a task in Windows' Task Scheduler, made by the same command (`factory launchd <path> install`) and named `com.product-backlog.factory...` there. It needs no administrator, runs only while you are signed in, and `factory doctor` checks it (the line `task`). Its log is still `launchd.log`.
-- **It does not build on a PC yet.** Building, testing, reviewing and merging stay off there, whatever the settings say; a Mac that shares the project goes on building.
+- **Building needs your word there.** On a Mac a build runs in a sealed-off area. Windows has none, so a build there, and the commands that check it, can read every file of your account, use its logins and reach the internet. Until you switch on **Build on Windows, with nothing sealed off** in the Factory settings ("Build it"), building, testing, reviewing and merging stay off on the PC, whatever else the settings say; a Mac that shares the project goes on building. Try it first on a project you can afford to lose, with merging off.
+- **Upgrade every computer of the project first.** A copy of the plugin older than 0.33.0 refuses a settings file that holds the new switch.
 - **Telegram's set-up** asks for the bot's token unseen, which Git Bash's own window cannot do: run that one command in PowerShell or Windows Terminal.
 - Two Windows accounts on one PC do not wait for each other when both write to one backlog.
 
@@ -932,8 +933,8 @@ python3 "$B" factory clear-door "$F" BL-012           # remove a recorded door t
 
 | Line | Passes when |
 |---|---|
-| `sandbox` | `sandbox-exec` runs a trivial command and the work and temporary folders can be used (it fails when the temporary root is there but is not your own folder of mode 700, for example one someone else made: no verification pass could run); a note when Claude Code is not the version the build's settings were measured on |
-| `editors` | names the editors' ports the verification sandbox closes, for example "verification commands cannot reach an editor on 8765, 8770 or 8780"; an editor you run on any other port is not registered and can be reached: restart it. A note when no editor has registered (only 8765 is closed), or when the list cannot be read (then every local TCP connection is refused: the safe side, but a test that starts its own server and connects to it fails). Never fails |
+| `sandbox` | `sandbox-exec` runs a trivial command and the work and temporary folders can be used (it fails when the temporary root is there but is not your own folder of mode 700, for example one someone else made: no verification pass could run). On Windows it fails when the Bash of Git for Windows is not there, and its note says what a build can reach; a note when Claude Code is not the version the build's settings were measured on |
+| `editors` | (not on Windows) names the editors' ports the verification sandbox closes, for example "verification commands cannot reach an editor on 8765, 8770 or 8780"; an editor you run on any other port is not registered and can be reached: restart it. A note when no editor has registered (only 8765 is closed), or when the list cannot be read (then every local TCP connection is refused: the safe side, but a test that starts its own server and connects to it fails). Never fails |
 | `gh` | `gh` is on the launchd job's `PATH`, the remote is on github.com, the active account is logged in and can see the repository; fails while a merge fault of GitHub, the network or the login stands (one pull request's own fault is a note) |
 | `remote` | `git ls-remote` answers with the job's environment and, as the job has, no terminal (for an ssh remote, no ssh agent either) |
 | `verify` | at least one verification command is set and every command's program can run in the sandbox (also shown while build is `off`, as a note, once a command is set) |
@@ -1017,6 +1018,14 @@ With `merge.upTo` at `kinds`, as it ships, the factory merges only the kinds of 
 # and, to let the factory answer its own questions, under "decisions": "settledBy": "factory"
 python3 "$B" factory go-on "$F"           # merge again after a failed release
 ```
+
+### What is new in 0.33.0
+
+- **The factory can build, test, review and merge on Windows,** without WSL. It is off until you allow it: see [On Windows](#on-windows) for what a build can reach there.
+- **One new setting,** `stages.build.unsandboxed` ("Build on Windows, with nothing sealed off"), `false` as it comes. On a Mac it does nothing. "Make this project hands-free" and `/backlog-setup` never switch it on.
+- **The project's test commands run in the Bash of Git for Windows** there, and all they start ends with them.
+- **Nobody has seen a real build on a real PC.** Everything is tested on GitHub's Windows machines with stand-ins for Claude's runs.
+- **On a Mac nothing changes,** the sealed-off area included, and no job needs installing again. The CLI stays 1.13 and no file version is new.
 
 ### What is new in 0.32.0
 

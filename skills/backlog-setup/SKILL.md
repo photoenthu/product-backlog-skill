@@ -363,7 +363,8 @@ Add what is true of this project:
 
 - **Only a part of it**, when `factory.builds` is false (a Windows PC)**:** "On this computer the
   factory ranks the backlog, checks each item and asks you its questions, as far as this
-  project's settings have them on. It builds and merges nothing here yet." Leave out the next
+  project's settings have them on. It builds and merges nothing here until you allow that in
+  its settings, because Windows has no sealed-off area for a build." Leave out the next
   point then.
 - **What it will do.** With `build` and `merge` both absent from `factory.modes`: "Building and
   merging stay off." Otherwise name them: "This project's settings already let it build" (or
@@ -519,7 +520,9 @@ disable` to undo anything: that setting is committed and reaches other computers
 - Switch on `build`, `merge`, or any stage outside the starting set. The operator does that in
   the editor's Factory settings tab, and runs `factory doctor` again: with building on it also
   checks the sandbox, `gh`, the remote, local `main` and the job's copy of the code. When
-  `factory.builds` is false, say instead that this computer does not build yet.
+  `factory.builds` is false, building here takes one more switch there, "Build on Windows, with
+  nothing sealed off". Never set it (`stages.build.unsandboxed`) yourself: with it a build can read
+  every file of the account, use its logins and reach the internet. Say that when it comes up.
 - Set up Telegram. The bot's token must never pass through a session. The report names the
   commands for the operator's own terminal (on Windows: PowerShell or Windows Terminal, not Git
   Bash, where the token could not be typed unseen).
@@ -548,7 +551,8 @@ Then report, briefly:
     (`factory launchd "<store>" uninstall`, which is about this computer alone);
   - that a project's factory belongs on one computer;
   - that building and merging are switched on in the editor's Factory settings tab, when they
-    are off (not when `factory.builds` is false: then, that this computer does not build yet);
+    are off (when `factory.builds` is false, also that this computer builds only after the switch
+    "Build on Windows, with nothing sealed off" there, and what that means);
   - that Telegram is optional and is set up in their own terminal (on Windows, PowerShell or
     Windows Terminal, not Git Bash): `factory telegram "<store>"
     setup`, then `test`, then `install`, with a new bot for each computer.
