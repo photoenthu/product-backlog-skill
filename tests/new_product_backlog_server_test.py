@@ -2740,7 +2740,7 @@ class RunServerRegistryTest(unittest.TestCase):
         thread = threading.Thread(target=server.run_server, args=(self.path,),
                                   kwargs={"port": 0, "commit": False}, daemon=True)
         thread.start()
-        deadline = time.time() + 10
+        deadline = time.time() + 60             # binding looks this computer's name up
         while not bound and time.time() < deadline:
             time.sleep(0.02)
         self.assertTrue(bound, "the server never bound")

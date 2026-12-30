@@ -4498,7 +4498,8 @@ class ValidateTest(Validated):
                                                           "vendor/g.md": "rules\n",
                                                           "g.md": "decoy\n"})
         self.link_at_base("shared", "vendor/common", {})
-        self.assertEqual((self.root / "CLAUDE.md").read_text(), "rules\n")   # the kernel's
+        if os.name != "nt":             # Windows follows no target spelled with `/`
+            self.assertEqual((self.root / "CLAUDE.md").read_text(), "rules\n")   # the kernel's
         self.chain_refusal("vendor/g.md")
 
     def test_a_link_whose_target_differs_in_case_is_protected(self):
@@ -4992,7 +4993,8 @@ class ValidateTest(Validated):
 
     def test_a_door_match_is_one_line_of_at_most_300_characters(self):
         self.made()
-        deep = "db/migrations/" + "/".join(["d" * 100] * 3) + "/a\tb.sql"
+        deep = "db/migrations/" + "/".join(["d" * 100] * 3)
+        deep += "/a b.sql" if os.name == "nt" else "/a\tb.sql"     # no tab in a name there
         self.build_commit(files={deep: "x\n"})
         self.assertEqual(self.validate(), [])
         matched = self.facts()["door"]["matched"]

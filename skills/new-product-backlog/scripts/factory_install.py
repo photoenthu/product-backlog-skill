@@ -1499,7 +1499,8 @@ def _remote_check(add, root, cfg, run, env, path=None) -> None:
         return
     if done.returncode != 0:
         said = _first_line(done.stderr, done.stdout) or f"exit {done.returncode}"
-        ssh = any(_SSH_URL.match(url) for url in fgit._remote_urls(root, remote))
+        ssh = any(_SSH_URL.match(url) and not os.path.splitdrive(url)[0]      # C:\... is a folder
+                  for url in fgit._remote_urls(root, remote))
         say(False, f"git ls-remote {remote} failed in the job's environment: {said}"
                    + (f"; {NO_AGENT}" if ssh else ""))
     elif not any(line.rstrip().endswith(f"\trefs/heads/{branch}")

@@ -58,6 +58,12 @@ CLOSED = '(deny network-outbound (remote tcp "localhost:8765"))\n'   # the defau
 TAIL = KEYCHAIN + DENIED + CLOSED
 
 
+# Two facts of macOS that these tests rest on do not hold on GitHub's Macs: the
+# environment of the system's own programs is shown there, and Apple's tool shims
+# find no cache they may write.
+NOT_GITHUBS_MAC = unittest.skipIf(bool(os.environ.get("GITHUB_ACTIONS")), "not on GitHub's Macs")
+
+
 class Folder(unittest.TestCase):
     """A temporary folder, and a machine folder of its own inside it, so the
     editor ports a profile closes are only the ones a test registers."""
@@ -1553,6 +1559,7 @@ class ShimCacheTest(Folder):
         return fexec.run(line, cwd=self.work, env=env, timeout=60,
                          log=self.dir / "log.txt", mark="m-shims", profile=self.sb)
 
+    @NOT_GITHUBS_MAC
     def test_the_shims_print_nothing_on_stderr(self):
         for argv in (["/usr/bin/git", "--version"], ["/usr/bin/python3", "-c", "pass"]):
             with self.subTest(program=argv[0]):
@@ -2486,6 +2493,7 @@ class EndLeftBehindTest(Folder):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.strip(), '{"ended": 0, "problem": null}')
 
+    @NOT_GITHUBS_MAC
     @requires_ps
     @requires_sandbox
     def test_a_sandboxed_platform_program_in_the_folders_is_ended(self):
