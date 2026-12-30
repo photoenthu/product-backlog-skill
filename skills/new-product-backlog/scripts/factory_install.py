@@ -54,6 +54,7 @@ LABEL_PREFIX = "com.product-backlog.factory."
 _SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
                 "/usr/sbin", "/sbin")
 SCHEDULER = "Task Scheduler" if compat.WINDOWS else "launchctl"
+JOBS_PATH = f"the {'scheduled' if compat.WINDOWS else 'launchd'} job's PATH"
 JOB_CHECK = "task" if compat.WINDOWS else "launchd"        # the name of doctor's line
 TICK_PROCESS_TYPE = "Standard"      # the tick job's; doctor reports a job with any other
 
@@ -1004,7 +1005,7 @@ def _stage_checks(add, path, cfg, binary) -> None:
         job_path = job_env(binary)["PATH"]
         if shutil.which("git", path=job_path) is None:
             add("git", False,
-                f"git is not on the {'scheduled' if compat.WINDOWS else 'launchd'} job's PATH ({job_path}); the stages read the "
+                f"git is not on {JOBS_PATH} ({job_path}); the stages read the "
                 "history with it and the launcher commits with it")
 
 
@@ -1151,7 +1152,8 @@ def _build_checks(add, path, cfg, state, run, home, binary, version) -> None:
     env = job_env(binary)
     if build_on:
         _guarded(add, "sandbox", _sandbox_check, path, root, version, run)
-        _guarded(add, "editors", _editors_check)
+        if not compat.WINDOWS:          # nothing closes a port there
+            _guarded(add, "editors", _editors_check)
         _guarded(add, "gh", _gh_check, root, cfg, state, run, env)
         _guarded(add, "remote", _remote_check, root, cfg, run, env, path)
     if build_on or cfg["stages"]["verify"]["commands"] or cfg["workspace"]["setup"]:
@@ -1231,6 +1233,8 @@ def _not_now_check(add, state) -> None:
 
 
 TMP_UNREAD = "the temporary folders could not be read: "
+NO_SANDBOX = ("nothing holds a build on Windows: it and the commands that check it can read every "
+              "file of this account, use its logins and reach the internet (stages.build.unsandboxed)")
 
 
 def _sandbox_check(add, path, root, version, run) -> None:
@@ -1241,7 +1245,7 @@ def _sandbox_check(add, path, root, version, run) -> None:
     user or another mode); a note when Claude Code is not the release the
     build's sandbox was measured on."""
     problems, notes = [], []
-    problem = fexec.sandbox_problem(run)
+    problem = fexec.shell_problem() if compat.WINDOWS else fexec.sandbox_problem(run)
     if problem is not None:
         problems.append(fgit.clean(problem))
     try:
@@ -1264,7 +1268,10 @@ def _sandbox_check(add, path, root, version, run) -> None:
         notes.append(f"Claude Code here is {version}; the sandbox facts were measured on "
                      f"{measured}: run the measurement again ({MEASURE_KIT})")
     passed = "sandbox-exec applies a profile"
-    if not notes:
+    if compat.WINDOWS:
+        passed = "the Bash of Git for Windows is there"
+        notes.insert(0, NO_SANDBOX)
+    elif not notes:
         passed += f"; the build's sandbox facts were measured on Claude Code {measured}"
     _verdict(add, "sandbox", problems, notes, passed)
 
@@ -1357,7 +1364,7 @@ def _gh_check(add, root, cfg, state, run, env) -> None:
 
     binary = os.environ.get(fgit.GH_ENV) or shutil.which("gh", path=env["PATH"])
     if not binary:
-        return fail(f"gh is not on the launchd job's PATH ({_short_path(env['PATH'])}): "
+        return fail(f"gh is not on {JOBS_PATH} ({_short_path(env['PATH'])}): "
                     "the factory pushes and opens pull requests with it")
     if _real_run_refused(run) and not os.environ.get(fgit.GH_ENV):
         return fail(f"not checked: refusing to run the real gh: {store.NO_REAL_RUNS_ENV} is "
@@ -1373,7 +1380,7 @@ def _gh_check(add, root, cfg, state, run, env) -> None:
     def ask(args):
         """(gh's answer, None) or (None, why there is none)."""
         try:
-            return run([binary, *args], capture_output=True, text=True, timeout=GH_SECONDS,
+            return run([binary, *args], capture_output=True, **compat.TEXT, timeout=GH_SECONDS,
                        env=gh_env, cwd="/", stdin=subprocess.DEVNULL,
                        start_new_session=True), None
         except subprocess.TimeoutExpired:
@@ -1477,9 +1484,9 @@ def _remote_check(add, root, cfg, run, env, path=None) -> None:
             return
     argv = ["git", "-C", str(root), "ls-remote", "--heads", "--end-of-options", remote, branch]
     try:
-        done = run(argv, capture_output=True, text=True, timeout=REMOTE_SECONDS,
+        done = run(argv, capture_output=True, **compat.TEXT, timeout=REMOTE_SECONDS,
                    env=dict(env, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
-                            **fgit.NO_REWRITES),
+                            **fgit.NO_REWRITES, **fgit.NO_WINDOW),
                    stdin=subprocess.DEVNULL, start_new_session=True)
     except subprocess.TimeoutExpired:
         say(False, f"git ls-remote {remote} did not answer within {REMOTE_SECONDS} "
@@ -1531,9 +1538,10 @@ def _verify_check(add, path, root, cfg, env, build_on=True) -> None:
             add("verify", True, f"once build is on: {text}", note=True)
         return
     problems, notes = [], []
-    said_path = f"the commands get the launchd job's PATH ({_short_path(env['PATH'])})"
-    if verify["sandbox"] == "off":
-        notes.append("stages.verify.sandbox is off: the build's code is verified unconfined")
+    said_path = f"the commands get {JOBS_PATH} ({_short_path(env['PATH'])})"
+    if not store.sandboxed(cfg):
+        if not compat.WINDOWS:          # there the sandbox line says it
+            notes.append("stages.verify.sandbox is off: the build's code is verified unconfined")
     else:
         for group in (setup, commands):
             if not group:

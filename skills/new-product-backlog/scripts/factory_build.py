@@ -1204,7 +1204,14 @@ def settings(repo, cfg, hook_command, method="direct") -> dict:
     items' folders: Bash runs in the sandbox, which writes only the working
     folder (the clone) and its own temporary folder, and the file tools are
     held to the working folder by blockWritesOutsideWorkingDirectories; the
-    one allow rule names the clone, and nothing adds a directory."""
+    one allow rule names the clone, and nothing adds a directory.
+
+    On Windows there is no sandbox, and with the block Claude Code does not
+    start (measured 2026-12-29, 2.1.358). So there is none there and Bash is
+    allowed by name: the CLI's own check of a command's paths, the rules and
+    the hook are all that hold it, and a program the build runs can read,
+    write and send whatever this account can (store.builds_here asks for the
+    operator's word for that). The same rules hold the file tools."""
     real = os.path.realpath(os.fspath(repo))
     tmp = os.path.realpath(store.tmp_root())
     deny_read = list(MEASURED_DENY_READ)
@@ -1226,6 +1233,27 @@ def settings(repo, cfg, hook_command, method="direct") -> dict:
         deny_read += _others(folder, mine)
     deny_read = list(dict.fromkeys(deny_read))
     git = [(f"{real}/.git/{name}", kind) for name, kind in PROTECTED_GIT]
+    hook = hook_command if isinstance(hook_command, dict) else {"type": "command",
+                                                                "command": hook_command}
+    if compat.WINDOWS:
+        at = rule_path(real)
+        return {
+            "permissions": {
+                "defaultMode": "dontAsk",
+                "disableBypassPermissionsMode": "disable",
+                "blockReadsOutsideWorkingDirectories": True,
+                "blockWritesOutsideWorkingDirectories": True,
+                "allow": ["Bash", f"Edit({at}/**)", f"Read({at}/**)"],
+                "deny": ["Bash(git push *)", "Bash(gh *)", "WebFetch", "WebSearch",
+                         f"Edit({at}/.claude/**)",
+                         *(f"Edit({at}/.git/{name}/**)" if kind == "folder"
+                           else f"Edit({at}/.git/{name})" for name, kind in PROTECTED_GIT),
+                         "Bash(schtasks *)",
+                         *(f"Agent({kind})" for kind in BUILTIN_AGENT_TYPES
+                           if method == "full")],
+            },
+            "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]},
+        }
     return {
         "permissions": {
             "defaultMode": "dontAsk",
@@ -1253,14 +1281,27 @@ def settings(repo, cfg, hook_command, method="direct") -> dict:
             },
             "network": {"allowedDomains": list(cfg["stages"]["build"]["network"])},
         },
-        "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command",
-                                                             "command": hook_command}]}]},
+        "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]},
     }
 
 
-def hook_command() -> str:
+def rule_path(path) -> str:
+    """An absolute path as a permission rule spells it: `//Users/me/x`, and
+    `//c/Users/me/x` for a path of Windows (measured 2026-12-29, 2.1.358)."""
+    drive, rest = os.path.splitdrive(os.fspath(path))
+    if not drive:
+        return "/" + rest
+    rest = rest.replace("\\", "/")
+    return f"//{drive[0].lower()}{rest}" if drive.endswith(":") else drive.replace("\\", "/") + rest
+
+
+def hook_command():
     """The hook's command line: the Python that runs the launcher, -I, and
-    the hook's path, each quoted for the shell."""
+    the hook's path, each quoted for the shell. On Windows the hook as an
+    object, the program and its arguments apart, so no shell reads the paths
+    (measured 2026-12-29, 2.1.358)."""
+    if compat.WINDOWS:
+        return {"type": "command", "command": sys.executable, "args": ["-I", str(HOOK_PATH)]}
     return " ".join(shlex.quote(part) for part in (sys.executable, "-I", str(HOOK_PATH)))
 
 
@@ -1537,7 +1578,7 @@ def setup_digest(cfg) -> str:
     hidden paths, and what opens folders in the home folder
     (workspace.read, and the PATH the commands get, factory_exec.
     command_path) that shape its sandbox."""
-    what = {"setup": cfg["workspace"]["setup"], "sandbox": cfg["stages"]["verify"]["sandbox"],
+    what = {"setup": cfg["workspace"]["setup"], "sandbox": "on" if store.sandboxed(cfg) else "off",
             "hide": cfg["stages"]["verify"]["hide"], "read": cfg["workspace"]["read"],
             "path": fexec.command_path()}
     return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
@@ -1587,7 +1628,8 @@ def _scan(folder):
     None for each. None when `folder` is not a real folder. An entry that
     cannot be read counts for nothing."""
     try:
-        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+        seen = os.lstat(folder)
+        if not stat.S_ISDIR(seen.st_mode) or compat.links(seen):
             return None
     except OSError:
         return None
@@ -1598,12 +1640,15 @@ def _scan(folder):
             with os.scandir(stack.pop()) as found:
                 for entry in found:
                     try:
-                        if entry.is_symlink():
+                        # On Windows a listing knows neither a junction nor
+                        # how many names a file has.
+                        st = os.lstat(entry.path) if compat.WINDOWS else None
+                        if entry.is_symlink() or (st is not None and compat.links(st)):
                             link = link or os.path.relpath(entry.path, top)
                         elif entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                         else:
-                            st = entry.stat(follow_symlinks=False)
+                            st = st or entry.stat(follow_symlinks=False)
                             total += st.st_size
                             if st.st_nlink > 1:
                                 hard = hard or os.path.relpath(entry.path, top)
@@ -1819,7 +1864,8 @@ def _read_plain(path: Path, most: int):
     """The bytes of the regular file `path` (no link followed), at most
     `most` + 1 of them; None when it is not a regular file."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = (compat.open_plain(path.parent, path.name) if compat.WINDOWS
+              else os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
     except OSError:
         return None
     try:
@@ -1837,11 +1883,14 @@ def _kind(path: Path) -> str | None:
     """"folder", "file", "other" (a link included, by os.lstat), or None
     when nothing is at `path`."""
     try:
-        mode = os.lstat(path).st_mode
+        seen = os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError:
         return "other"
+    if compat.links(seen):
+        return "other"
+    mode = seen.st_mode
     return "folder" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
 
 
@@ -2243,11 +2292,11 @@ def _leave_patch(backlog_path, item, root, repo, memo) -> None:
     try:
         os.mkdir(folder, 0o755)
     except FileExistsError:             # the base's own tree holds one
-        if folder.is_symlink() or not folder.is_dir():
+        if compat.is_link(folder) or not folder.is_dir():
             return
     try:
         fd = os.open(folder / "last.patch",
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o644)
     except FileExistsError:             # the base's own tree holds one: it is the base's
         return
     with os.fdopen(fd, "wb") as f:
@@ -2275,14 +2324,14 @@ def _leave_mock(backlog_path, item, repo) -> None:
     try:
         os.mkdir(folder, 0o755)
     except FileExistsError:
-        if folder.is_symlink() or not folder.is_dir():
+        if compat.is_link(folder) or not folder.is_dir():
             return
     try:
         fd = os.open(folder / Path(MOCK_PAGE).name,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o644)
     except FileExistsError:
         return
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
         f.write(page)
     ws.note(backlog_path, item["id"], "mockPage", MOCK_PAGE)
 
@@ -2374,10 +2423,10 @@ def build_prepare(item, cfg, ctx) -> None:
     problem = top_level_problem(root)
     if problem is not None:
         raise NotNow("workspace", problem)
-    problem = fexec.sandbox_problem()
+    problem = fexec.shell_problem() if compat.WINDOWS else fexec.sandbox_problem()
     if problem is not None:
-        raise NotNow("sandbox", _one_line(problem))
-    if cfg["stages"]["verify"]["sandbox"] == "on" and cfg["workspace"]["setup"]:
+        raise NotNow("shell" if compat.WINDOWS else "sandbox", _one_line(problem))
+    if store.sandboxed(cfg) and cfg["workspace"]["setup"]:
         problem = ws.program_problem(backlog, cfg, [c["run"] for c in cfg["workspace"]["setup"]],
                                      hide=[os.fspath(root)])
         if problem is not None:
@@ -2451,7 +2500,7 @@ def build_prepare(item, cfg, ctx) -> None:
                 ws.end_left_behind(backlog, item["id"], "build", made)
             if failed is not None:
                 detail = f"{failed['name']} failed: {_failure_line(failed)}"
-                if cfg["stages"]["verify"]["sandbox"] == "on":
+                if store.sandboxed(cfg):
                     detail += " " + SETUP_DENIED_NOTE + " " + ws.HOME_CLOSED_NOTE
                 _remember(backlog, item["id"], base, ran, now, "setup", detail)
                 raise NotNow("setup", detail)
@@ -3272,6 +3321,16 @@ def keep_papers(repo, folder) -> list:
     Returns the names kept. Never a failure: what cannot be read or written
     is left out."""
     kept = []
+    if compat.WINDOWS:
+        for name in PAPERS:
+            try:
+                with os.fdopen(compat.open_plain(repo, INPUT_COPY[0], name), "rb") as f:
+                    if os.fstat(f.fileno()).st_nlink == 1:
+                        (Path(folder) / name).write_bytes(f.read(PAPER_MAX))
+                        kept.append(name)
+            except OSError:
+                continue
+        return kept
     flags = os.O_RDONLY | os.O_NOFOLLOW
     try:
         top = os.open(os.fspath(repo), flags | os.O_DIRECTORY)

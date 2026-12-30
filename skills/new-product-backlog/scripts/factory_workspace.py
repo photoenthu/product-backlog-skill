@@ -122,6 +122,11 @@ GONE_BYTES = 8
 # build wrote (.gitattributes, .lfsconfig). The copy's own config is git's
 # defaults, made by init.
 COPY_GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+# What a copy's own configuration says on Windows: files as the repository
+# holds them, whatever the computer's git does with line endings (the
+# launcher's git reads no such setting in a copy, a build's own git would),
+# and paths of more than 260 characters.
+WINDOWS_COPY = (("core.autocrlf", "false"), ("core.longpaths", "true"))
 CHFLAGS = "/usr/bin/chflags"
 CHFLAGS_TIMEOUT = 120
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
@@ -239,6 +244,8 @@ def npm_cache(cctmp, uid=None) -> str:
     - With the cache here, npm view, install, audit, ci and run all worked,
       the cache held _cacache and _logs, and nothing but the project's own
       files changed in the copy."""
+    if compat.WINDOWS:                  # no sandbox there, so nothing of the above holds
+        return os.path.join(os.fspath(cctmp), "npm-cache")
     uid = compat.uid() if uid is None else uid
     return os.path.join(os.fspath(cctmp), f"claude-{uid}", "npm-cache")
 
@@ -262,8 +269,8 @@ def _owned_folder(path: Path, mode=None) -> None:
         st = os.lstat(path)
     except OSError as e:
         raise RuntimeError(f"refusing to use {path}: {e.strerror}") from None
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != compat.uid() \
-            or (mode is not None and stat.S_IMODE(st.st_mode) != mode):
+    if not stat.S_ISDIR(st.st_mode) or compat.links(st) or st.st_uid != compat.uid() \
+            or (mode is not None and not compat.WINDOWS and stat.S_IMODE(st.st_mode) != mode):
         want = f" with mode {mode:o}" if mode is not None else ""
         raise RuntimeError(f"refusing to use {path}: it must be a folder (not a link) owned "
                            f"by this user{want}")
@@ -278,7 +285,7 @@ def _made(folder: Path) -> None:
         return
     # Never through a link swapped in after the mkdir (lchmod semantics, which
     # this macOS has: os.chmod is in os.supports_follow_symlinks).
-    os.chmod(folder, 0o700, follow_symlinks=False)
+    compat.private(folder)
 
 
 def _tmp_root(create: bool) -> Path | None:
@@ -304,9 +311,9 @@ def _unlink_other(path: Path) -> bool:
         st = os.lstat(path)
     except FileNotFoundError:
         return False
-    if stat.S_ISDIR(st.st_mode):
+    if stat.S_ISDIR(st.st_mode) and not compat.links(st):
         return False
-    if st.st_flags:
+    if getattr(st, "st_flags", 0):
         os.chflags(path, 0, follow_symlinks=False)
     os.unlink(path)
     return True
@@ -339,7 +346,7 @@ def root_problem(backlog_path, root, stage="build") -> str | None:
                     f"the {stage} stage off")
     work = os.path.realpath(store.work_dir())
     repo = os.path.realpath(os.fspath(root))
-    if work == repo or work.startswith(repo.rstrip("/") + "/"):
+    if work == repo or work.startswith(repo.rstrip(os.sep) + os.sep):
         return ("the factory's work root is inside the project's repository, which every "
                 f"command is kept out of: move it outside, or switch the {stage} stage off")
     return None
@@ -503,10 +510,10 @@ def _set_aside(path: Path) -> Path | None:
         return None
     if GONE in path.name:
         return path
-    if st.st_flags:                     # a flagged folder, file or link cannot be renamed
+    if getattr(st, "st_flags", 0):      # a flagged folder, file or link cannot be renamed
         os.chflags(path, 0, follow_symlinks=False)
     new = path.with_name(f"{path.name}{GONE}{secrets.token_hex(GONE_BYTES)}")
-    os.rename(path, new)
+    compat.move(path, new)
     return new
 
 
@@ -631,7 +638,11 @@ def _rmtree(path: Path) -> None:
     folders included. Nothing outside the tree is touched, even when a
     folder in it is swapped for a link while this runs: the top is opened
     without following a link (OSError for one), the walks follow none, and
-    every chmod is made relative to the open folder, never through a link."""
+    every chmod is made relative to the open folder, never through a link.
+    On Windows, which has neither, compat.remove_tree."""
+    if compat.WINDOWS:
+        compat.remove_tree(path)
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     os.close(fd)
     _clear_flags(path)
@@ -749,6 +760,10 @@ def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=N
                                          f"--object-format={fmt}"], timeout=t,
                                 env=COPY_GIT_ENV),
              30, deadline, check)
+    if compat.WINDOWS:                  # for every git that works here, a build's own too
+        for key, value in WINDOWS_COPY:
+            _bounded(lambda t, k=key, v=value: fgit.run(target, ["config", k, v], timeout=t,
+                                                        env=COPY_GIT_ENV), 30, deadline, check)
     fetched, said = _bounded(lambda t: fgit.fetch_one(target, root, source, t,
                                                       config=fgit.NO_HOOKS, env=COPY_GIT_ENV),
                              CLONE_TIMEOUT, deadline, check)
@@ -782,7 +797,7 @@ def _clone(root, target: Path, source: str, commit: str, branch=None, deadline=N
     text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
     if text and not text.endswith("\n"):
         text += "\n"
-    exclude.write_text(text + EXCLUDE_LINE + "\n", encoding="utf-8")
+    compat.write_text(exclude, text + EXCLUDE_LINE + "\n")
 
 
 def _as_git_error(what: str, error: Exception) -> fgit.GitError:
@@ -873,7 +888,7 @@ def make(backlog_path, item, base, cfg, token, head=None) -> dict:
         else:                           # the last build's one commit, kept by the launcher
             source, commit = f"refs/heads/{branch}", head
         _clone(_root(backlog_path), repo, source, commit, branch)
-        os.chmod(repo, 0o700, follow_symlinks=False)
+        compat.private(repo)
         meta = {"item": item["id"], "branch": branch, "base": base,
                 "madeAt": store.iso(store.now_utc()), "token": token}
         if head is not None:
@@ -911,7 +926,7 @@ def hold(backlog_path, item_id, token) -> Path:
     _owned_folder(folder)
     _ready_dir(p["collect"])
     held = p["collect"] / secrets.token_hex(GONE_BYTES)
-    os.rename(folder, held)
+    compat.move(folder, held)
     try:
         _owned_folder(held)
         _owned_folder(held / "repo")
@@ -995,7 +1010,7 @@ def _new_folder(path: Path) -> Path:
     """Make `path`, which must not exist (FileExistsError), mode 0700, and
     check it is a real folder of this user's."""
     os.mkdir(path, 0o700)
-    os.chmod(path, 0o700, follow_symlinks=False)
+    compat.private(path)
     _owned_folder(path)
     return path
 
@@ -1074,7 +1089,7 @@ def new_pass(backlog_path, item, commit, *, base=None, files=(), deadline=None,
         target = folder / "checkout"
         try:
             _clone(_root(backlog_path), target, source, commit, None, deadline, check)
-            os.chmod(target, 0o700, follow_symlinks=False)
+            compat.private(target)
         except (OSError, RuntimeError) as e:
             raise _as_git_error("the checkout could not be made", e) from None
         if base is not None and files:
@@ -1162,7 +1177,8 @@ def collect(backlog_path, item, branch, repo) -> str:
     ref = f"refs/heads/{branch}"
     fgit.run(root, [*fgit.NO_MAINTENANCE, "-c", "fetch.fsckObjects=true", "fetch", "--quiet",
                     "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                    f"--upload-pack={UPLOAD_PACK}", "--", str(repo / ".git"), f"+{ref}:{ref}"],
+                    f"--upload-pack={UPLOAD_PACK}", "--", (repo / ".git").as_posix(),
+                    f"+{ref}:{ref}"],
              timeout=COLLECT_TIMEOUT)
     head = fgit.head_of(root, ref)
     if head is None:
@@ -1196,8 +1212,8 @@ def under_roots(path) -> bool:
     real = os.path.realpath(os.fspath(path))
     for root in confine_roots():
         for top in (os.path.realpath(root), os.path.abspath(root)):
-            if real == top or real.startswith(top.rstrip("/") + "/") \
-                    or os.path.abspath(path).startswith(top.rstrip("/") + "/"):
+            if real == top or real.startswith(top.rstrip(os.sep) + os.sep) \
+                    or os.path.abspath(path).startswith(top.rstrip(os.sep) + os.sep):
                 return True
     return False
 
@@ -1268,7 +1284,7 @@ def setup(backlog_path, item_id, cfg, where, log, mark, deadline, on_start=None,
     name = f"setup.{check_token(folders['token'])}.sb"
     mine = {"checkout": where, "home": home, "tmp": tmp}
     profile = None
-    if cfg["stages"]["verify"]["sandbox"] == "on":
+    if store.sandboxed(cfg):
         profile = Path(log).parent / name
         if under_roots(profile):
             raise ValueError("the set-up profile must not be written where a command can write")
@@ -1319,13 +1335,14 @@ def _check_item_dir(backlog_path, item_id) -> bool:
         st = os.lstat(project)
     except FileNotFoundError:
         st = None
-    if st is not None and (not stat.S_ISDIR(st.st_mode) or st.st_uid != compat.uid()):
+    if st is not None and (not stat.S_ISDIR(st.st_mode) or compat.links(st)
+                           or st.st_uid != compat.uid()):
         raise RuntimeError(f"refusing to use {fgit.clean(str(project))}: it must be a folder "
                            "(not a link) owned by this user")
     folder = store.item_work_dir(backlog_path, item_id)
     if not folder.exists() and not folder.is_symlink():
         return False
-    if folder.is_symlink() or not folder.is_dir() \
+    if compat.is_link(folder) or not folder.is_dir() \
             or os.path.realpath(folder.parent) != os.path.realpath(project) \
             or os.path.realpath(folder) != os.path.join(os.path.realpath(project), item_id):
         raise RuntimeError(f"refusing to use {fgit.clean(str(folder))}: it is not a work "

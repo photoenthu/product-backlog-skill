@@ -532,7 +532,7 @@ def _write_patch(checkout, text) -> None:
     try:
         os.mkdir(folder, 0o700)
         fd = os.open(folder / DIFF_NAME,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | compat.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
             out.write(text)
     except OSError as e:
@@ -562,12 +562,33 @@ def _descend(fds, checkout, folders, make) -> bool:
     return True
 
 
+def _reached(checkout, folders):
+    """How many of `folders`, one below the other in `checkout`, are real
+    folders before the first that is not, and whether something else (a link,
+    a junction, a file) is in that one's place. For Windows, whose Python
+    cannot open a folder: looked at by name, one after the other."""
+    at = Path(checkout)
+    for n, name in enumerate(folders):
+        at = at / name
+        if not os.path.lexists(at):
+            return n, False
+        if compat.is_link(at) or not at.is_dir():
+            return n, True
+    return len(folders), False
+
+
 def _remove_in(checkout, path) -> None:
     """Remove the file or the link at `path` in `checkout`. Nothing is done
     when a folder on the way is missing or is not a real folder (nothing is
     at that path then: git's tree holds no path below a link), when nothing
     is there, or when a folder is. Raises OSError."""
     parts = path.split("/")
+    if compat.WINDOWS:
+        target = Path(checkout, *parts)
+        if _reached(checkout, parts[:-1])[0] == len(parts) - 1 and os.path.lexists(target) \
+                and (compat.is_link(target) or not target.is_dir()):
+            os.unlink(target)
+        return
     fds = []
     try:
         if not _descend(fds, checkout, parts[:-1], make=False):
@@ -593,6 +614,17 @@ def _write_in(checkout, path, data, executable) -> None:
     that is the head's shape, a failed attempt. Raises OSError for the
     rest."""
     parts = path.split("/")
+    if compat.WINDOWS:
+        depth, taken = _reached(checkout, parts[:-1])
+        if taken:
+            raise core.BacklogError(NO_FOLDER.format(
+                folder=store.one_line("/".join(parts[:depth + 1]), core.PATH_MAX),
+                path=store.one_line(path, core.PATH_MAX)))
+        target = Path(checkout, *parts)
+        if os.path.lexists(target) and not compat.is_link(target) and target.is_dir():
+            raise core.BacklogError(IS_FOLDER.format(path=store.one_line(path, core.PATH_MAX)))
+        compat.place_file(checkout, parts, data)
+        return
     fds = []
     try:
         if not _descend(fds, checkout, parts[:-1], make=True):

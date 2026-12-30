@@ -186,6 +186,9 @@ DEFAULT_CONFIG = {
         # complexity; verify and review follow the mode of build (stage_mode).
         "build": {"mode": "off", "maxRework": 1, "network": [], "instructions": "notes",
                   "maxInstructionLines": 40,
+                  # Whether a computer that has no sandbox for a build (Windows)
+                  # may build all the same (builds_here). Nothing on a Mac.
+                  "unsandboxed": False,
                   # What a build or a review came across and did not fix goes onto the
                   # backlog when its item ships (factory_noticed.py).
                   "noticed": {"mode": "on", "perItem": 3, "openMax": 15}, "byComplexity": {
@@ -371,14 +374,20 @@ def work_escaped() -> bool:
     return bool(os.environ.get(NO_REAL_RUNS_ENV)) and not os.environ.get(WORK_ENV)
 
 
-NO_BUILDS_HERE = ("The factory does not build on Windows yet: building, reviewing and merging stay "
-                  "off on this computer.")
+NO_BUILDS_HERE = ("Windows has no sealed-off area for a build, so building, reviewing and merging stay "
+                  "off on this computer until you allow it in the settings of \u201cBuild it\u201d.")
 
 
 def builds_here(cfg) -> bool:
     """Whether the factory may build on this computer. A build runs what a
-    model wrote, and Windows has no sandbox to hold it."""
-    return not compat.WINDOWS
+    model wrote, and Windows has no sandbox to hold it, so there it takes the
+    operator's own word (stages.build.unsandboxed)."""
+    return not compat.WINDOWS or cfg["stages"]["build"].get("unsandboxed") is True
+
+
+def sandboxed(cfg) -> bool:
+    """Whether the set-up and verification commands run in the sandbox."""
+    return cfg["stages"]["verify"]["sandbox"] == "on" and not compat.WINDOWS
 
 
 def builds_note(cfg):
@@ -395,6 +404,8 @@ def tmp_root() -> Path:
     Python's multiprocessing inside the sandbox (measured: it fails from 72
     characters). Read from the environment on every call."""
     override = os.environ.get(TMP_ENV)
+    if not override and compat.WINDOWS:     # beside the work root, in the account's own folder
+        return Path.home() / ".product-backlog-factory" / "tmp"
     return Path(override) if override else Path("/private/tmp") / f"pbf-{compat.uid()}"
 
 
@@ -928,6 +939,8 @@ def _validate_stages(stages) -> list[str]:
                 stage["maxInstructionLines"], INSTRUCTION_LINES_MIN, INSTRUCTION_LINES_MAX):
             problems.append(f"{p}.maxInstructionLines: must be a whole number from "
                             f"{INSTRUCTION_LINES_MIN} to {INSTRUCTION_LINES_MAX}")
+        if "unsandboxed" in keys and not isinstance(stage["unsandboxed"], bool):
+            problems.append(f"{p}.unsandboxed: must be true or false")
         if "noticed" in keys:
             problems.extend(_validate_noticed(stage["noticed"], f"{p}.noticed"))
         if "byComplexity" in keys:

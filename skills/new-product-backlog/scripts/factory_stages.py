@@ -210,6 +210,9 @@ def voiced(name: str, steps: bool = False, settles: bool = False) -> str:
     return "\n".join(_switched(name, lines, SETTLES_MARK, "settles", settles))
 
 
+WINDOWS_PROMPTS = ("build", "build_full", "build_agents/implementer")
+
+
 def filled(name: str, mode: str, noticed: bool = False, steps: bool = False,
            risk: bool = False, settles: bool = False) -> str:
     """The text of prompt `name` for `mode` ("notes" or "edit"): the line of
@@ -232,7 +235,11 @@ def filled(name: str, mode: str, noticed: bool = False, steps: bool = False,
     `steps` (factory_store.steps_on) the lines that are STEPS_MARK get theirs
     from your_steps.md, with `risk` (factory_risk.asked) those that are
     RISK_MARK from risk.md, and with `settles` (factory_store.factory_settles)
-    those that are SETTLES_MARK from settles.md, likewise."""
+    those that are SETTLES_MARK from settles.md, likewise.
+
+    The prompts of the runs that have Bash (WINDOWS_PROMPTS) end with
+    windows.md on Windows, where no sandbox holds a build and its commands are checked by
+    other rules."""
     lines = _stepped(name, _voiced(name, prompt(name).split("\n")), steps)
     lines = _put(name, lines, INSTRUCTIONS_MARK, f"instructions_{mode}",
                  instruction_parts(mode).get(name, []))
@@ -241,7 +248,10 @@ def filled(name: str, mode: str, noticed: bool = False, steps: bool = False,
                      _parts("noticed", NOTICED_MARK).get(name, []))
     lines = _switched(name, lines, RISK_MARK, "risk", risk)
     lines = _switched(name, lines, SETTLES_MARK, "settles", settles)
-    return "\n".join(line for line in lines if line != NOTICED_MARK)
+    text = "\n".join(line for line in lines if line != NOTICED_MARK)
+    if compat.WINDOWS and name in WINDOWS_PROMPTS:
+        text = text.rstrip("\n") + "\n\n" + prompt("windows")
+    return text
 
 
 def _put(name: str, lines: list, mark: str, file: str, parts: list) -> list:

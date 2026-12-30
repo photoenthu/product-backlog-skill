@@ -220,10 +220,13 @@ def verify_prepare(item, cfg, ctx) -> None:
     if not cfg["stages"]["verify"]["commands"]:
         # Nothing to run would pass every build: the item waits instead.
         raise NotNow("verify", "no verification command is set (stages.verify.commands)")
-    if cfg["stages"]["verify"]["sandbox"] == "on":
+    if store.sandboxed(cfg):
         problem = fexec.sandbox_problem()
         if problem is not None:
             raise NotNow("sandbox", fgit.clean(problem, build.DETAIL_MAX))
+    problem = fexec.shell_problem()
+    if problem is not None:
+        raise NotNow("shell", problem)
     head = _head(item)
     root = ctx["root"]
     branch_at(root, item, head)
@@ -235,7 +238,7 @@ def verify_prepare(item, cfg, ctx) -> None:
         raise NotNow("workspace", fgit.clean(e, build.DETAIL_MAX)) from None
     if problem is not None:
         raise NotNow("workspace", problem)
-    if cfg["stages"]["verify"]["sandbox"] == "on":
+    if store.sandboxed(cfg):
         problem = hide_unnamed(cfg, root)
         if problem is not None:
             raise NotNow("verify", problem)
@@ -359,7 +362,7 @@ def _commands(item, cfg, ctx, label, folders, log) -> _Pass:
     env = fexec.command_env(ws.paths(backlog, item_id)["dir"], tmp=folders["tmp"],
                             home=folders["home"])
     extra, profile = [os.fspath(ctx["root"])], None
-    if cfg["stages"]["verify"]["sandbox"] == "on":
+    if store.sandboxed(cfg):
         profile = run_dir / f"{PROFILE_PREFIX}{folders['token']}.sb"
         if ws.under_roots(profile):
             raise ValueError("the verify profile must not be written where a command can write")
@@ -478,7 +481,7 @@ def verify_run(item, cfg, ctx) -> dict:
     record = item["factory"]["build"]
     first = _pass(item, cfg, ctx, "pass 1: the build's head")
     result = {"head": record["head"], "passed": first.failed is None,
-              "sandbox": cfg["stages"]["verify"]["sandbox"], "commands": first.commands,
+              "sandbox": "on" if store.sandboxed(cfg) else "off", "commands": first.commands,
               "failed": first.failed}
     leftovers = list(first.leftovers)
     changed = record.get("testsChanged") or []

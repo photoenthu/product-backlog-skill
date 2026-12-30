@@ -244,6 +244,12 @@ GROUPS = [
                       "A build has no internet access except to these. Add registry.npmjs.org if "
                       "your project installs npm packages.", "lines", add="Add a website",
                       placeholder="registry.npmjs.org"),
+             _setting("stages.build.unsandboxed", "Build on Windows, with nothing sealed off",
+                      "Windows has no sealed-off area for a build. With this on, a build there and "
+                      "the commands that check it can read every file of your account, use its "
+                      "logins and reach the internet. On a Mac this changes nothing: a build is "
+                      "always sealed off there.", "switch",
+                      options=[[False, "Do not build there"], [True, "Build there anyway"]]),
              _setting("stages.build.noticed.mode", "Add problems it notices to the backlog",
                       "When a build or a review comes across an unrelated bug or gap, it becomes a "
                       "new backlog item once the change it was found in is finished.", "switch",

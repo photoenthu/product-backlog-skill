@@ -186,6 +186,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -199,6 +200,7 @@ SANDBOX_CHECK_SECONDS = 10
 MAX_LOG_BYTES = 50 * 1024 * 1024    # a command whose output passes this is ended
 TAIL_CHARS = 2000                   # the output kept with a command's result
 POLL_SECONDS = 1.0                  # how often the wait loop looks
+HELD_POLL_SECONDS = 0.2             # the same on Windows, where no pipe wakes it
 READ_BYTES = 1024 * 1024            # one read of a command's output pipe
 FEED_BYTES = 4 * 1024 * 1024        # read in one pass of the wait loop, at most
 DRAIN_BYTES = 1024 * 1024           # read after the shell's exit, at most
@@ -357,7 +359,7 @@ def folder_problem(path) -> str | None:
         return "it does not exist"
     except OSError as e:
         return e.strerror or str(e)
-    if stat.S_ISLNK(st.st_mode):
+    if compat.links(st):
         return "it is a link"
     if not stat.S_ISDIR(st.st_mode):
         return "it is not a folder"
@@ -1201,9 +1203,15 @@ def command_env(work, *, tmp, home) -> dict:
         if problem is not None:         # no path: the message can reach a row
             raise ValueError(f"{name} must be an existing real folder of this user's "
                              f"({problem})")
-    return {"PATH": command_path(),
-            "LANG": os.environ.get("LANG") or DEFAULT_LANG,
-            "HOME": str(home), "TMPDIR": str(tmp)}
+    env = {"PATH": command_path(),
+           "LANG": os.environ.get("LANG") or DEFAULT_LANG,
+           "HOME": str(home), "TMPDIR": str(tmp)}
+    if compat.WINDOWS:                  # its own names for the same, and what programs need there
+        env.update({name: os.environ[name] for name in WINDOWS_ENV if os.environ.get(name)})
+        env.update(USERPROFILE=str(home), TEMP=str(tmp), TMP=str(tmp),
+                   APPDATA=os.path.join(home, "AppData", "Roaming"),
+                   LOCALAPPDATA=os.path.join(home, "AppData", "Local"))
+    return env
 
 
 def command_path() -> str:
@@ -1215,8 +1223,30 @@ def command_path() -> str:
                            if entry and os.path.isabs(entry))
 
 
+# What a program on Windows needs besides: where the system and the installed
+# programs are. No name of the account's own folder, and nothing else of the
+# launcher's environment.
+WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PROGRAMFILES",
+               "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "PROGRAMDATA",
+               "ALLUSERSPROFILE", "PUBLIC", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS",
+               "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
+NO_BASH = "Git for Windows and its Bash were not found: the commands are written for that shell"
+
+
+def shell_problem():
+    """Why no command line can run on this computer, or None: on Windows the
+    commands need the Bash of Git for Windows."""
+    return NO_BASH if compat.WINDOWS and compat.git_bash() is None else None
+
+
 def argv(line: str, mark: str, profile=None) -> list:
-    """The argument list `run` starts."""
+    """The argument list `run` starts: a shell, which on Windows is the Bash
+    of Git for Windows (OSError without it)."""
+    if compat.WINDOWS:
+        bash = compat.git_bash()
+        if bash is None:
+            raise FileNotFoundError(2, NO_BASH)
+        return [bash, "-c", line, "sh"]
     out = ["/bin/sh", "-c", KEEP_SHELL + line, "sh", "--session-id", mark]
     if profile is not None:
         out = [SANDBOX_EXEC, "-f", os.fspath(profile)] + out
@@ -1623,6 +1653,9 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     word."""
     if not (isinstance(mark, str) and mark and mark.split() == [mark]):
         raise ValueError("mark must be one word")
+    if compat.WINDOWS:
+        return _run_held(argv(line, mark, profile), cwd, env, timeout, log, mark, on_start,
+                         on_heartbeat, heartbeat_seconds)
     started = time.monotonic()
     timed_out = too_large = False
     read_end, write_end = os.pipe()
@@ -1712,5 +1745,78 @@ def run(line, *, cwd, env, timeout, log, mark, profile=None, on_start=None,
     code = proc.returncode
     tail, cut = _tail(log, offset)
     return {"exit": None if timed_out or too_large or code is None or code < 0 else code,
+            "seconds": round(time.monotonic() - started, 3),
+            "timedOut": timed_out, "tooLarge": too_large, "tail": tail, "cut": cut}
+
+
+def _run_held(args, cwd, env, timeout, log, mark, on_start, on_heartbeat,
+              heartbeat_seconds) -> dict:
+    """`run` on Windows, where a pipe can neither be waited on nor read
+    without waiting: a thread reads it, and the command and all it starts are
+    in one job, ended with it. So nothing is left to hold the pipe's end, and
+    every output is read whole."""
+    started = time.monotonic()
+    done, state = threading.Event(), {"written": 0, "error": None}
+    timed_out = too_large = False
+    with open(log, "ab", buffering=0) as out:
+        offset = os.fstat(out.fileno()).st_size
+        proc = compat.start(args, mark, cwd=os.fspath(cwd), env=dict(env),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, bufsize=0)
+
+        def pump():
+            try:
+                while True:
+                    chunk = proc.stdout.read(READ_BYTES)
+                    if not chunk:
+                        return
+                    # Past the limit the pipe is still emptied, so that the
+                    # command can end; nothing more is kept.
+                    if state["written"] <= MAX_LOG_BYTES:
+                        out.write(chunk)
+                    state["written"] += len(chunk)
+            except (OSError, ValueError) as e:
+                state["error"] = e
+            finally:
+                done.set()
+
+        reader = threading.Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            if on_start is not None:
+                on_start(proc.pid)
+            deadline = started + float(timeout)
+            beat = max(float(heartbeat_seconds), 0.1)
+            next_beat = time.monotonic() + beat
+            while True:
+                now = time.monotonic()
+                if now >= deadline:
+                    timed_out = True
+                    break
+                if state["written"] > MAX_LOG_BYTES:
+                    too_large = True
+                    break
+                if state["error"] is not None:
+                    raise state["error"]
+                try:
+                    proc.wait(timeout=max(0.01, min(HELD_POLL_SECONDS, deadline - now,
+                                                    next_beat - now)))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if on_heartbeat is not None and time.monotonic() >= next_beat:
+                    next_beat = time.monotonic() + beat
+                    on_heartbeat()
+        finally:                        # the command's background children too
+            compat.end(proc)
+            compat.release(proc)
+            done.wait(LEFT_SECONDS)
+            reader.join(LEFT_SECONDS)
+            proc.stdout.close()
+    if state["error"] is not None:
+        raise state["error"]
+    too_large = too_large or state["written"] > MAX_LOG_BYTES
+    tail, cut = _tail(log, offset)
+    return {"exit": None if timed_out or too_large else proc.returncode,
             "seconds": round(time.monotonic() - started, 3),
             "timedOut": timed_out, "tooLarge": too_large, "tail": tail, "cut": cut}

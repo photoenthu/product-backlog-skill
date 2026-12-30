@@ -174,6 +174,39 @@ def replace(src, dst) -> None:
     _patiently(lambda: os.replace(src, dst))
 
 
+def move(src, dst) -> None:
+    """os.rename, patient on Windows, where a folder cannot be renamed while
+    another program has something in it open."""
+    _patiently(lambda: os.rename(src, dst))
+
+
+def private(path) -> None:
+    """Give a folder this account made mode 0700, whatever the umask and
+    never through a link. Windows has no such mode: what is made under the
+    account's own folder is closed to other accounts there."""
+    if not WINDOWS:
+        os.chmod(path, 0o700, follow_symlinks=False)
+
+
+def remove_tree(folder) -> None:
+    """Remove a folder and what is in it on Windows, read-only files (git's
+    own) included. A link or a junction in it is removed, never followed."""
+    if is_link(folder):
+        raise OSError(errno.ELOOP, "a link is not followed", str(folder))
+    # Spelled so, a path may be longer than 260 characters: node_modules.
+    folder = "\\\\?\\" + os.path.abspath(folder)
+
+    def again(act, path, _error):
+        def once():
+            try:
+                act(path)
+            except FileNotFoundError:
+                pass
+        os.chmod(path, stat.S_IWRITE)
+        _patiently(once)
+    shutil.rmtree(folder, onerror=again)
+
+
 def read_bytes(path) -> bytes:
     """A file's bytes, patient on Windows: a read can meet a replace."""
     return _patiently(Path(path).read_bytes)
@@ -188,7 +221,11 @@ def read_text(path) -> str:
 def is_link(path) -> bool:
     """Whether the path itself is a link: a symbolic link, and on Windows also
     a junction or any other entry that stands for another place."""
-    seen = os.lstat(path)
+    return links(os.lstat(path))
+
+
+def links(seen) -> bool:
+    """is_link for an os.lstat answer."""
     return stat.S_ISLNK(seen.st_mode) or bool(
         getattr(seen, "st_file_attributes", 0) & 0x400)     # REPARSE_POINT
 

@@ -290,6 +290,9 @@ def _kind(text: str) -> str:
 # still widens what a fetch sends: factory_workspace refuses to copy from
 # such a repository.
 NO_REWRITES = {"GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": "/dev/null"}
+# Git for Windows brings a credential manager that asks in a window, which a
+# job would wait for: with this it gives what it has kept or fails.
+NO_WINDOW = {"GCM_INTERACTIVE": "never"} if compat.WINDOWS else {}
 
 
 # A path the launcher gives git is one git printed: a name from a tree, as
@@ -336,7 +339,7 @@ def by_path(args) -> list:
 
 def _git_env(extra=None) -> dict:
     return _env({"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", **NO_REWRITES,
-                 **(extra or {})})
+                 **NO_WINDOW, **(extra or {})})
 
 
 def _end_group(proc) -> None:

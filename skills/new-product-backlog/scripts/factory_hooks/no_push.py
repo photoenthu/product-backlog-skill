@@ -74,6 +74,11 @@ LAUNCHCTL_PATTERNS = (r"(?<![\w.-])launchctl(?![\w.-])",)
 REFUSED = ("The factory pushes and opens the pull request. A build never pushes, never "
            "runs gh and never changes a remote.")
 REFUSED_LAUNCHCTL = "A build never runs launchctl: the jobs of this account are the operator's."
+# On Windows a program may be named with its ending and in any case, and the
+# account's jobs are Task Scheduler's.
+EXE = re.compile(r"(?i)(?<![\w.-])(git|gh|schtasks)(?:\.exe)?(?![\w-])")
+SCHTASKS = re.compile(r"(?<![\w.-])schtasks(?![\w.-])")
+REFUSED_SCHTASKS = "A build never touches scheduled tasks: the tasks of this account are the operator's."
 UNREADABLE = "the factory's hook could not read the call"
 
 # A full build's sub-agents (measured 2026-12-23, Claude Code 2.1.327): the
@@ -118,7 +123,7 @@ def agent_refusal(given):
 
 def main() -> int:
     try:
-        call = json.loads(sys.stdin.read())
+        call = json.loads(sys.stdin.buffer.read())      # bytes: Windows would read them as cp1252
     except (ValueError, UnicodeDecodeError, RecursionError):
         call = None
     if not (isinstance(call, dict) and isinstance(call.get("tool_name"), str)):
@@ -141,6 +146,11 @@ def main() -> int:
     if not isinstance(command, str):
         print(UNREADABLE, file=sys.stderr)
         return 2
+    if sys.platform == "win32":
+        command = EXE.sub(lambda found: found.group(1).lower(), command)
+        if SCHTASKS.search(command):
+            print(REFUSED_SCHTASKS, file=sys.stderr)
+            return 2
     if any(re.search(pattern, command) for pattern in PUSH_PATTERNS):
         print(REFUSED, file=sys.stderr)
         return 2
