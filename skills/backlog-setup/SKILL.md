@@ -45,7 +45,7 @@ The script is `scripts/setup.py` in this skill's own folder:
 
 On Windows, run these commands in Bash. Where a command says `python3`, use the first of
 `python3`, `py -3` and `python` that answers `--version` with 3.9 or later, and use it for all
-of them.
+of them, also in a command you print for the operator.
 
 Below, `SETUP` stands for that path. Every subcommand takes the project root first and
 prints JSON. If your shell doesn't keep variables between commands, set `ROOT` and
@@ -107,7 +107,9 @@ That is the whole run, unless the operator asked for the factory itself ("instal
 - **`gitBash` is false** (only there on Windows)**:** name this first. The backlog skills'
   commands are written for the Bash of Git for Windows, and Claude Code uses it once it is
   installed. Point the operator to https://git-scm.com/downloads/win, and ask them to restart
-  Claude Code afterwards. Carry on with what works.
+  Claude Code afterwards. Carry on with what works, and make this the report's first line. When
+  `uname` answers `MINGW...` or `MSYS...`, that Bash is there and only its folder was not found:
+  say nothing about it.
 - **`superpowers` missing:** the execution skills (`semiauto-backlog-execution`,
   `no-research-backlog-execution`, `pr-from-backlog`, `master-backlog-executor`) call its
   skills. Tell the operator to type `/plugin marketplace add obra/superpowers-marketplace`
@@ -319,7 +321,8 @@ Run every non-empty command under `verification:` (`tests`, `lint`, `format_chec
   before you keep it. A profile with a command that doesn't work is worse than an empty
   one.
 - **An existing profile:** report a failing command and leave it as it is. The operator
-  decides.
+  decides. On Windows, when it fails only because `python3` is not there and the same command
+  with the name you use works, say so and offer that change.
 
 Compare `git status --porcelain` with the Step 1 baseline. Files the commands created (caches,
 build output) are not set-up's: leave them in place, mention them in one line (a
@@ -435,7 +438,9 @@ python3 "<cli>" factory disable "<store>"
    keys and nothing else (a stage's `mode`, never its other keys), write it to a temporary
    file outside the repository, and run `python3 "<cli>" factory config "<store>" --set <file>`.
    It checks the whole config first; when it refuses, show its message and change only what it
-   names. A no here changes no setting and does not take back the yes of part 1.
+   names. A no, or no answer, changes no setting here and does not take back the yes of part 1.
+   When every mode stays `off`, the factory will be on and do nothing: say so, and that the
+   editor's Factory settings tab is where to switch its parts on.
 
 ### Part 3: the check, then the job
 

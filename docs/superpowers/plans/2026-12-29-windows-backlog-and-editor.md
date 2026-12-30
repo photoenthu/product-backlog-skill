@@ -37,8 +37,8 @@
 ### Task 5: tests on Windows
 
 - [x] `tests/new_product_backlog_on_windows_test.py`, `tests/run_all.py`, `.github/workflows/tests.yml`, the list of files left out.
-- [ ] Read what the machines say and mend it until every file that is not on the list passes.
+- [x] Read what the machines say and mend it until every file that is not on the list passes.
 
 ### Task 6: documents, trials, release
 
-- [ ] README, `CLAUDE.md`, both `SKILL.md`, the three version fields. Set-up tried by fresh subagents. The four suites. Push, bring the main checkout up between two ticks, restart the editors, reinstall the reader, doctor.
+- [x] README, `CLAUDE.md`, both `SKILL.md`, the three version fields. Set-up tried by fresh subagents. The four suites. Push, bring the main checkout up between two ticks, restart the editors, reinstall the reader, doctor.
