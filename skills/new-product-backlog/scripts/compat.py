@@ -99,13 +99,14 @@ def unlock(fd: int) -> None:
 
 
 def lock_dir() -> Path:
-    """Where folder_lock keeps its files on Windows: this account's own
-    folder for programs' data, never the project."""
+    """Where folder_lock keeps its files on Windows: a folder of its own in
+    this account's home, never the project. Not in AppData: a Python from the
+    Microsoft Store gets a private copy of that folder, and two programs
+    would then hold two locks for one backlog."""
     named = os.environ.get(LOCK_DIR_ENV)
     if named:
         return Path(named)
-    base = os.environ.get("LOCALAPPDATA")
-    return (Path(base) if base else Path.home() / "AppData" / "Local") / "product-backlog" / "locks"
+    return Path.home() / ".product-backlog" / "locks"
 
 
 def folder_lock_path(folder) -> Path:
