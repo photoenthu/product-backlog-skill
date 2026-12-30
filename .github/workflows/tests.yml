@@ -39,14 +39,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: The page's own functions
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           node tests/editor_filters.test.mjs
           node tests/editor_prompts.test.mjs
           node tests/parse_feature_cell.test.mjs
       - name: Python
-        if: always()
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           ONLY: ${{ inputs.only }}
