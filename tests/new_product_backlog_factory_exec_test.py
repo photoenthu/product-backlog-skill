@@ -1451,6 +1451,7 @@ class HomeProfileTest(Folder):
         self.assertEqual(done["exit"], 0, done)
 
     @requires_sandbox
+    @NOT_GITHUBS_MAC
     def test_a_log_in_a_hidden_folder_takes_a_program_that_examines_its_output(self):
         # Measured before the pipe: cat was refused ("stdout: Operation not
         # permitted"), /usr/bin/python3 lost its output and node aborted.
