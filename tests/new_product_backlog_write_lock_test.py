@@ -61,6 +61,7 @@ class WriteLockTest(unittest.TestCase):
                     pass
 
 
+@unittest.skipIf(core.fcntl is None, "flock is a Mac's; compat.folder_lock has tests of its own")
 class FallbackTest(unittest.TestCase):
     def test_a_filesystem_that_cannot_lock_still_runs_the_block_once(self):
         with tempfile.TemporaryDirectory() as d:

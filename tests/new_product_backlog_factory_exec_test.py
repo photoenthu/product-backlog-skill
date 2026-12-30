@@ -5,6 +5,13 @@ run under. Every command here is a harmless shell line; none is claude.
 A test that applies a real profile carries requires_sandbox (sandboxes do not
 nest, and this suite is itself run inside one), and a test that starts `ps`
 carries requires_ps."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 3: a build's commands and their sandbox")
+
 import os
 import pwd
 import shutil

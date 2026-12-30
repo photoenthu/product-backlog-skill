@@ -16,6 +16,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+
+from support import remove_tree  # noqa: E402
+
 PARTS = ("skills/backlog-setup", "skills/new-product-backlog", "templates", ".claude-plugin")
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -34,7 +38,7 @@ def make_repo(dst):
 class _Setup(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.tmp)
+        self.addCleanup(remove_tree, self.tmp)
         self.home = self.tmp / "home"
         self.home.mkdir()
         loc = self.repo_location()
@@ -51,13 +55,13 @@ class _Setup(unittest.TestCase):
         return self.tmp / "repo"
 
     def git(self, *args):
-        env = dict(os.environ, HOME=str(self.home), **GIT_ENV)
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), **GIT_ENV)
         return subprocess.run(["git", "-C", str(self.proj), *args], env=env,
                               capture_output=True, text=True, check=True).stdout
 
     def run_setup(self, *args, stdin=None, check=True):
         # A temporary machine folder and no real launchctl, whatever a test asks for.
-        env = dict(os.environ, HOME=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
                    BACKLOG_FACTORY_MACHINE_DIR=str(self.tmp / "machine"))
         r = subprocess.run(
             [sys.executable, *self.python_args(), *args],
@@ -362,13 +366,19 @@ class ProjectStateTest(_Setup):
         self.assertFalse((self.proj / "docs/backlog/outcome-goals.md").exists())
 
     def test_prerequisites(self):
-        self.assertEqual(self.inspect()["prerequisites"],
-                         {"productBacklogPlugin": False, "superpowers": False, "frontendDesign": False})
+        def found():
+            seen = self.inspect()["prerequisites"]
+            self.assertEqual("gitBash" in seen, os.name == "nt")    # asked on Windows only
+            seen.pop("gitBash", None)
+            return seen
+
+        self.assertEqual(found(), {"productBacklogPlugin": False, "superpowers": False,
+                                   "frontendDesign": False})
         p = self.home / ".claude/plugins/installed_plugins.json"
         p.parent.mkdir(parents=True)
         p.write_text(json.dumps({"version": 2, "plugins": {"superpowers@superpowers-marketplace": []}}))
-        self.assertEqual(self.inspect()["prerequisites"],
-                         {"productBacklogPlugin": False, "superpowers": True, "frontendDesign": False})
+        self.assertEqual(found(), {"productBacklogPlugin": False, "superpowers": True,
+                                   "frontendDesign": False})
 
     def test_nothing_to_do_after_complete_setup(self):
         self.install()
@@ -398,7 +408,7 @@ class CliElsewhereTest(_Setup):
     def test_write_when_no_profile_value_and_no_cache(self):
         c = self.cli()
         self.assertEqual(c["action"], "write")
-        self.assertEqual(c["recommended"], str(self.repo / "skills/new-product-backlog/scripts/backlog.py"))
+        self.assertEqual(c["recommended"], (self.repo / "skills/new-product-backlog/scripts/backlog.py").as_posix())
         self.assertTrue(c["machineSpecific"])
         self.assertEqual(self.inspect()["source"]["kind"], "clone")
 
@@ -506,7 +516,7 @@ class FactoryStateTest(_Setup):
         return self.inspect()["factory"]
 
     def in_repo(self, *args):
-        env = dict(os.environ, HOME=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
+        env = dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home), BACKLOG_FACTORY_NO_REAL_RUNS="1",
                    BACKLOG_FACTORY_MACHINE_DIR=str(self.tmp / "machine"))
         subprocess.run([sys.executable, "-c", FACTORY_PY,
                         str(self.repo / "skills/new-product-backlog/scripts"),

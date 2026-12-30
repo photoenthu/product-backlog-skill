@@ -13,6 +13,8 @@ import re
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+import compat  # noqa: F401  (finds the time zones on Windows)
+
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _KEYS = ("days", "start", "end", "tz")
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")

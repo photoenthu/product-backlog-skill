@@ -1,6 +1,13 @@
 """The machine-wide run slot. Every test points the machine folder at a
 temporary directory: a test must never queue behind, or block, a real factory
 running on the computer it runs on."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: one run at a time on a computer")
+
 import errno
 import fcntl
 import json

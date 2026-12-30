@@ -1,4 +1,11 @@
 """factory_runner against a fake `claude` executable. No real run is started."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))     # support
+from support import not_on_windows  # noqa: E402
+not_on_windows("release 2: a model's run")
+
 import json
 import os
 import subprocess

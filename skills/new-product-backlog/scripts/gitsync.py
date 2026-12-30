@@ -112,7 +112,10 @@ class Committer:
         # session may be mid-operation in the same repository.
         env["GIT_OPTIONAL_LOCKS"] = "0"
         # --literal-pathspecs: a directory called "a[b]" is a path, not a glob.
-        return subprocess.run(["git", "--literal-pathspecs", "-C", str(cwd), *args],
+        # core.safecrlf: with the line endings git for Windows is set up with, git
+        # warns about every file on stderr, ahead of what a hook has to say.
+        return subprocess.run(["git", "--literal-pathspecs", "-c", "core.safecrlf=false",
+                               "-C", str(cwd), *args],
                               capture_output=True, env=env, timeout=_GIT_TIMEOUT,
                               **compat.TEXT)
 

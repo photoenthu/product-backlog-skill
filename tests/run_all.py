@@ -1,5 +1,6 @@
 """Every Python test, each test class in a process of its own, several at a
-time: `python tests/run_all.py [--jobs N] [--only TEXT]...`. Prints one line a
+time: `python tests/run_all.py [--jobs N] [--only TEXT]...
+[--part N/M]`. Prints one line a
 class that failed with the end of what it said, then the totals, and exits 1
 when any failed. The same tests as `python -m unittest discover -s tests -p
 "*_test.py"`, sooner. Not a test module."""
@@ -37,6 +38,8 @@ def one(name: str) -> int:
     """Run one unit in this process. A file that leaves itself out as it
     loads (support.not_on_windows) counts as one skipped test."""
     sys.path.insert(0, str(HERE))
+    if os.name == "nt":                 # what a test starts gets a person's settings
+        os.environ.pop("PYTHONUTF8", None)
     try:
         suite = unittest.defaultTestLoader.loadTestsFromName(name)
     except unittest.SkipTest as reason:
@@ -52,6 +55,7 @@ def surroundings() -> dict:
     env = dict(os.environ)
     if os.name == "nt":
         env["TEMP"] = env["TMP"] = os.path.realpath(tempfile.gettempdir())
+        env["PYTHONUTF8"] = "1"         # for the tests' own files; `one` takes it away again
     return env
 
 
@@ -71,6 +75,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 2) // 2))
     parser.add_argument("--only", action="append", default=[], help="units whose name holds this")
+    parser.add_argument("--part", default="1/1", help="2/3: the second third of the units")
     parser.add_argument("--one", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.one:
@@ -78,6 +83,8 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     chosen = [u for u in units() if not args.only or any(text in u for text in args.only)]
+    part, parts = (int(n) for n in args.part.split("/"))
+    chosen = chosen[part - 1::parts]
     failed, ran, skipped, slow = [], 0, 0, []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         for done in concurrent.futures.as_completed([pool.submit(started, u) for u in chosen]):

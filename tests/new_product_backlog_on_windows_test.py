@@ -36,7 +36,11 @@ WAIT = 60
 
 # Every test file that Windows leaves out, and until which release. A file is
 # added here on purpose or not at all.
-LEFT_OUT = {}
+LEFT_OUT = {
+    "new_product_backlog_factory_exec_test.py": "release 3",
+    "new_product_backlog_factory_machine_test.py": "release 2",
+    "new_product_backlog_factory_runner_test.py": "release 2",
+}
 
 
 class Project(unittest.TestCase):
@@ -365,7 +369,7 @@ class FactoryShownTest(Project):
 
     @on_windows
     def test_what_starts_a_program_is_refused_with_the_sentence(self):
-        for args in (("tick",), ("launchd", "status"), ("doctor",), ("telegram", "status"),
+        for args in (("tick",), ("launchd", "print"), ("doctor",), ("telegram", "status"),
                      ("clear-door", "BL-003"), ("pr", "BL-003", "--open")):
             with self.subTest(args=args):
                 said = self.run_cli("factory", args[0], self.backlog, *args[1:], code=1)
@@ -420,14 +424,18 @@ class SetUpTest(Project):
 
 
 class LoadingTest(unittest.TestCase):
-    MODULES = sorted(path.stem for path in SCRIPTS.glob("*.py"))
+    # A module that is loaded on Windows only is asked there.
+    MODULES = sorted(path.stem for path in SCRIPTS.glob("*.py")
+                     if WINDOWS or not path.stem.startswith("win_"))
+    LOAD = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2])"
 
-    @unittest.skipIf(WINDOWS, "a Mac made to look like Windows")
-    def test_every_module_loads_without_what_only_unix_has(self):
+    def test_every_module_loads_alone_on_windows(self):
+        """On a Mac: a Mac made to look like Windows (windows_sim.py)."""
+        how = ["-c", self.LOAD] if WINDOWS else [str(HERE / "windows_sim.py")]
         with tempfile.TemporaryDirectory() as folder:
             env = {**os.environ, "BACKLOG_FACTORY_MACHINE_DIR": folder}
             running = [(name, subprocess.Popen(
-                [sys.executable, "-B", str(HERE / "windows_sim.py"), str(SCRIPTS), name],
+                [sys.executable, "-B", *how, str(SCRIPTS), name],
                 cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
                 for name in self.MODULES]
             for name, proc in running:
@@ -479,8 +487,7 @@ class LeftOutTest(unittest.TestCase):
         for path in HERE.glob("*_test.py"):
             for node in ast.parse(path.read_text(encoding="utf-8")).body:
                 call = node.value if isinstance(node, ast.Expr) else None
-                if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                        and call.func.attr == "not_on_windows"):
+                if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "not_on_windows":
                     found[path.name] = call.args[0].value.split(":")[0]
         self.assertEqual(found, LEFT_OUT)
 

@@ -18,16 +18,19 @@ concurrency:
   cancel-in-progress: true
 jobs:
   tests:
-    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}, part ${{ matrix.part }} of 3
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-latest]
+        python: ["3.9", "3.14"]
+        part: [1, 2, 3]
         include:
-          - { os: windows-latest, python: "3.9" }
-          - { os: windows-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.14" }
+          - { os: macos-latest, python: "3.14", part: 1 }
+          - { os: macos-latest, python: "3.14", part: 2 }
+          - { os: macos-latest, python: "3.14", part: 3 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -47,9 +50,10 @@ jobs:
         shell: bash
         env:
           ONLY: ${{ inputs.only }}
+          PART: ${{ matrix.part }}
         run: |
           if [ -n "$ONLY" ]; then
-            python tests/run_all.py --jobs 4 --only "$ONLY"
+            python tests/run_all.py --jobs 4 --part "$PART/3" --only "$ONLY"
           else
-            python tests/run_all.py --jobs 4
+            python tests/run_all.py --jobs 4 --part "$PART/3"
           fi

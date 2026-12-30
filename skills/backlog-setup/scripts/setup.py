@@ -296,7 +296,7 @@ def _home_form(p: Path) -> str:
     try:
         return "$HOME/" + p.relative_to(Path.home().resolve()).as_posix()
     except ValueError:
-        return str(p)
+        return p.as_posix()             # with "/" on Windows too: Bash reads it
 
 
 def _expanded(value: str) -> Path:

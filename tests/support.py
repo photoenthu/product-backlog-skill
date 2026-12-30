@@ -7,10 +7,13 @@ sandbox-exec profile (factory_exec.profile), where two things cannot work:
 `ps`, a setuid program a sandbox will not run, and a nested sandbox-exec.
 A test that needs either one carries the decorator below and is skipped
 there, and run everywhere else."""
+from __future__ import annotations
+
 import functools
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -53,6 +56,16 @@ requires_sandbox = unittest.skipUnless(
 # needs a right on Windows): the reason is what the report shows.
 def requires_unix(reason: str):
     return unittest.skipIf(os.name == "nt", reason)
+
+
+def remove_tree(folder) -> None:
+    """shutil.rmtree, also on Windows, where git's own files are read-only
+    and a read-only file cannot be removed."""
+    def writable(act, path, _error):
+        os.chmod(path, stat.S_IWRITE)
+        act(path)
+
+    shutil.rmtree(folder, onerror=writable)
 
 
 def not_on_windows(reason: str) -> None:
