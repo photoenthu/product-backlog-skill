@@ -238,7 +238,7 @@ class RunnerTest(unittest.TestCase):
         self.fake = Path(support.program(self.dir / "claude", FAKE))
 
     def tearDown(self):
-        self._dir.cleanup()
+        support.clean_up(self._dir)
 
     def spec(self, prompt="hello", **changes):
         spec = {"binary": str(self.fake), "prompt": prompt, "model": "haiku", "maxTurns": 1,

@@ -1880,6 +1880,12 @@ class UsageCheckTest(DoctorBase):
 
 
 
+def name_of(argv) -> str:
+    """The program an argument list starts, without Windows' ending."""
+    name = os.path.basename(argv[0])
+    return os.path.splitext(name)[0] if os.name == "nt" else name
+
+
 class BuildRun:
     """A fake subprocess.run for the build's doctor lines: it answers
     claude --version, sandbox-exec, gh, git ls-remote and launchctl from
@@ -1902,7 +1908,7 @@ class BuildRun:
     def __call__(self, argv, **kwargs):
         argv = list(argv)
         self.calls.append((argv, kwargs))
-        name = os.path.basename(argv[0])
+        name = name_of(argv)
         if self.timeout == name:
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         if argv[0] == self.claude:
@@ -1929,10 +1935,14 @@ class BuildRun:
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def argvs(self, name):
-        return [argv for argv, _ in self.calls if os.path.basename(argv[0]) == name]
+        return [argv for argv, _ in self.calls if name_of(argv) == name]
 
 
 BUILD_LINES = ["sandbox", "editors", "gh", "remote", "verify", "main", "job", "workspace"]
+if os.name == "nt":
+    BUILD_LINES.remove("editors")       # nothing closes an editor's port there
+# What the `job` line says of launchd's own setting.
+KIND = "" if os.name == "nt" else "; ProcessType Standard"
 # `gh auth status` of a gh with two accounts on github.com, the first active
 # (the shape gh prints since accounts arrived; tokens masked as it masks them).
 GH_TWO_ACCOUNTS = """github.com
@@ -2019,7 +2029,7 @@ class BuildDoctorTest(unittest.TestCase):
         holds and nothing starts): gh and launchctl must be refused before
         they are asked; the rest is answered by the fake."""
         def guard(argv, **kwargs):
-            if os.path.basename(argv[0]) in ("gh", "launchctl"):
+            if name_of(argv) in ("gh", "launchctl", "schtasks", "powershell"):
                 raise AssertionError(f"{argv[0]} was started")
             return self.run(argv, **kwargs)
 
@@ -2037,7 +2047,7 @@ class BuildDoctorTest(unittest.TestCase):
 
     def test_the_eight_lines_come_last_in_order(self):
         names = [c["name"] for c in self.doctor()]
-        self.assertEqual(names[-8:], BUILD_LINES)
+        self.assertEqual(names[-len(BUILD_LINES):], BUILD_LINES)
         self.assertEqual(names.index("sandbox"), names.index("usage") + 1)
 
     def test_none_while_build_is_off_and_no_command_is_set(self):
@@ -2083,6 +2093,7 @@ class BuildDoctorTest(unittest.TestCase):
 
     # --------------------------------------------------------- sandbox ----
 
+    @requires_unix("sandbox-exec")
     def test_sandbox_passes_and_names_the_measured_cli(self):
         check = self.line("sandbox")
         self.assertPass(check)
@@ -2093,6 +2104,7 @@ class BuildDoctorTest(unittest.TestCase):
                          [["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)",
                            "/usr/bin/true"]])
 
+    @requires_unix("sandbox-exec")
     def test_another_cli_version_is_a_note_to_measure_again(self):
         self.run.version = "2.1.400 (Claude Code)"
         check = self.line("sandbox")
@@ -2103,6 +2115,7 @@ class BuildDoctorTest(unittest.TestCase):
         # The version doctor already read: no second --version call.
         self.assertEqual(len([a for a in self.run.argvs("claude") if a[-1] == "--version"]), 1)
 
+    @requires_unix("sandbox-exec")
     def test_an_unreadable_version_is_a_note(self):
         self.run.version = "something else"
         check = self.line("sandbox")
@@ -2110,6 +2123,7 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertIn("the version of Claude Code here could not be read; the sandbox facts "
                       "were measured on 2.1.358", check["detail"])
 
+    @requires_unix("sandbox-exec")
     def test_no_sandbox_fails(self):
         self.run.sandbox = 71
         check = self.line("sandbox")
@@ -2126,6 +2140,18 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertIn("the work root is under a .claude folder, where Claude Code refuses a "
                       "build's writes", check["detail"])
 
+    @unittest.skipUnless(os.name == "nt", "what the line says on Windows")
+    def test_on_windows_the_line_says_what_a_build_can_reach(self):
+        check = self.line("sandbox")
+        self.assertNote(check)
+        self.assertEqual(check["detail"],
+                         "the Bash of Git for Windows is there; " + install.NO_SANDBOX)
+        with mock.patch.object(install.compat, "git_bash", return_value=None):
+            check = self.line("sandbox")
+        self.assertFalse(check["ok"])
+        self.assertIn(install.fexec.NO_BASH, check["detail"])
+
+    @requires_unix("a folder's mode")
     def test_an_unusable_temporary_root_fails_the_sandbox_line(self):
         # The hand trial: a temporary root of mode 755 (or one someone else
         # made) passed sandbox, and workspace said it in a note only, while no
@@ -2167,7 +2193,7 @@ class BuildDoctorTest(unittest.TestCase):
         # under launchd), stdin closed, GH_PROMPT_DISABLED and NO_COLOR, in /.
         with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/x/agent", "GH_TOKEN": "t"}):
             self.line("gh")
-        calls = [c for c in self.run.calls if os.path.basename(c[0][0]) == "gh"]
+        calls = [c for c in self.run.calls if name_of(c[0]) == "gh"]
         self.assertEqual(len(calls), 2)
         for _, kwargs in calls:
             self.assertIs(kwargs["start_new_session"], True)
@@ -2209,10 +2235,12 @@ class BuildDoctorTest(unittest.TestCase):
         os.environ.pop("BACKLOG_FACTORY_GH_BINARY")
         empty = Path(os.path.realpath(self._dir.name)) / "empty"
         empty.mkdir()
-        with mock.patch.object(install, "_SYSTEM_PATH", (str(empty),)):
+        real = install.job_env
+        with mock.patch.object(install, "job_env",
+                               side_effect=lambda *a, **k: dict(real(*a, **k), PATH=str(empty))):
             check = self.line("gh")
         self.assertFalse(check["ok"])
-        self.assertIn("gh is not on the launchd job's PATH", check["detail"])
+        self.assertIn(f"gh is not on {install.JOBS_PATH}", check["detail"])
         self.assertEqual(self.run.argvs("gh"), [])
 
     def test_gh_not_logged_in_fails(self):
@@ -2309,7 +2337,8 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         self.assertEqual(kwargs["env"], dict(install.job_env(str(self.claude)),
                                              GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
-                                             **install.fgit.NO_REWRITES))
+                                             **install.fgit.NO_REWRITES,
+                                             **install.fgit.NO_WINDOW))
 
     def test_an_ssh_remote_that_fails_says_how_it_was_asked(self):
         fixture = __import__("support").fixture_git
@@ -2389,8 +2418,9 @@ class BuildDoctorTest(unittest.TestCase):
 
     def test_the_path_is_shortened_under_the_home_folder(self):
         home = str(Path.home())
-        self.assertEqual(install._short_path(f"{home}/.local/bin:/usr/bin:{home}"),
-                         "~/.local/bin:/usr/bin:~")
+        self.assertEqual(install._short_path(os.pathsep.join(
+            [os.path.join(home, ".local", "bin"), "/usr/bin", home])),
+            os.pathsep.join([os.path.join("~", ".local", "bin"), "/usr/bin", "~"]))
 
     @requires_unix("the sandbox's switch")
     def test_verify_unconfined_is_a_note(self):
@@ -2400,6 +2430,7 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertIn("stages.verify.sandbox is off: the build's code is verified unconfined",
                       check["detail"])
 
+    @requires_unix("sandbox-exec")
     def test_a_program_the_sandbox_closes_fails_with_the_stages_words(self):
         self.configure(setup=[{"name": "install", "run": "pbf-tool install",
                                "timeoutSeconds": 60}])
@@ -2425,6 +2456,7 @@ class BuildDoctorTest(unittest.TestCase):
             self.line("verify")
         preflight.assert_not_called()
 
+    @requires_unix("Apple's own tools")
     def test_apples_tool_shims_are_noted_once(self):
         self.configure(commands=[{"name": "tests", "run": "python3 -m unittest",
                                   "timeoutSeconds": 60},
@@ -2440,6 +2472,7 @@ class BuildDoctorTest(unittest.TestCase):
                       "cache errors under the sandbox until each has been run once outside "
                       "it: run each once in a terminal", check["detail"])
 
+    @requires_unix("sandbox-exec")
     def test_program_problem_takes_the_path_it_is_given(self):
         cfg = store.load_config(self.path)
         with mock.patch.object(install.ws.fexec, "closed_programs", return_value=[]) as found:
@@ -2472,6 +2505,7 @@ class BuildDoctorTest(unittest.TestCase):
 
     # --------------------------------------------------------- editors ----
 
+    @requires_unix("sandbox-exec")
     def test_the_editors_line_names_the_ports_the_sandbox_closes(self):
         # Review D I2: nothing told the operator which editors are closed.
         self.assertTrue(store.register_editor(8771))
@@ -2482,6 +2516,7 @@ class BuildDoctorTest(unittest.TestCase):
                          "before 0.17.0, or its registration failed) and can be reached: "
                          "restart it on 0.17.0 or later")
 
+    @requires_unix("sandbox-exec")
     def test_the_one_editor_on_8765_registered_is_named_as_any_port(self):
         # Re-review B-6: [8765] could not tell "none registered" from the
         # ordinary set-up, one editor on the default port.
@@ -2493,6 +2528,7 @@ class BuildDoctorTest(unittest.TestCase):
                          "0.17.0, or its registration failed) and can be reached: restart it "
                          "on 0.17.0 or later")
 
+    @requires_unix("sandbox-exec")
     def test_no_editor_registered_is_a_note(self):
         check = self.line("editors")
         self.assertNote(check)
@@ -2500,6 +2536,7 @@ class BuildDoctorTest(unittest.TestCase):
                          "commands cannot reach 8765, and can reach an editor on any other "
                          "port: restart it on 0.17.0 or later")
 
+    @requires_unix("sandbox-exec")
     def test_an_unreadable_list_is_the_safe_side_and_says_what_it_breaks(self):
         with mock.patch.object(install.store, "registered_editor_ports", return_value=None):
             check = self.line("editors")
@@ -2509,6 +2546,7 @@ class BuildDoctorTest(unittest.TestCase):
                          "safe side): a test that starts its own server on this computer and "
                          "connects to it fails")
 
+    @requires_unix("sandbox-exec")
     def test_the_profile_reads_the_same_list(self):
         with mock.patch.object(install.store, "registered_editor_ports",
                                return_value=None) as ports:
@@ -2696,6 +2734,8 @@ class BuildDoctorTest(unittest.TestCase):
         self.assertPass(check)
         self.assertEqual(check["detail"], "a job installed from here would run a copy outside "
                                           "this repository")
+        if os.name == "nt":
+            return self.assertEqual(self.run.argvs("launchctl"), [])
         disabled, = self.run.argvs("launchctl")
         self.assertEqual(disabled, ["launchctl", "print-disabled", f"gui/{os.getuid()}"])
 
@@ -2707,16 +2747,16 @@ class BuildDoctorTest(unittest.TestCase):
         check = self.line("job")
         self.assertFalse(check["ok"])
         self.assertEqual(check["detail"], "this job runs code its own builds change "
-                         "(tools/backlog.py in this repository): install it from a separate "
-                         "clone or the plugin cache; ProcessType Standard")
+                         f"({os.path.join('tools', 'backlog.py')} in this repository): install it "
+                         f"from a separate clone or the plugin cache{KIND}")
 
     def test_an_installed_job_outside_says_its_process_type(self):
         self.install_job(SCRIPTS / "backlog.py")
         check = self.line("job")
         self.assertPass(check)
-        self.assertEqual(check["detail"], "the job runs a copy outside this repository; "
-                                          "ProcessType Standard")
+        self.assertEqual(check["detail"], f"the job runs a copy outside this repository{KIND}")
 
+    @requires_unix("launchctl")
     def test_a_disabled_label_fails(self):
         label = install.label(self.path)
         self.run.disabled = ('disabled services = {\n\t"com.apple.x" => enabled\n'
@@ -2760,7 +2800,8 @@ class BuildDoctorTest(unittest.TestCase):
             check = self.line("job")
         self.assertFalse(check["ok"])
         self.assertTrue(check["detail"].startswith(f"no copy of backlog.py can be found for "
-                                                   f"the job: {gone} is not there"), check)
+                                                   f"the job: {install._short_path(str(gone))} "
+                                                   "is not there"), check)
 
     # ---------------------------------------------- a check that raises ----
 
@@ -2768,7 +2809,7 @@ class BuildDoctorTest(unittest.TestCase):
         with mock.patch.object(install.fgit, "unpushed_outside", side_effect=KeyError("x")):
             checks = self.doctor()
         names = [c["name"] for c in checks]
-        self.assertEqual(names[-8:], BUILD_LINES)
+        self.assertEqual(names[-len(BUILD_LINES):], BUILD_LINES)
         main = {c["name"]: c for c in checks}["main"]
         self.assertEqual(main, {"name": "main", "ok": False,
                                 "detail": "could not be checked: KeyError: 'x'"})
@@ -2790,8 +2831,8 @@ class BuildDoctorTest(unittest.TestCase):
             checks = self.doctor()
         by_name = {c["name"]: c for c in checks}
         self.assertEqual(by_name["stages"]["detail"], "could not be checked: ValueError: bad")
-        self.assertIn("launchd", by_name)
-        self.assertEqual([c["name"] for c in checks][-8:], BUILD_LINES)
+        self.assertIn(install.JOB_CHECK, by_name)
+        self.assertEqual([c["name"] for c in checks][-len(BUILD_LINES):], BUILD_LINES)
 
     def test_a_check_that_raises_after_saying_something_says_only_the_failure(self):
         def half(add, *args):

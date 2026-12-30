@@ -1091,6 +1091,10 @@ class NewPassTest(Project):
         self.assertEqual((self.outside / "keep.txt").read_text(), "keep")
 
     def flag(self, *paths):
+        if os.name == "nt":             # what makes a file hard to remove there
+            for path in paths:
+                os.chmod(path, 0o444)
+            return
         subprocess.run(["/usr/bin/chflags", "uchg", *map(str, paths)], check=True, timeout=30)
 
     def test_no_hook_and_no_fsmonitor_runs_whatever_git_config_says(self):
@@ -1098,10 +1102,12 @@ class NewPassTest(Project):
         hooks.mkdir()
         for name in ("post-checkout", "reference-transaction", "post-index-change",
                      "fsmonitor"):
-            (hooks / name).write_text(f"#!/bin/sh\necho {name} >> '{self.marker}'\n")
+            (hooks / name).write_bytes(
+                f"#!/bin/sh\necho {name} >> '{self.marker.as_posix()}'\n".encode())
             os.chmod(hooks / name, 0o755)
         with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as f:
-            f.write(f"[core]\n\thooksPath = {hooks}\n\tfsmonitor = {hooks / 'fsmonitor'}\n")
+            f.write(f"[core]\n\thooksPath = {hooks.as_posix()}\n"
+                    f"\tfsmonitor = {(hooks / 'fsmonitor').as_posix()}\n")
         folders = ws.new_pass(self.backlog, item(), self.head, base=self.base2,
                               files=["tests/test_a.py"])
         self.assertEqual((folders["checkout"] / "tests" / "test_a.py").read_text(), "a\n")
@@ -1125,6 +1131,7 @@ class NewPassTest(Project):
         self.assertEqual(ws._pass_tmps(self.backlog, "BL-001"), [second["tmp"].parent])
         self.untouched()
 
+    @support.requires_unix("chflags")
     def test_a_leftover_that_cannot_be_removed_is_listed_and_never_reused(self):
         first = ws.new_pass(self.backlog, item(), self.head)
         (first["home"] / "f").write_text("x")

@@ -305,7 +305,7 @@ def review_spec(item, cfg, result_path, ctx) -> dict:
     text = (stages.filled("review", mode, store.noticed_on(cfg), store.steps_on(cfg),
                           risk=risk.asked(cfg))
             .replace("{input}", copy_path)
-            .replace("{diff}", os.path.join(checkout, DIFF_FILE)))
+            .replace("{diff}", os.path.join(checkout, *DIFF_FILE.split("/"))))
     return stages.stage_spec(cfg, "review", text,
                              jsonSchema=risk.schema(noticed.schema(REVIEW_SCHEMA, cfg), cfg),
                              model=review_model(item, cfg), cwd=checkout, inputCopy=copy_path)

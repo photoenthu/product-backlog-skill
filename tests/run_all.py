@@ -18,7 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 UNIT_SECONDS = 900
-SHOWN_LINES = 60
+SHOWN_LINES = 400
 
 
 def units() -> list:

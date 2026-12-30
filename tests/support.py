@@ -110,6 +110,19 @@ def remove_tree(folder) -> None:
     shutil.rmtree(folder, onerror=writable)
 
 
+def clean_up(folder: tempfile.TemporaryDirectory, seconds: float = 10.0) -> None:
+    """folder.cleanup(), waiting on Windows for a process that was just ended to
+    let go of it: a folder a process stands in cannot be removed there."""
+    until = time.monotonic() + (seconds if os.name == "nt" else 0)
+    while True:
+        try:
+            return folder.cleanup()
+        except PermissionError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.1)
+
+
 def group_gone(pid) -> bool:
     """Whether nothing is left of the process group `pid`, waiting up to 5
     seconds: a member that was just ended is briefly a zombie, for which macOS

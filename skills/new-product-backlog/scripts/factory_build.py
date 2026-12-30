@@ -1634,6 +1634,10 @@ def _scan(folder):
     except OSError:
         return None
     total, link, hard, top = 0, None, None, os.fspath(folder)
+
+    def named(entry):
+        return os.path.relpath(entry.path, top).replace(os.sep, "/")
+
     stack = [top]
     while stack:
         try:
@@ -1644,14 +1648,14 @@ def _scan(folder):
                         # how many names a file has.
                         st = os.lstat(entry.path) if compat.WINDOWS else None
                         if entry.is_symlink() or (st is not None and compat.links(st)):
-                            link = link or os.path.relpath(entry.path, top)
+                            link = link or named(entry)
                         elif entry.is_dir(follow_symlinks=False):
                             stack.append(entry.path)
                         else:
                             st = st or entry.stat(follow_symlinks=False)
                             total += st.st_size
                             if st.st_nlink > 1:
-                                hard = hard or os.path.relpath(entry.path, top)
+                                hard = hard or named(entry)
                     except OSError:
                         continue
         except OSError:

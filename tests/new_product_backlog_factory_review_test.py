@@ -1905,7 +1905,7 @@ class WithheldTest(Project):
         base = self.commit({"old.txt": "old\n"}, message="base")
         raw_git(self.root, "checkout", "-q", "-b", BRANCH)
         os.chmod(self.root / "run.sh", 0o755)
-        raw_git(self.root, "add", "--", "run.sh")
+        raw_git(self.root, "update-index", "--chmod=+x", "--", "run.sh")
         raw_git(self.root, "mv", "--", "same.txt", "moved.txt")
         (self.root / "empty.txt").write_text("")
         raw_git(self.root, "add", "--", "empty.txt")

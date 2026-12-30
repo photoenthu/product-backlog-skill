@@ -1724,6 +1724,9 @@ class InstructionBoundsTest(Project):
                 "on device"])
 
 
+READS_TOML = unittest.skipUnless(build.tomllib, "tomllib came with Python 3.11")
+
+
 class VersionChangesTest(Project):
     def test_a_version_line_in_a_manifest_and_any_change_of_a_version_file(self):
         base = self.publish({"package.json": '{\n  "name": "x",\n  "version": "1.0.0"\n}\n',
@@ -1787,6 +1790,7 @@ class VersionChangesTest(Project):
         head = self.commit(self.root, after, remove=remove)
         return build.version_changes(self.root, base, head, fgit.changed(self.root, base, head))
 
+    @READS_TOML
     def test_a_dependency_or_a_description_that_says_version_is_no_change(self):
         cargo = '[package]\nname = "x"\nversion = "0.1.0"\n\n[dependencies]\n'
         package = '{\n  "name": "x",\n  "description": "a tool",\n  "version": "1.0.0"\n}\n'
@@ -1832,6 +1836,7 @@ class VersionChangesTest(Project):
         path = "m9/marketplace.json"
         self.assertEqual(self.versions({path: market()}, {path: market(name="renamed")}), [])
 
+    @READS_TOML
     def test_a_version_key_that_moves_without_changing_is_no_change(self):
         self.assertEqual(self.versions(
             {"package.json": '{\n  "version": "1.0.0",\n  "name": "x"\n}\n',
@@ -1848,6 +1853,7 @@ class VersionChangesTest(Project):
                                        remove=["b/pyproject.toml"]),
                          ["b/pyproject.toml", "c/package.json"])
 
+    @READS_TOML
     def test_an_added_manifest_counts_only_when_it_holds_a_version_or_does_not_parse(self):
         # A web folder's package.json with no version is no release.
         self.assertEqual(self.versions({"README.md": "r\n"},
@@ -5033,11 +5039,11 @@ class ValidateTest(Validated):
         self.build_commit(files={"src/a.py": "a\n"})
         marker = self.scratch / "planted"
         config = self.repo / ".git" / "config"
-        config.write_text(config.read_text() + f"[core]\n\tfsmonitor = touch {marker}\n"
-                          f"\thooksPath = {self.scratch}\n")
+        config.write_text(config.read_text() + f"[core]\n\tfsmonitor = touch {marker.as_posix()}\n"
+                          f"\thooksPath = {self.scratch.as_posix()}\n")
         for name in ("post-checkout", "reference-transaction", "pre-upload-pack"):
             hook = self.scratch / name
-            hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+            hook.write_bytes(f"#!/bin/sh\ntouch {marker.as_posix()}\n".encode())
             hook.chmod(0o755)
         self.assertEqual(self.validate(), [])
         self.assertFalse(marker.exists())

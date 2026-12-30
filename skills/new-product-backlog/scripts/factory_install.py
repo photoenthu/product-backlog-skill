@@ -1243,7 +1243,9 @@ def _sandbox_check(add, path, root, version, run) -> None:
     (factory_workspace.root_problem, and tmp_root_problem for a temporary
     root that is there: no verification pass can run in one of another
     user or another mode); a note when Claude Code is not the release the
-    build's sandbox was measured on."""
+    build's sandbox was measured on. On Windows there is no sandbox to measure:
+    the line looks for the Bash the commands run in and says what a build there
+    can reach."""
     problems, notes = [], []
     problem = fexec.shell_problem() if compat.WINDOWS else fexec.sandbox_problem(run)
     if problem is not None:
@@ -1261,6 +1263,9 @@ def _sandbox_check(add, path, root, version, run) -> None:
     if problem is not None:
         problems.append(problem)
     measured = factory_build.MEASURED_CLI
+    if compat.WINDOWS:
+        return _verdict(add, "sandbox", problems, [NO_SANDBOX],
+                        "the Bash of Git for Windows is there")
     if version is None:
         notes.append(f"the version of Claude Code here could not be read; the sandbox facts "
                      f"were measured on {measured}")
@@ -1268,10 +1273,7 @@ def _sandbox_check(add, path, root, version, run) -> None:
         notes.append(f"Claude Code here is {version}; the sandbox facts were measured on "
                      f"{measured}: run the measurement again ({MEASURE_KIT})")
     passed = "sandbox-exec applies a profile"
-    if compat.WINDOWS:
-        passed = "the Bash of Git for Windows is there"
-        notes.insert(0, NO_SANDBOX)
-    elif not notes:
+    if not notes:
         passed += f"; the build's sandbox facts were measured on Claude Code {measured}"
     _verdict(add, "sandbox", problems, notes, passed)
 

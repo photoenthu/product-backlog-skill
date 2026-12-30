@@ -3404,6 +3404,7 @@ class InstructionTextsTest(unittest.TestCase):
     PARTS = {"build": 2, "build_full": 2, "review": 5, "build_agents/implementer": 1,
              "build_agents/reviewer": 1}
 
+    @support.same_prompts
     def test_in_notes_every_prompt_is_its_kept_copy_byte_for_byte(self):
         # Two are release 0.18.1's text, the role prompts. The review's moved
         # on in 0.20.0 and the two build prompts' in 0.22.0, and each is
